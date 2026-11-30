@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -63,7 +64,9 @@ type pauseSegmentsStep struct {
 		Error     *bool    `json:"error"`
 		AgentName string   `json:"agent_name"`
 		ErrorType string   `json:"error_type"`
+		Duration  *float64 `json:"duration_ms"`
 	} `json:"calls"`
+	Duration *float64 `json:"duration_ms"`
 }
 
 type pauseSegmentsHook struct {
@@ -98,6 +101,14 @@ func (c *pauseSegmentsClient) Enqueue(m analytics.Message) error {
 		}
 	}
 	return err
+}
+
+// pauseSegmentsDuration is a fixture duration_ms as a measured duration; nil when absent.
+func pauseSegmentsDuration(ms *float64) *time.Duration {
+	if ms == nil {
+		return nil
+	}
+	return Ptr(time.Duration(*ms * float64(time.Millisecond)))
 }
 
 // pauseSegmentsJSON is v as JSON values, so fixture numbers compare with event numbers.
@@ -137,7 +148,8 @@ func TestPauseSegmentsFixture(t *testing.T) {
 	}
 	var fixture struct {
 		Cases []struct {
-			Name   string `json:"name"`
+			Name   string   `json:"name"`
+			SDKs   []string `json:"sdks"`
 			Config struct {
 				Credits *struct {
 					PerInputToken  float64               `json:"per_input_token"`
@@ -175,6 +187,9 @@ func TestPauseSegmentsFixture(t *testing.T) {
 	}
 	for _, tc := range fixture.Cases {
 		t.Run(tc.Name, func(t *testing.T) {
+			if tc.SDKs != nil && !slices.Contains(tc.SDKs, "go") {
+				t.Skip("not run by Go")
+			}
 			opts := []ConfigOption{WithLLMCallEvents(tc.Config.EmitLLMCalls), WithEmitSpans(tc.Config.EmitSpans), WithCaptureContent(tc.Config.CaptureContent), WithToolBreakdown(tc.Config.ToolBreakdown)}
 			if tc.Config.MaxCalls > 0 {
 				opts = append(opts, WithLimits(Limits{MaxCallsPerInteraction: tc.Config.MaxCalls}))
@@ -272,11 +287,11 @@ func TestPauseSegmentsFixture(t *testing.T) {
 					case "record_tool_call":
 						calls := make([]ToolCall, 0, len(step.Calls))
 						for _, c := range step.Calls {
-							calls = append(calls, ToolCall{ID: c.ID, Name: c.Name, AgentName: c.AgentName, Result: c.Result, Error: c.Error, ErrorType: c.ErrorType})
+							calls = append(calls, ToolCall{ID: c.ID, Name: c.Name, AgentName: c.AgentName, Result: c.Result, Error: c.Error, ErrorType: c.ErrorType, Duration: pauseSegmentsDuration(c.Duration)})
 						}
 						i.RecordToolCalls(calls...)
 					case "record_tool_result":
-						i.RecordToolResult(step.ID, ToolResult{Result: step.Result, Error: step.Error, ErrorType: step.ErrorType})
+						i.RecordToolResult(step.ID, ToolResult{Result: step.Result, Error: step.Error, ErrorType: step.ErrorType, Duration: pauseSegmentsDuration(step.Duration)})
 					case "on_event":
 						client.mu.Lock()
 						client.hooks = append(client.hooks, pauseSegmentsHook{step.Event, step.Steps})

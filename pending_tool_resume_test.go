@@ -680,14 +680,18 @@ func TestSDK6017ToolRecordedPastTheCallCap(t *testing.T) {
 				i := sdk6017Continue(t, first, restore)
 				i.End(EndOptions{})
 				sdk6017Expect(t, "tool_call_count", sdk6017ToolCounts(r), []int{2, 0})
-				// Past the cap only its identity is counted: no outcome, no event.
+				// Past the cap its outcome counts, with no event.
+				want := map[string]any{"tool_name": "approve_me", "call_count": 1.0, "error_count": 0.0}
+				if ran == "duration" {
+					want = map[string]any{"tool_name": "approve_me", "call_count": 1.0, "duration_ms": 5.0, "measured_count": 1.0, "max_duration_ms": 5.0}
+				}
 				breakdown := pauseSegmentsJSON(t, r.named("ai_response_received")[0].Properties["tool_breakdown"]).([]any)
 				found := false
 				for _, entry := range breakdown {
-					found = found || reflect.DeepEqual(entry, map[string]any{"tool_name": "approve_me", "call_count": 1.0})
+					found = found || reflect.DeepEqual(entry, want)
 				}
 				if len(breakdown) != 2 || !found {
-					t.Fatalf("tool_breakdown = %v, want lookup and an approve_me entry without an outcome", breakdown)
+					t.Fatalf("tool_breakdown = %v, want lookup and %v", breakdown, want)
 				}
 				sdk6017Expect(t, "Approved", len(r.named("Approved")), 0)
 			})
