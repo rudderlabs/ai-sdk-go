@@ -1223,7 +1223,7 @@ func RunInteraction(ctx context.Context, o InteractionOptions, fn func(context.C
 		cv.identityFromCookies = Ptr(false)
 		// What an in-process run's scope holds: the app context (the snapshot's filling its gaps at
 		// every send), never the cookie session, which only helpers' own events add.
-		cv.contextFill, cv.sessionID = i.ctxFill, i.sessionID
+		cv.contextFill, cv.contextRoots, cv.sessionID = i.ctxFill, i.ctxRoots, i.sessionID
 		ctx = context.WithValue(ctx, keyValues, &cv)
 	} else if cv := valuesFrom(ctx); cv != nil && cv.sessionID != 0 {
 		// An enclosing restored run's session is not this run's, for its helpers either.

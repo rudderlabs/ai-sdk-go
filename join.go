@@ -107,6 +107,7 @@ func (i *Interaction) joinScope() (*contextValues, bool) {
 	} else {
 		cv.context, cv.contextFill = i.msgContext, nil
 	}
+	cv.contextRoots = i.ctxRoots
 	// The joined interaction's own session, zero included, never the enclosing scope's.
 	cv.sessionID = i.sessionID
 	// Nil falls back to the global client when an event is sent, as the interaction's own do.
