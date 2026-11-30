@@ -88,6 +88,10 @@ jobs:
       - name: Run unit tests with coverage
         run: go test -race -coverprofile=coverage.out -covermode=atomic $PKGS
 
+      - name: Compare masking with a whole-text scan, full corpus
+        # The race detector cuts these tests to a small corpus; without it they take seconds.
+        run: go test -run '^(TestMaskMatchesReference|TestRuleStartsCoverEveryMatch)$' -count=1 .
+
       - name: Check coverage threshold
         run: |
           total=$(go tool cover -func=coverage.out | awk '/^total:/ { sub(/%/, "", $3); print $3 }')

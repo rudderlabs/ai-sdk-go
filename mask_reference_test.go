@@ -146,6 +146,12 @@ var maskCorpusFragments = []string{
 	"api_key=abcd1234", "API-KEY: 'secret'", "Password : \"hunter22\"", "token=abcd", "pwd:xyz1", "client_secret = abcdef",
 	"ApI_kEy:\t\"zzzz\"", "secret-key=1234", "access_token'=abcdefg", "AUTHTOKEN: qwerty", "passwd=", "my_token=abcd", "\"token\": \"abcdefgh\"",
 	"-----BEGIN RSA " + "PRIVATE KEY-----\nMIIabc-def\n-----END RSA PRIVATE KEY-----", "-----BEGIN PRIVATE KEY-----abc", "------BEGIN PRIVATE KEY-----", "-----BEGIN",
+	"xoxp-1234567890-abcdef", "xox" + "a-2-abcdefghij", "xoxs-1234567890", "xox" + "r-abcdefghij1", "xoxo-1234567890",
+	"ghu_abcdefghijklmnopqrstuv", "ghs_ABCDEFGHIJKLMNOPQRSTUV", "ghr_0123456789abcdefghij", "sk_test_" + "abcdefghij12", "rk_live_" + "ABCDEFGHIJ12",
+	"eyJ" + "zdWIiOiIxIn0.eyJ" + "pYXQiOjF9.abc_-", "eyJa.eyJb.c",
+	"token\t= hunter2hunter2", "pwd \t:\t'abcd1234'", "Passwd\t=\t\"abcd\"", "client-secret :abcd", "API_KEY\t\t: x1y2z3",
+	".415 555 0100", "(415)555-0100", "+44.20.7946.0958", "x%y@ex.com", "\ud7ff@ex.com", "\u00bf@ex.com",
+	"[", "]", "[secret]", "[email]", "[phone]", "[card]", "[ip]",
 	"Where is my order? ", "Thanks. ", "Your order ships tomorrow. ", "我的订单在哪里？", "谢谢（再次）。", "👩\u200d💻👍🏽 ",
 	" ", "  ", "\t", "\n", "\r\n", "-", ".", ":", "=", "_", "+", "(", ")", "/", "'", "\"", ",", ";", "&", "@", "#",
 	"0", "7", "42", "123", "4567", "99999", "A", "Z", "e", "x", "AB", "gh", "k_", "IA",
@@ -178,7 +184,11 @@ func maskCorpus(n int, seed uint64) []string {
 	out := make([]string, n)
 	for i := range out {
 		var b strings.Builder
-		for range 1 + rng.IntN(10) {
+		n := 1 + rng.IntN(10)
+		if rng.IntN(50) == 0 {
+			n = 50 + rng.IntN(150) // long text: many matches in one rule's pass
+		}
+		for range n {
 			f := pick()
 			if rng.IntN(4) == 0 {
 				f = mutate(f)
@@ -197,6 +207,9 @@ func maskCorpusInputs(t *testing.T) []string {
 	var inputs []string
 	for _, c := range loadRedactionFixture(t).Cases {
 		if c.Repeat != 0 {
+			if raceSlowdown == 1 {
+				inputs = append(inputs, strings.Repeat(c.Input, c.Repeat))
+			}
 			continue
 		}
 		inputs = append(inputs, c.Input)
@@ -279,19 +292,35 @@ func TestRuleStartsCoverEveryMatch(t *testing.T) {
 				if r.starts.next == nil {
 					return r.name + " has no starts"
 				}
-				for at := 0; at < len(chars); {
-					m, err := referenceRules[i].FindRunesMatchStartingAt(chars, at)
+				// Every position the pattern matches at, and where that match ends.
+				var at, ends []int
+				for from := 0; from < len(chars); {
+					m, err := referenceRules[i].FindRunesMatchStartingAt(chars, from)
 					if err != nil || m == nil {
 						break
 					}
-					if !r.starts.possible(asciiIn(chars)) {
-						return fmt.Sprintf("%s matches at %d of %q; possible is false", r.name, m.Index, string(chars))
+					at, ends = append(at, m.Index), append(ends, m.Index+m.Length)
+					from = m.Index + 1
+				}
+				if len(at) == 0 {
+					continue
+				}
+				matched.Store(r.name, true)
+				if !r.starts.possible(asciiIn(chars)) {
+					return fmt.Sprintf("%s matches %q; possible is false", r.name, string(chars))
+				}
+				// eachMatch asks for the next start from a failed start plus one, or from a match's end.
+				tried := map[int]bool{}
+				for c := r.starts.next(chars, 0); c >= 0; c = r.starts.next(chars, c+1) {
+					tried[c] = true
+				}
+				for k, q := range at {
+					if !tried[q] || r.starts.next(chars, q) != q {
+						return fmt.Sprintf("%s matches at %d of %q; starts skip it", r.name, q, string(chars))
 					}
-					if got := r.starts.next(chars, m.Index); got != m.Index {
-						return fmt.Sprintf("%s matches at %d of %q; starts gives %d", r.name, m.Index, string(chars), got)
+					if n := k + 1; n < len(at) && ends[k] <= at[n] && r.starts.next(chars, ends[k]) > at[n] {
+						return fmt.Sprintf("%s matches at %d of %q; starts from %d skip it", r.name, at[n], string(chars), ends[k])
 					}
-					matched.Store(r.name, true)
-					at = m.Index + 1
 				}
 			}
 		}
