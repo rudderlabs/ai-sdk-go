@@ -284,8 +284,8 @@ type walk struct {
 	// its parent carries the original value to the lazy size fallback in its layout.
 	rejected  bool
 	written   *reflect.Value
-	rawMemo   map[visit]copied // decoded RawMessages, separate from rule seeds
-	leafSizes map[visit]int    // original leaf encodings, memoised where the leaf has an identity
+	rawMemo   map[copyKey]copied // decoded RawMessages per depth, separate from rule seeds
+	leafSizes map[visit]int      // original leaf encodings, memoised where the leaf has an identity
 	// decoded is > 0 inside JSON the SDK decoded (serializer output, raw JSON): fresh objects no
 	// app value is, so they are never memoised as seeds, where a freed one could match a later map.
 	decoded int
@@ -1262,10 +1262,12 @@ func addSize(a, b int) int {
 }
 
 // treeIdentity is a resolved container's identity: the same map, or the same slice of a
-// backing array, appears at every place it is shared.
+// backing array, appears at every place it is shared. An empty one keeps it while it owns an
+// allocation (a non-nil map, a list with capacity), since its layout may hold every left-out
+// value; zero-capacity slices may all share one address.
 func treeIdentity(v any) (visit, bool) {
 	rv := reflect.ValueOf(v)
-	if rv.Len() == 0 {
+	if (rv.Kind() == reflect.Map && rv.IsNil()) || (rv.Kind() == reflect.Slice && rv.Cap() == 0) {
 		return visit{}, false
 	}
 	key := visit{ptr: rv.Pointer(), typ: rv.Type()}
@@ -1661,7 +1663,10 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 	if t == rawMessageType {
 		key, shared := serializerIdentity(rv)
 		if w.resolve && !w.budget && shared {
-			if value, seen := w.rawMemo[key]; seen {
+			// The depth cap cuts the decoded value where it is reached, as main decoded it at
+			// each place: reuse it only at the same depth.
+			at := copyKey{key, w.depth}
+			if value, seen := w.rawMemo[at]; seen {
 				w.memoHits++
 				w.omitted = value.omitted
 				if !value.keep {
@@ -1671,9 +1676,9 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 			}
 			defer func() {
 				if w.rawMemo == nil {
-					w.rawMemo = map[visit]copied{}
+					w.rawMemo = map[copyKey]copied{}
 				}
-				w.rawMemo[key] = copied{out: out, keep: keep, omitted: w.omitted}
+				w.rawMemo[at] = copied{out: out, keep: keep, omitted: w.omitted}
 			}()
 		}
 		var decoded any
@@ -1902,9 +1907,10 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		} else {
 			slices.SortFunc(entries, func(a, b entry) int { return strings.Compare(a.name, b.name) })
 		}
-		if lay != nil && !lay.orderOnly {
+		if lay != nil && !lay.orderOnly && (count || len(entries) > 0) {
 			// A resolved container: its entries in walk order, the ones it left out included,
-			// which count without being copied.
+			// which count without being copied. An empty one whose left-out entries counted
+			// elsewhere has nothing to order, so its other references never read its layout.
 			present := make(map[string]reflect.Value, len(entries))
 			for _, e := range entries {
 				present[e.name] = e.value

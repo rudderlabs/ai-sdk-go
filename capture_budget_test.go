@@ -604,6 +604,7 @@ func TestNonContentFieldsMatchMain(t *testing.T) {
 		"byte array pointer":  {value: map[string]any{"a": &[3]byte{7, 8, 9}}},
 		"nil bool-key map":    {value: map[string]any{"m": map[bool]int(nil)}},
 		"number past float64": {value: map[string]any{"n": json.Number("1e400"), "ok": true, "list": []any{json.Number("-1e999"), 1}}},
+		"raw cut deep first":  {value: deepThenShallowRaw(30, false)},
 	}
 	defer func(saved int) { maxWholeValues = saved }(maxWholeValues)
 	for _, spans := range []bool{false, true} {
@@ -1621,6 +1622,121 @@ func TestToolResultMarshalerCallsMatchMain(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// deepThenShallowRaw is an MCP error result whose structuredContent RawMessage is first reached
+// under "a", depth maps deep. With distinct that place holds its own copy of the bytes: main
+// decoded a RawMessage at each place it was reached, at that place's depth, so both read the same.
+func deepThenShallowRaw(depth int, distinct bool) map[string]any {
+	raw := json.RawMessage(`{"statusCode":429}`)
+	var deep any = raw
+	if distinct {
+		deep = append(json.RawMessage(nil), raw...)
+	}
+	for range depth {
+		deep = map[string]any{"d": deep}
+	}
+	return map[string]any{"a": deep, "isError": true, "structuredContent": raw,
+		"content": []any{map[string]any{"type": "text", "text": "x"}}}
+}
+
+// A RawMessage the depth cap cuts where it is first reached keeps its whole value where it is
+// reached shallow: the MCP classification, size and rule input, and a tool call's sizes and copy,
+// are main's, those of the same result with a separate copy at each place.
+func TestRawMessageMemoKeepsShallowValue(t *testing.T) {
+	mcpCall := func(t *testing.T, name string, result any) (props map[string]any, seen, property any) {
+		t.Helper()
+		rule := EventRules{Tools: map[string]ToolEventRule{"t": {Event: "t_called",
+			When:       func(_ map[string]any, result any) bool { seen = result; return true },
+			Properties: func(_ map[string]any, result any) map[string]any { return map[string]any{"r": result} }}}}
+		s := workspaceServer(name, nil)
+		r := wrap(t, s, Options{EventRules: rule})
+		w, _ := instances.get(s)
+		rc := w.begin(mcpbridge.Request{Ctx: context.Background(), RegisteredTools: []mcpbridge.Tool{{Name: "t", Schema: map[string]any{"type": "object"}}}})
+		rc.ToolCall("t", nil, false, nil, "")
+		rc.ToolDone(mcpbridge.Outcome{Result: result})
+		return r.props(t, "mcp_tool_called"), seen, r.props(t, "t_called")["r"]
+	}
+	for _, spans := range []bool{false, true} {
+		for _, depth := range []int{29, 30, 31} {
+			t.Run(fmt.Sprintf("spans=%t/depth=%d", spans, depth), func(t *testing.T) {
+				setupAI(t, WithEmitSpans(spans))
+				name := fmt.Sprintf("raw-depth-%t-%d", spans, depth)
+				got, seen, property := mcpCall(t, name, deepThenShallowRaw(depth, false))
+				want, wantSeen, wantProperty := mcpCall(t, name+"-distinct", deepThenShallowRaw(depth, true))
+				if got["error_type"] != "rate_limit" || got["is_error_result"] != true {
+					t.Errorf("MCP error_type=%v is_error_result=%v, main rate_limit true", got["error_type"], got["is_error_result"])
+				}
+				for _, k := range []string{"error_type", "is_error_result", "result_size_bytes", "result_content_types"} {
+					if !same(got[k], want[k]) {
+						t.Errorf("MCP %s=%v, main %v", k, got[k], want[k])
+					}
+				}
+				if m, _ := seen.(map[string]any); m["statusCode"] != float64(429) || !same(seen, wantSeen) || !same(property, wantProperty) {
+					t.Errorf("rule saw %v and kept %v, main %v and %v", seen, property, wantSeen, wantProperty)
+				}
+				// A tool call's holder reaches the result two levels deeper.
+				holder := func(distinct bool) map[string]any {
+					return map[string]any{"args": map[string]any{}, "result": deepThenShallowRaw(depth, distinct)}
+				}
+				fields, wantFields := captureValueFields(holder(false)), captureValueFields(holder(true))
+				if fields.size != wantFields.size || !same(fields.sizes, wantFields.sizes) || !same(fields.value, wantFields.value) {
+					t.Errorf("tool call sizes=%d %v, main %d %v", fields.size, fields.sizes, wantFields.size, wantFields.sizes)
+				}
+				value, wantValue := captureValue(deepThenShallowRaw(depth, false)), captureValue(deepThenShallowRaw(depth, true))
+				if value.size != wantValue.size || !same(value.value, wantValue.value) {
+					t.Errorf("size=%d, main %d", value.size, wantValue.size)
+				}
+			})
+		}
+	}
+}
+
+// Past the allowance a shared list of nil RawMessages (empty once resolved in legacy mode) and a
+// shared map of them (empty in both modes) hold every left-out value in their layout. Its work is
+// done once, not at every reference, and the size is still main's.
+func TestSharedEmptyResolvedLayoutIsSizedOnce(t *testing.T) {
+	// A fresh empty literal owns no allocation (zero-capacity slices may share one address), so it
+	// never takes another value's identity; an empty map or list that owns one keeps its own.
+	for _, v := range []any{[]any{}, []any(nil), make([]any, 0), map[string]any(nil), []byte{}, byteArray{}} {
+		if _, ok := treeIdentity(v); ok {
+			t.Errorf("%#v has an identity", v)
+		}
+	}
+	for _, v := range []any{make([]any, 0, 1), map[string]any{}} {
+		if _, ok := treeIdentity(v); !ok {
+			t.Errorf("%#v has no identity", v)
+		}
+	}
+	smallBudget(t)
+	const refs, items = 1000, 5000
+	nilMap := make(map[string]json.RawMessage, items)
+	for n := range items {
+		nilMap[fmt.Sprint(n)] = nil
+	}
+	for _, spans := range []bool{false, true} {
+		setupAI(t, WithEmitSpans(spans))
+		for name, shared := range map[string]any{"list": make([]json.RawMessage, items), "map": nilMap} {
+			t.Run(fmt.Sprintf("%s/spans=%t", name, spans), func(t *testing.T) {
+				value := make([]any, refs)
+				for n := range value {
+					value[n] = shared
+				}
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				size := captureValue(value).size
+				runtime.ReadMemStats(&after)
+				// Main's encoding of the list, by recurrence so the reference never expands it.
+				if want := 2 + refs*captureSize(shared) + refs - 1; size != want {
+					t.Errorf("size=%d, main %d", size, want)
+				}
+				// Allocations stand in for the work: they follow the shared value's items, not its references.
+				if n := after.Mallocs - before.Mallocs; n > 100*items {
+					t.Errorf("%d allocations: the layout is read at every reference", n)
+				}
+			})
 		}
 	}
 }
