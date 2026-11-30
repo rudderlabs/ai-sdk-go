@@ -292,6 +292,7 @@ type layout struct {
 	lead      int
 	skips     []int
 	orderOnly bool // a struct's static field order: names it lacks were never values
+	index     map[string]int
 }
 
 // fieldOrder is a struct type's JSON field names in declaration order, shared by every value of
@@ -307,8 +308,20 @@ func structOrder(t reflect.Type) *layout {
 	for n, f := range fields {
 		names[n] = f.name
 	}
-	lay, _ := fieldOrder.LoadOrStore(t, &layout{names: names, orderOnly: true})
+	index := make(map[string]int, len(names))
+	for n, name := range names {
+		index[name] = n
+	}
+	lay, _ := fieldOrder.LoadOrStore(t, &layout{names: names, orderOnly: true, index: index})
 	return lay.(*layout)
+}
+
+// position is a name's place in a struct's field order; names it lacks go last.
+func (lay *layout) position(name string) int {
+	if n, ok := lay.index[name]; ok {
+		return n
+	}
+	return len(lay.names)
 }
 
 // keepLayout records a layout where this walk keeps it: resolve in layouts, a report's copy in
@@ -1564,7 +1577,7 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 			}
 			entries = append(entries, entry{name, it.Value()})
 		}
-		sort.Slice(entries, func(i, j int) bool { return entries[i].name < entries[j].name })
+		slices.SortFunc(entries, func(a, b entry) int { return strings.Compare(a.name, b.name) })
 		var lay *layout
 		count := false // whether the entries resolve left out count here
 		if !w.resolve {
@@ -1572,7 +1585,10 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 				count = w.countLeftOut(rv.UnsafePointer()) != nil
 			}
 		}
-		if lay != nil {
+		if lay != nil && lay.orderOnly {
+			// A resolved struct: its fields in declaration order; keys a copy added follow, sorted.
+			slices.SortStableFunc(entries, func(a, b entry) int { return lay.position(a.name) - lay.position(b.name) })
+		} else if lay != nil {
 			// A resolved container: its entries in walk order, the ones it left out included,
 			// which count without being copied.
 			present := make(map[string]reflect.Value, len(entries))

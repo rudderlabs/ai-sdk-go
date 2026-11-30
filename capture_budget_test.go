@@ -1061,3 +1061,72 @@ func TestSharedEmptyListWithLeftOutItemsIsCopiedOnce(t *testing.T) {
 	}
 	bounded(t, func() { captureValue(refs) })
 }
+
+// Each captured value of a report counts a shared container's left-out values once on its own.
+func TestEachFieldCountsLeftOutValuesItself(t *testing.T) {
+	setupAI(t, WithEmitSpans(true))
+	x := map[string]any{"z": "kept"}
+	for n := range maxWalkNodes {
+		x[fmt.Sprintf("a%06d", n)] = func() {}
+	}
+	got := captureValueFields(map[string]any{"args": x, "result": x}).value.(map[string]any)
+	for _, k := range []string{"args", "result"} {
+		if _, kept := got[k].(map[string]any)["z"]; kept {
+			t.Errorf("%s kept z after 100,000 left-out values", k)
+		}
+	}
+}
+
+// Keys a copy adds (inlineFree's mime_type for a data URI) survive in a seeded rule property.
+func TestSeededCopyKeepsKeysItAdded(t *testing.T) {
+	setupAI(t, WithEmitSpans(true))
+	part := map[string]any{"type": "uri", "uri": "data:image/png;base64,AAAA", "skip": func() {}}
+	report := captureValueFields(map[string]any{"args": map[string]any{"p": part}, "result": nil})
+	got := captureProperties(map[string]any{"p": part}, captureSeed{memo: report.memo, layouts: report.layouts})
+	want := map[string]any{"type": "blob", "mime_type": "image/png"}
+	if !reflect.DeepEqual(got["p"], want) {
+		t.Fatalf("p=%v", got["p"])
+	}
+}
+
+// A rule property reusing a tool value counts what the tool report left out, end to end, for
+// a recorded tool call and an MCP tool call.
+func TestRulePropertiesCountWhatTheToolReportLeftOut(t *testing.T) {
+	self := make([]any, maxWalkNodes)
+	for n := range self {
+		self[n] = self // each a cycle: left out
+	}
+	x := map[string]any{"a": self, "z": "kept"}
+	rule := EventRules{Tools: map[string]ToolEventRule{"lookup": {Event: "looked_up",
+		Properties: func(map[string]any, any) map[string]any { return map[string]any{"x": x} }}}}
+	r := setupAI(t, WithEmitSpans(true), WithCaptureContent(true), WithEventRules(rule))
+	_, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+	i.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Result: x, Error: Ptr(false)})
+	i.End(EndOptions{})
+	if got, _ := r.props(t, "looked_up")["x"].(map[string]any); got["z"] != nil {
+		t.Errorf("tool call: x=%v", got)
+	}
+	mrule := EventRules{Tools: map[string]ToolEventRule{"t": rule.Tools["lookup"]}}
+	s := workspaceServer("rule-left-out", nil)
+	mr := wrap(t, s, Options{EventRules: mrule})
+	w, _ := instances.get(s)
+	rc := w.begin(mcpbridge.Request{Ctx: context.Background(), RegisteredTools: []mcpbridge.Tool{{Name: "t", Schema: map[string]any{"type": "object"}}}})
+	rc.ToolCall("t", nil, false, nil, "")
+	rc.ToolDone(mcpbridge.Outcome{Result: map[string]any{"structuredContent": x}})
+	if got, _ := mr.props(t, "looked_up")["x"].(map[string]any); got["z"] != nil {
+		t.Errorf("MCP: x=%v", got)
+	}
+}
+
+type encodedFunc func()
+
+func (encodedFunc) MarshalJSON() ([]byte, error) { return []byte(`"encoded"`), nil }
+
+// In Go, a function type with its own marshaler is encoded through it, as encoding/json does.
+func TestFunctionTypeWithAMarshalerIsEncoded(t *testing.T) {
+	setupAI(t, WithEmitSpans(true))
+	got := captureContent(map[string]any{"f": encodedFunc(func() {}), "g": func() {}}).(map[string]any)
+	if !reflect.DeepEqual(got, map[string]any{"f": "encoded"}) {
+		t.Fatalf("captured %v", got)
+	}
+}
