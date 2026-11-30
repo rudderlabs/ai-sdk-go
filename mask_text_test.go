@@ -165,6 +165,23 @@ func TestMaskPlainPathWhenFoldedViewEqualsText(t *testing.T) {
 	}
 }
 
+// Compiled rules outlive garbage collections: compiling them takes about 4,000 allocations, which
+// the content benchmarks' allocation budgets would catch on every collection.
+func TestMaskKeepsCompiledRulesAcrossGC(t *testing.T) {
+	for range 4 * runtime.GOMAXPROCS(0) {
+		maskBuiltIn("warm up")
+	}
+	runtime.GC()
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	maskBuiltIn("Thanks, see you tomorrow.")
+	runtime.ReadMemStats(&after)
+	if n := after.Mallocs - before.Mallocs; n > 100 {
+		t.Fatalf("masking a short text after two collections took %d allocations", n)
+	}
+}
+
 // Masking 4 KB of prose or of digit-dense text, alone and from every CPU at once.
 func BenchmarkMaskBuiltIn(b *testing.B) {
 	for _, tc := range []struct{ name, text string }{

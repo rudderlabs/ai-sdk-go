@@ -1,8 +1,9 @@
 package rudderstackai
 
 import (
+	"runtime"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -73,9 +74,23 @@ func compileRules() []*regexp2.Regexp {
 	return out
 }
 
-// ruleSets gives each goroutine that is masking its own compiled rules: regexp2 takes a lock on
-// the Regexp for every match call, and goroutines sharing one queue on it.
-var ruleSets = &sync.Pool{New: func() any { rules := compileRules(); return &rules }}
+// ruleCopies holds GOMAXPROCS copies of the compiled rules, each compiled on first use and kept,
+// and masking calls take turns over them: regexp2 takes a lock on the Regexp for every match call,
+// and goroutines masking at once with one copy queue on it.
+var (
+	ruleCopies = make([]atomic.Pointer[[]*regexp2.Regexp], runtime.GOMAXPROCS(0))
+	ruleTurn   atomic.Uint32
+)
+
+func builtInRules() []*regexp2.Regexp {
+	c := &ruleCopies[ruleTurn.Add(1)%uint32(len(ruleCopies))]
+	if rules := c.Load(); rules != nil {
+		return *rules
+	}
+	rules := compileRules()
+	c.CompareAndSwap(nil, &rules)
+	return *c.Load()
+}
 
 func digits(s string) string {
 	var b strings.Builder
@@ -184,11 +199,7 @@ func checkIBAN(m string) bool {
 
 // maskBuiltIn replaces emails, phone numbers, cards, IPs, IDs and keys/tokens with tokens. When a
 // pattern runs out of time the whole text becomes redactionTimedOut (reported).
-func maskBuiltIn(text string) string {
-	rules := ruleSets.Get().(*[]*regexp2.Regexp)
-	defer ruleSets.Put(rules)
-	return maskWith(redactRules, *rules, text)
-}
+func maskBuiltIn(text string) string { return maskWith(redactRules, builtInRules(), text) }
 
 func maskWith(rules []redactRule, compiled []*regexp2.Regexp, text string) string {
 	if isFolded(text) {

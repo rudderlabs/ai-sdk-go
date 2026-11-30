@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"weak"
@@ -567,9 +567,12 @@ func TestAgentTextWithheldOnMaskingTimeout(t *testing.T) {
 	// Rule 0 runs only where "-----BEGIN" starts.
 	slow := regexp2.MustCompile(`\G(?:-----BEGIN(a+)+$)`, regexp2.None)
 	slow.MatchTimeout = time.Millisecond
-	saved := ruleSets
-	ruleSets = &sync.Pool{New: func() any { rules := compileRules(); rules[0] = slow; return &rules }}
-	t.Cleanup(func() { ruleSets = saved })
+	saved := ruleCopies
+	rules := compileRules()
+	rules[0] = slow
+	ruleCopies = make([]atomic.Pointer[[]*regexp2.Regexp], 1)
+	ruleCopies[0].Store(&rules)
+	t.Cleanup(func() { ruleCopies = saved })
 	o := &options{}
 	if got := o.maskedText("-----BEGIN"+strings.Repeat("a", 40)+"!", maxTextLength); got != "" {
 		t.Fatalf("maskedText = %q, want it withheld", got)
