@@ -939,16 +939,13 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 		size := 0
 		if _, declared := rc.declaredRule(); declared && !failed {
 			// Rule properties reuse this report's content instead of serializing again.
-			resultContent = captureResolved(o.Result, func(resolved any) {
-				b, _ := compactJSON(resolved)
-				_ = json.Unmarshal(b, &result)
-			})
+			resultContent = captureResolved(o.Result, func(resolved any) { result = resolvedObject(resolved) })
 			size = resultContent.size
 			source := o.Result
 			if original != nil {
 				source = original
 			}
-			seedMCPResult(&walk{memo: resultContent.memo}, source, resultContent.value)
+			seedMCPResult(&walk{memo: resultContent.memo}, source, resultContent.whole)
 		} else {
 			// Nothing is stored: the base encoding gives the classification inputs and size.
 			b, _ := captureEncoded(o.Result)
@@ -1236,7 +1233,7 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, captured .
 	}
 	var seeds []captureSeed
 	if len(captured) > 0 {
-		seeds = append(seeds, captureSeed{memo: captured[0].memo})
+		seeds = append(seeds, captureSeed{memo: captured[0].memo, layouts: captured[0].layouts})
 	}
 	sdk := map[string]any{}
 	for _, key := range []string{"argument_keys", "invalid_arguments", "request_id", "tool_name", "client_title"} {
