@@ -11,27 +11,25 @@ head=$2
 # The published modules; internal/conformance and examples are not published.
 modules=(. rudderopenai rudderanthropic ruddergenai rudderbedrock rudderotel cmd/aicheck)
 
-# Prints "<path> <version> <direct|indirect>" for each require of the go.mod on stdin.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# requires <ref> <file> <out> writes "<path> <version> <direct|indirect>" for each require of
+# <ref>:<file>. Go's own parser reads the file, so quoting or layout can't hide a module.
 requires() {
-  awk '
-    /^require[ \t]*\(/ { block = 1; next }
-    block && /^\)/ { block = 0; next }
-    block || /^require[ \t]/ {
-      line = $0
-      sub(/^require[ \t]+/, "", line)
-      kind = line ~ /\/\/[ \t]*indirect[ \t]*(;|$)/ ? "indirect" : "direct"
-      sub(/[ \t]*\/\/.*/, "", line)
-      $0 = line
-      if (NF == 2) print $1, $2, kind
-    }
-  '
+  git show "$1:$2" > "$tmp/go.mod"
+  go mod edit -json "$tmp/go.mod" |
+    jq -r '.Require[]? | "\(.Path) \(.Version) \(if .Indirect then "indirect" else "direct" end)"' > "$3"
 }
 
 for module in "${modules[@]}"; do
   file="${module#.}/go.mod"
   file="${file#/}"
-  # A module new in head has no floors to raise.
+  # A module added or removed has no floors to raise.
   git cat-file -e "$base:$file" 2>/dev/null || continue
+  git cat-file -e "$head:$file" 2>/dev/null || continue
+  requires "$base" "$file" "$tmp/base"
+  requires "$head" "$file" "$tmp/head"
   awk -v module="$module" '
     # Semantic version precedence (semver.org, item 11); build metadata such as +incompatible is ignored.
     function semcmp(a, b,    i, ra, rb, pa, pb, na, nb, da, db) {
@@ -55,10 +53,11 @@ for module in "${modules[@]}"; do
       }
       return na < nb ? -1 : na > nb
     }
-    # Base versions count whether direct or indirect: making a dependency direct at a higher version raises its floor.
-    NR == FNR { old[$1] = $2; next }
+    # Base versions count whether direct or indirect: making a dependency direct at a higher version
+    # raises its floor. Of duplicate lines, Go uses the highest.
+    NR == FNR { if (!($1 in old) || semcmp($2, old[$1]) > 0) old[$1] = $2; next }
     # Modules of this repo move with each release (release-please), not as third-party floors.
     $1 == "github.com/rudderlabs/ai-sdk-go" || index($1, "github.com/rudderlabs/ai-sdk-go/") == 1 { next }
     $3 == "direct" && ($1 in old) && semcmp($2, old[$1]) > 0 { print module ": " $1 " " old[$1] " -> " $2 }
-  ' <(git show "$base:$file" | requires) <(git show "$head:$file" | requires)
+  ' "$tmp/base" "$tmp/head"
 done

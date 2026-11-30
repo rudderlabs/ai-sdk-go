@@ -32,6 +32,16 @@ jobs:
           # The PR merged into its base, plus the base as its first parent.
           fetch-depth: 2
 
+      # The check reads go.mod files with go mod edit; it downloads no modules.
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Test the check
+        run: .github/scripts/check-require-floors_test.sh
+
       - name: Check the published modules' direct requires
         env:
           FLOOR_BUMP: ${{ contains(github.event.pull_request.labels.*.name, 'floor-bump') }}
