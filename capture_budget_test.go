@@ -588,6 +588,7 @@ func TestNonContentFieldsMatchMain(t *testing.T) {
 		"nan":                 {value: map[string]any{"n": math.NaN()}},
 		"func":                {value: map[string]any{"f": func() {}, "ok": 1}},
 		"bool keys":           {value: map[bool]int{true: 1}},
+		"interface keys":      {value: map[any]int{"a": 1, 2: 2}},
 		"complex":             {value: []any{complex(1, 2)}},
 		"nested rejects":      {value: map[string]any{"ok": []any{1, "a"}, "bad": map[string]any{"c": make(chan int)}}},
 		"byte array pointer":  {value: map[string]any{"a": &[3]byte{7, 8, 9}}},
@@ -1223,5 +1224,149 @@ func TestBytesWithAnElementMarshalerKeepMainsEncoding(t *testing.T) {
 	r := captureValueFields(map[string]any{"args": map[string]any{}, "result": result})
 	if want := captureSize(result); r.sizes["result"] != want || want <= 0 {
 		t.Fatalf("size=%d, main %d", r.sizes["result"], want)
+	}
+}
+
+// RawMessage can be written by encoding/json even when main's resolve cannot decode it.
+// Sizes retain that encoding while content, MCP decoding and rule seeds retain the omission.
+func TestRawMessageUndecodableSizesMatchMain(t *testing.T) {
+	smallBudget(t)
+	for _, spans := range []bool{false, true} {
+		for _, limit := range []int{64 * maxWalkNodes, 0} {
+			maxWholeValues = limit
+			for name, raw := range map[string]json.RawMessage{"nil": nil, "overflow": []byte("1e400")} {
+				t.Run(fmt.Sprintf("%s/spans=%t/limit=%d", name, spans, limit), func(t *testing.T) {
+					r := setupAI(t, WithEmitSpans(spans), WithCaptureContent(true), WithEventRules(EventRules{
+						Tools: map[string]ToolEventRule{"raw": {Event: "raw_result"}},
+					}))
+					for shape, result := range map[string]any{
+						"leaf": raw,
+						"map":  map[string]any{"raw": raw, "ok": 1},
+						"list": []any{raw, 1, raw},
+						"struct": struct {
+							Raw json.RawMessage `json:"raw"`
+							OK  int             `json:"ok"`
+						}{raw, 1},
+					} {
+						holder := map[string]any{"args": map[string]any{}, "result": result}
+						got, want := captureValueFields(holder), mainReport(holder)
+						holderKey, _ := serializerIdentity(reflect.ValueOf(holder))
+						delete(want.memo, holderKey)
+						if got.size != captureSize(holder) || got.sizes["result"] != captureSize(result) {
+							t.Errorf("%s: sizes=%d %v, main=%d result=%d", shape, got.size, got.sizes, captureSize(holder), captureSize(result))
+						}
+						if !same(got.value, want.value) || !sameMemo(got.memo, want.memo) {
+							t.Errorf("%s: content or rule seeds differ from main", shape)
+						}
+						mcp := captureResolved(result, func(resolved any) {
+							var want map[string]any
+							b, _ := compactJSON(resolved)
+							_ = json.Unmarshal(b, &want)
+							if got := resolvedObject(resolved); !same(got, want) {
+								t.Errorf("%s: MCP view=%v, main=%v", shape, got, want)
+							}
+						})
+						if mcp.size != captureSize(result) || !same(mcp.whole, mainReport(result).value) {
+							t.Errorf("%s: MCP size or whole copy differs from main", shape)
+						}
+					}
+					_, in := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+					in.RecordToolCalls(ToolCall{ID: "t", Name: "raw", Result: raw, Error: Ptr(false)})
+					in.End(EndOptions{})
+					if got := r.props(t, "raw_result")["result_size_bytes"]; got != captureSize(raw) {
+						t.Errorf("tool event size=%v, main=%d", got, captureSize(raw))
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestRawMessageEscapesPastCapMatchMain(t *testing.T) {
+	smallBudget(t)
+	maxWholeValues = 0
+	for _, spans := range []bool{false, true} {
+		setupAI(t, WithEmitSpans(spans))
+		raw := json.RawMessage("\"<>&\u2028\u2029\"")
+		holder := map[string]any{"args": raw, "result": map[string]any{"raw": raw}}
+		got := captureValueFields(holder)
+		if got.size != captureSize(holder) || got.sizes["args"] != captureSize(raw) || got.sizes["result"] != captureSize(holder["result"]) {
+			t.Fatalf("spans=%t: sizes=%d %v, main=%d args=%d result=%d", spans, got.size, got.sizes, captureSize(holder), captureSize(raw), captureSize(holder["result"]))
+		}
+	}
+}
+
+var budgetByteCalls int
+
+type countedBudgetByte uint8
+
+func (countedBudgetByte) MarshalJSON() ([]byte, error) {
+	budgetByteCalls++
+	return []byte(`"b"`), nil
+}
+
+// Sharing a byte value never multiplies its element marshaler calls in the linear size pass.
+func TestMarshaledBytesInSharedGraphAreSizedOnce(t *testing.T) {
+	smallBudget(t)
+	maxWholeValues = 0
+	for _, spans := range []bool{false, true} {
+		setupAI(t, WithEmitSpans(spans))
+		leaf := []countedBudgetByte{1}
+		var graph any = leaf
+		want := captureSize(leaf)
+		for range 17 {
+			graph = map[string]any{"a": graph, "b": graph}
+			want = 2*want + len(`{"a":,"b":}`)
+		}
+		budgetByteCalls = 0
+		var got captureReport
+		bounded(t, func() { got = captureValueFields(map[string]any{"args": graph, "result": graph}) })
+		if got.sizes["args"] != want || got.sizes["result"] != want {
+			t.Errorf("sizes=%v, main=%d", got.sizes, want)
+		}
+		if budgetByteCalls != 1 {
+			t.Errorf("element marshaler ran %d times for one distinct byte value", budgetByteCalls)
+		}
+		// The layout preserves main's omission of named byte elements and its list placeholders.
+		holder := map[string]any{"args": leaf, "result": []any{leaf, "kept"}}
+		r, wantReport := captureValueFields(holder), mainReport(holder)
+		holderKey, _ := serializerIdentity(reflect.ValueOf(holder))
+		delete(wantReport.memo, holderKey)
+		if !same(r.value, wantReport.value) || !sameMemo(r.memo, wantReport.memo) || r.size != captureSize(holder) {
+			t.Errorf("binary content, seeds or size differ from main: %v vs %v", r.value, wantReport.value)
+		}
+		list := r.value.(map[string]any)["result"].([]any)
+		wantList := []any{"kept"}
+		if spans {
+			wantList = []any{nil, "kept"}
+		}
+		if !same(list, wantList) {
+			t.Errorf("binary list content=%v, main=%v", list, wantList)
+		}
+	}
+}
+
+// A byte argument's original encoding never sends an unrelated result through a whole pass.
+func TestMarshaledByteArgsDoNotForceSharedResultEncoding(t *testing.T) {
+	smallBudget(t)
+	maxWholeValues = 0
+	for _, spans := range []bool{false, true} {
+		setupAI(t, WithEmitSpans(spans))
+		args := []countedBudgetByte{1}
+		wantArgs := captureSize(args)
+		// The result has only 18 distinct containers, regardless of its expanded encoding.
+		// Computing main's size by recurrence avoids expanding it in the reference too.
+		result := sharedMaps(17)
+		wantResult := captureSize(map[string]any{"leaf": "v"})
+		for range 17 {
+			wantResult = 2*wantResult + len(`{"a":,"b":}`)
+		}
+		budgetByteCalls = 0
+		bounded(t, func() {
+			got := captureValueFields(map[string]any{"args": args, "result": result})
+			if got.sizes["args"] != wantArgs || got.sizes["result"] != wantResult || budgetByteCalls != 1 {
+				t.Errorf("sizes=%v, main args=%d result=%d; element calls=%d", got.sizes, wantArgs, wantResult, budgetByteCalls)
+			}
+		})
 	}
 }
