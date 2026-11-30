@@ -10,6 +10,7 @@ import (
 	"os"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -411,6 +412,20 @@ func TestCutMediaLosesItsPayload(t *testing.T) {
 				}
 			}
 		}
+		// A blob part cut before its type loses its content, as inlineFree removes it.
+		for name, v := range map[string]any{
+			"blob map": map[string]any{"content": "SECRET", "padding": filler(maxWalkNodes), "type": "blob"},
+			"blob struct": struct {
+				Content string `json:"content"`
+				Padding []any  `json:"padding"`
+				Type    string `json:"type"`
+			}{"SECRET", filler(maxWalkNodes), "image-data"},
+		} {
+			m, _ := captureContent(map[string]any{"c": v}).(map[string]any)["c"].(map[string]any)
+			if _, kept := m["content"]; kept == spans {
+				t.Errorf("spans=%t %s: content kept=%t", spans, name, kept)
+			}
+		}
 		// Within the budget a non-media map keeps its data.
 		got := captureContent(map[string]any{"data": "x", "padding": filler(maxWalkNodes), "type": "note"}).(map[string]any)
 		if got["data"] != "x" {
@@ -539,22 +554,23 @@ func TestNonContentFieldsMatchMain(t *testing.T) {
 		"budgetTagged struct": {value: &budgetTagged{BudgetEmbedded: BudgetEmbedded{"p", 2}, Hidden: "h", Count: 3, Ratio: &ratio, Flag: true, Zero: zeroer{1},
 			F32: 0.1, Shared: shared, Again: shared, Number: "12.50", When: time.Date(2026, 1, 2, 3, 4, 5, 6, time.UTC), Big: math.MaxUint64, Small: -3,
 			Raw: json.RawMessage(`{"k":"v"}`)}},
-		"marshalers":      {value: map[string]any{"p1": pm, "p2": pm, "v": valueMarshaler{"x"}, "keys": map[budgetTextKey]int{{"a"}: 1, {"b"}: 2}}},
-		"time":            {value: []any{time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}},
-		"strings":         {value: map[string]any{"html": "<a href='x'>&</a>", "bad": "\xff\xfe", "uri": "data:image/png;base64,AAAA", "u": "é😀"}},
-		"numbers":         {value: []any{float32(0.1), 1e21, 1e-7, math.Copysign(0, -1), int64(math.MinInt64), uint64(math.MaxUint64), json.Number("1.50")}},
-		"media":           {value: map[string]any{"type": "image", "data": "AAAA", "mime_type": "image/png"}},
-		"buffer":          {value: map[string]any{"type": "Buffer", "data": []any{1, 2, 3}}},
-		"nils":            {value: map[string]any{"p": (*BudgetEmbedded)(nil), "m": map[string]any(nil), "s": []any(nil), "e": []any{}, "i": any(nil)}},
-		"cycle":           {value: cycle},
-		"deeper than cap": {value: deep},
-		"byte array":      {value: map[string]any{"b": [4]byte{1, 2, 3, 4}}, lossy: true},
-		"byte slice":      {value: map[string]any{"b": []byte{1, 2, 3}}},
-		"raw message":     {value: map[string]any{"r": json.RawMessage(`{"b": 1.0, "a": [1e2]}`)}, lossy: true},
-		"nan":             {value: map[string]any{"n": math.NaN()}, lossy: true},
-		"func":            {value: map[string]any{"f": func() {}, "ok": 1}, lossy: true},
-		"bool keys":       {value: map[bool]int{true: 1}, lossy: true},
-		"complex":         {value: []any{complex(1, 2)}, lossy: true},
+		"marshalers":          {value: map[string]any{"p1": pm, "p2": pm, "v": valueMarshaler{"x"}, "keys": map[budgetTextKey]int{{"a"}: 1, {"b"}: 2}}},
+		"time":                {value: []any{time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}},
+		"strings":             {value: map[string]any{"html": "<a href='x'>&</a>", "bad": "\xff\xfe", "uri": "data:image/png;base64,AAAA", "u": "é😀"}},
+		"numbers":             {value: []any{float32(0.1), 1e21, 1e-7, math.Copysign(0, -1), int64(math.MinInt64), uint64(math.MaxUint64), json.Number("1.50")}},
+		"media":               {value: map[string]any{"type": "image", "data": "AAAA", "mime_type": "image/png"}},
+		"buffer":              {value: map[string]any{"type": "Buffer", "data": []any{1, 2, 3}}},
+		"nils":                {value: map[string]any{"p": (*BudgetEmbedded)(nil), "m": map[string]any(nil), "s": []any(nil), "e": []any{}, "i": any(nil)}},
+		"cycle":               {value: cycle},
+		"deeper than cap":     {value: deep},
+		"byte array":          {value: map[string]any{"b": [4]byte{1, 2, 3, 4}}, lossy: true},
+		"byte slice":          {value: map[string]any{"b": []byte{1, 2, 3}}},
+		"raw message":         {value: map[string]any{"r": json.RawMessage(`{"b": 1.0, "a": [1e2]}`)}, lossy: true},
+		"nan":                 {value: map[string]any{"n": math.NaN()}, lossy: true},
+		"func":                {value: map[string]any{"f": func() {}, "ok": 1}, lossy: true},
+		"bool keys":           {value: map[bool]int{true: 1}, lossy: true},
+		"complex":             {value: []any{complex(1, 2)}, lossy: true},
+		"number past float64": {value: map[string]any{"n": json.Number("1e400"), "ok": true, "list": []any{json.Number("-1e999"), 1}}},
 	}
 	defer func(saved int) { maxWholeValues = saved }(maxWholeValues)
 	for _, spans := range []bool{false, true} {
@@ -840,4 +856,30 @@ func TestCutMessagesKeepRoleAndParts(t *testing.T) {
 			}
 		}
 	}
+}
+
+type manyOnes struct{ n int }
+
+func (m *manyOnes) MarshalJSON() ([]byte, error) {
+	return []byte("[" + strings.TrimSuffix(strings.Repeat("1,", m.n), ",") + "]"), nil
+}
+
+// A serializer's output shared by many references is sized and decoded once past the cap.
+func TestSharedSerializerOutputIsReadOnce(t *testing.T) {
+	setupAI(t, WithEmitSpans(true))
+	one := &manyOnes{n: 20000}
+	refs := make([]any, 100000)
+	for n := range refs {
+		refs[n] = one
+	}
+	raw, _ := one.MarshalJSON()
+	bounded(t, func() {
+		if r := captureValue(refs); r.size != 2+len(refs)*len(raw)+len(refs)-1 {
+			t.Errorf("size=%d", r.size)
+		}
+		resolved, _ := resolveCapture(map[string]any{"r": refs, "isError": true}, nil, false, false)
+		if got := resolvedObject(resolved); got["isError"] != true || len(got["r"].([]any)) != len(refs) {
+			t.Errorf("view isError=%v", got["isError"])
+		}
+	})
 }

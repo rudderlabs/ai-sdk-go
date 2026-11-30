@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -813,6 +814,8 @@ func (z *wholeSizes) measure(v any) (int, bool) {
 			n = addSize(n, len(x)-1) // commas
 		}
 		return z.remember(key, shared, n)
+	case serialized:
+		return len(x.raw), true // encoding/json writes the compact bytes it produced, as they are
 	case []any:
 		if x == nil {
 			return len("null"), true
@@ -871,8 +874,7 @@ type decodedView struct{ value any }
 func (j jsonViews) view(v any) (any, bool) {
 	switch x := v.(type) {
 	case serialized:
-		var out any
-		return out, json.Unmarshal(x.raw, &out) == nil
+		return j.container(x.raw, func() (any, bool) { return decodeJSON(x.raw) })
 	case map[string]any:
 		if x == nil {
 			return nil, true
@@ -909,8 +911,16 @@ func (j jsonViews) view(v any) (any, bool) {
 	if err != nil {
 		return nil, false
 	}
+	return decodeJSON(b)
+}
+
+// decodeJSON is json.Unmarshal into any. As for the whole result, a value it cannot represent (a
+// number past float64) is left nil and the rest is kept.
+func decodeJSON(b []byte) (any, bool) {
 	var out any
-	return out, json.Unmarshal(b, &out) == nil
+	err := json.Unmarshal(b, &out)
+	var typeErr *json.UnmarshalTypeError
+	return out, err == nil || errors.As(err, &typeErr)
 }
 
 func (j jsonViews) container(x any, decode func() (any, bool)) (any, bool) {
@@ -1460,11 +1470,12 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 			}
 		}
 		if w.cuts != cuts {
-			media := false
+			media, blob := false, false
 			for _, entry := range entries {
-				media = media || mediaKeys[entry.name] || (entry.name == "type" && mediaType(entry.value))
+				m, b := markers(entry.name, entry.value)
+				media, blob = media || m, blob || b
 			}
-			dropPayload(m, media)
+			w.cutPayload(m, media, blob)
 		}
 		if !w.resolve && !w.legacy && isBytes(m) {
 			w.omitted = true
@@ -1485,7 +1496,8 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		cuts := w.cuts
 		names := w.structFields(rv, m)
 		if w.cuts != cuts {
-			dropPayload(m, structMedia(rv))
+			media, blob := structMarkers(rv)
+			w.cutPayload(m, media, blob)
 		}
 		if w.resolve && w.order != nil && len(m) > 1 {
 			w.order[reflect.ValueOf(m).UnsafePointer()] = names
@@ -1855,58 +1867,72 @@ func (w *walk) capacity(n int) int {
 	return n
 }
 
-// dropPayload removes a cut media or Buffer value's payload: its marker may be among the values
-// the budget left out.
-func dropPayload(m map[string]any, media bool) {
+// cutPayload removes what a cut value may still hold of a payload, since its marker may be among
+// the values the budget left out: media and Buffer values lose their payload keys, and a blob part
+// its content, as inlineFree removes it.
+func (w *walk) cutPayload(m map[string]any, media, blob bool) {
 	if media {
 		for k := range payloadKeys {
 			delete(m, k)
 		}
 	}
+	if blob && !w.legacy {
+		delete(m, "content")
+	}
 }
 
-// mediaType is whether a `type` value marks media or a Buffer, read through pointers and
-// interfaces without running app code. A value with its own encoder counts, since its text is
-// unknown.
-func mediaType(v reflect.Value) bool {
+// markers is what one entry of a cut map or struct says about its payload. The `type` value is
+// read through pointers and interfaces without running app code; one with its own encoder counts
+// as a marker, since its text is unknown.
+func markers(name string, value reflect.Value) (media, blob bool) {
+	if mediaKeys[name] {
+		return true, false
+	}
+	if name != "type" {
+		return false, false
+	}
+	text, known := typeText(value)
+	return !known || mediaTypes[text] || text == "Buffer", !known || text == "blob" || text == "image-data" || text == "file-data"
+}
+
+func typeText(v reflect.Value) (text string, known bool) {
 	for range maxWalkDepth {
 		if !v.IsValid() {
-			return false
+			return "", true
 		}
 		if v.Type() == serializedType {
 			v = reflect.ValueOf(v.Interface().(serialized).value)
 			continue
 		}
 		if _, custom := customTarget(v); custom {
-			return true
+			return "", false
 		}
 		switch v.Kind() {
 		case reflect.Pointer, reflect.Interface:
 			if v.IsNil() {
-				return false
+				return "", true
 			}
 			v = v.Elem()
 			continue
 		case reflect.String:
-			return v.Type() != jsonNumberType && (mediaTypes[v.String()] || v.String() == "Buffer")
+			if v.Type() == jsonNumberType {
+				return "", true
+			}
+			return v.String(), true
 		}
-		return false
+		return "", true
 	}
-	return false
+	return "", true
 }
 
-// structMedia is whether a struct's JSON fields mark it as media, as stripMap reads a map's keys.
-// Fields are read without their omission rules, so no app IsZero runs.
-func structMedia(rv reflect.Value) bool {
+// structMarkers is markers over a struct's JSON fields, read without their omission rules, so no
+// app IsZero runs.
+func structMarkers(rv reflect.Value) (media, blob bool) {
 	for _, f := range cachedJSONFields(rv.Type()) {
-		if mediaKeys[f.name] {
-			return true
-		}
-		if f.name == "type" && mediaType(fieldAt(rv, f.index)) {
-			return true
-		}
+		m, b := markers(f.name, fieldAt(rv, f.index))
+		media, blob = media || m, blob || b
 	}
-	return false
+	return media, blob
 }
 
 // fieldAt follows a field's promotion path; invalid past a nil embedded pointer.
