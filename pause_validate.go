@@ -109,7 +109,7 @@ func validPendingRecords(records []map[string]any, kinds map[string]string, call
 		if v, exists := p["span_source"]; exists && restoredSpanSource(v) == nil {
 			return false
 		}
-		if v, exists := p["error_types"]; exists && !validCounts(v) {
+		if v, exists := p["error_types"]; exists && !calls && !validCounts(v) {
 			return false
 		}
 		if calls {

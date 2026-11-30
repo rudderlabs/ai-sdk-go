@@ -182,3 +182,21 @@ func TestSDK6951SnapshotStaysReadableByMain(t *testing.T) {
 		}
 	}
 }
+
+// Released readers ignore an error_types key on a pending call record; so does this one.
+func TestSDK6951IgnoresErrorTypesOnPendingCalls(t *testing.T) {
+	r := sdk6951Setup(t)
+	var s PausedInteraction
+	if err := json.Unmarshal([]byte(`{"interaction_id":"old","conversation_id":"c","trigger":"user","pause_count":1,"total_paused_ms":0,"paused_at":1,`+
+		`"pending_calls":[{"provider":"openai","model":"gpt-4o","call_count":1,"input_tokens":10,"error_types":null}]}`), &s); err != nil {
+		t.Fatal(err)
+	}
+	_, i := StartInteraction(context.Background(), InteractionOptions{Resume: &s, UserID: "u"})
+	if i.ID() != "old" {
+		t.Fatal("rejected the snapshot")
+	}
+	i.End(EndOptions{})
+	if got := lastResponse(t, r)["llm_call_count"]; got != 1 {
+		t.Fatalf("llm_call_count = %v, want 1", got)
+	}
+}
