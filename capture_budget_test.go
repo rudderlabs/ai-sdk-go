@@ -564,12 +564,19 @@ func TestNonContentFieldsMatchMain(t *testing.T) {
 		deep = map[string]any{"d": deep}
 	}
 	pm := &ptrMarshaler{n: 7}
+	rawRefs, rawLeaf := sharedRawSizeValue(8)
 	corpus := map[string]struct {
 		value any
 	}{
-		"shared maps":     {value: sharedMaps(12)},
-		"shared arrays":   {value: sharedArrays(12)},
-		"shared pointers": {value: map[string]any{"a": shared, "b": []any{shared, shared}}},
+		"stateful byte marshaler": {value: []statefulSizeByte{1}},
+		"quoted HTML":             {value: quotedHTMLSize{Text: "<>&"}},
+		"nested nil bytes":        {value: map[string]any{"nil": []byte(nil), "empty": []byte{}}},
+		"shared raw messages":     {value: rawRefs},
+		"empty named bytes":       {value: []any{[]markedByte{}}},
+		"budgeted byte leaves":    {value: map[string]any{"bytes": []countedBudgetByte{1}}},
+		"shared maps":             {value: sharedMaps(12)},
+		"shared arrays":           {value: sharedArrays(12)},
+		"shared pointers":         {value: map[string]any{"a": shared, "b": []any{shared, shared}}},
 		"budgetTagged struct": {value: &budgetTagged{BudgetEmbedded: BudgetEmbedded{"p", 2}, Hidden: "h", Count: 3, Ratio: &ratio, Flag: true, Zero: zeroer{1},
 			F32: 0.1, Shared: shared, Again: shared, Number: "12.50", When: time.Date(2026, 1, 2, 3, 4, 5, 6, time.UTC), Big: math.MaxUint64, Small: -3,
 			Raw: json.RawMessage(`{"k":"v"}`)}},
@@ -602,10 +609,34 @@ func TestNonContentFieldsMatchMain(t *testing.T) {
 			for _, limit := range []int{64 * maxWalkNodes, 0} {
 				t.Run(fmt.Sprintf("%s/spans=%t/limit=%d", name, spans, limit), func(t *testing.T) {
 					maxWholeValues = limit
-					want := mainReport(c.value)
-					got := captureValue(c.value)
+					fresh := func() any { statefulByteCalls, budgetByteCalls = 0, 0; return c.value }
+					reference := func(value any) captureReport {
+						if name == "stateful byte marshaler" && limit == 0 {
+							// The bounded fallback measures each distinct leaf once. Compare each
+							// original encoding from the same initial state; within the allowance,
+							// preserve main's sequential encodes and their call counts instead.
+							return mainReportWithEncodingReset(value, func() { statefulByteCalls = 0 })
+						}
+						return mainReport(value)
+					}
+					want := reference(fresh())
+					wantCalls := statefulByteCalls
+					got := captureValue(fresh())
+					if limit > 0 && statefulByteCalls != wantCalls {
+						t.Errorf("calls=%d, main=%d", statefulByteCalls, wantCalls)
+					}
 					holder := map[string]any{"args": c.value, "result": c.value}
-					fields, wantFields := captureValueFields(holder), mainReport(holder)
+					if name == "stateful byte marshaler" {
+						holder["args"] = map[string]any{}
+					}
+					fresh()
+					wantFields := reference(holder)
+					wantCalls = statefulByteCalls
+					fresh()
+					fields := captureValueFields(holder)
+					if limit > 0 && statefulByteCalls != wantCalls {
+						t.Errorf("field calls=%d, main=%d", statefulByteCalls, wantCalls)
+					}
 					// The SDK's own holder is no rule seed: a freed one could match a later map.
 					holderKey, _ := serializerIdentity(reflect.ValueOf(holder))
 					delete(wantFields.memo, holderKey)
@@ -620,11 +651,15 @@ func TestNonContentFieldsMatchMain(t *testing.T) {
 						t.Error("rule seeds differ from main's")
 					}
 					// The whole copy is built for an MCP result, which reads the resolved value.
-					mcp := captureResolved(c.value, func(any) {})
+					mcp := captureResolved(fresh(), func(any) {})
 					if !same(mcp.whole, want.value) || !same(got.value, want.value) || !same(mcp.value, want.value) {
 						t.Errorf("copy=%v whole=%v, main %v", got.value, mcp.whole, want.value)
 					}
-					resolved, _ := resolveCapture(holder, nil, false, false)
+					fresh()
+					resolved, rw := resolveCapture(holder, nil, false, false)
+					if name == "shared raw messages" && (rw.memoHits < len(rawRefs)-1 || rw.visits > 2*len(rawLeaf)+8*len(rawRefs)) {
+						t.Errorf("shared RawMessage rewalked: visits=%d hits=%d", rw.visits, rw.memoHits)
+					}
 					var mainResult map[string]any
 					b, _ := compactJSON(resolved)
 					_ = json.Unmarshal(b, &mainResult)
@@ -634,8 +669,11 @@ func TestNonContentFieldsMatchMain(t *testing.T) {
 					if !same(fields.value, wantFields.value) {
 						t.Errorf("fields copy=%v, main %v", fields.value, wantFields.value)
 					}
-					if got := captureContent(c.value); !same(got, want.value) {
+					if got := captureContent(fresh()); !same(got, want.value) {
 						t.Errorf("content=%v, main %v", got, want.value)
+					}
+					if name == "budgeted byte leaves" && budgetByteCalls != 0 {
+						t.Errorf("content-only leaf encodes=%d", budgetByteCalls)
 					}
 					props := map[string]any{"p": c.value, "s": "x"}
 					if got, want := captureProperties(props), mainProperties(props); !same(got, want) {
@@ -668,10 +706,17 @@ func sameMemo(a, b map[visit]any) bool {
 
 // mainReport is main's captureResolved, kept here as the differential's reference: the whole
 // walk, sizes by encoding, and each memo entry stripped on its own.
-func mainReport(v any) captureReport {
+func mainReport(v any) captureReport { return mainReportWithEncodingReset(v, nil) }
+
+// mainReportWithEncodingReset isolates the original encoder's input state for a memoized leaf
+// fallback oracle; a nil reset preserves main's sequential encodes.
+func mainReportWithEncodingReset(v any, reset func()) captureReport {
 	defer enterCapture()()
 	resolved, w := resolveCapture(v, nil, false, false)
 	encoded := func(v any) int {
+		if reset != nil {
+			reset()
+		}
 		if b, err := compactJSON(v); err == nil {
 			return len(b)
 		}
@@ -686,10 +731,18 @@ func mainReport(v any) captureReport {
 	sizes := map[string]int{}
 	var size int
 	if !w.usedSerializer && !w.incomplete {
-		size = captureSize(v)
+		if _, text := v.(string); text {
+			size = captureSize(v)
+		} else {
+			size = encoded(v)
+		}
 		if m, ok := v.(map[string]any); ok {
 			for k, value := range m {
-				sizes[k] = captureSize(value)
+				if _, text := value.(string); text {
+					sizes[k] = captureSize(value)
+				} else {
+					sizes[k] = encoded(value)
+				}
 			}
 		}
 	} else {
@@ -1366,6 +1419,118 @@ func TestMarshaledByteArgsDoNotForceSharedResultEncoding(t *testing.T) {
 			got := captureValueFields(map[string]any{"args": args, "result": result})
 			if got.sizes["args"] != wantArgs || got.sizes["result"] != wantResult || budgetByteCalls != 1 {
 				t.Errorf("sizes=%v, main args=%d result=%d; element calls=%d", got.sizes, wantArgs, wantResult, budgetByteCalls)
+			}
+		})
+	}
+}
+
+var statefulByteCalls int
+
+type statefulSizeByte uint8
+
+func (statefulSizeByte) MarshalJSON() ([]byte, error) {
+	statefulByteCalls++
+	return compactJSON(strings.Repeat("x", statefulByteCalls))
+}
+
+func TestToolResultStatefulByteMarshalerMatchesMain(t *testing.T) {
+	for _, spans := range []bool{false, true} {
+		r := setupAI(t, WithEmitSpans(spans), WithCaptureContent(true), WithEventRules(EventRules{
+			Tools: map[string]ToolEventRule{"stateful": {Event: "stateful_result"}},
+		}))
+		statefulByteCalls = 0
+		_, in := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+		in.RecordToolCalls(ToolCall{ID: "t", Name: "stateful", Result: []statefulSizeByte{1}, Error: Ptr(false)})
+		in.End(EndOptions{})
+		if got := r.props(t, "stateful_result")["result_size_bytes"]; got != 6 || statefulByteCalls != 2 {
+			t.Errorf("spans=%t: size=%v calls=%d, main size=6 calls=2", spans, got, statefulByteCalls)
+		}
+	}
+}
+
+type quotedHTMLSize struct {
+	Text string `json:"text,string"`
+}
+
+func TestQuotedHTMLLinearSizeMatchesMain(t *testing.T) {
+	smallBudget(t)
+	maxWholeValues = 0
+	setupAI(t, WithEmitSpans(true))
+	value := quotedHTMLSize{Text: "<>&\u2028\u2029\"\\\n\xff"}
+	got := captureValue(value)
+	if want := captureSize(value); got.size != want {
+		t.Fatalf("size=%d, main=%d", got.size, want)
+	}
+	if !same(got.value, mainReport(value).value) {
+		t.Fatal("quoted content changed")
+	}
+}
+
+func TestNestedNilBytesLinearSizeMatchesMain(t *testing.T) {
+	smallBudget(t)
+	maxWholeValues = 0
+	setupAI(t, WithEmitSpans(true))
+	value := map[string]any{"bytes": []any{[]byte(nil), []byte{}, map[string]any{"nil": []byte(nil), "empty": []byte{}}}}
+	got := captureValue(value)
+	if want := captureSize(value); got.size != want {
+		t.Fatalf("size=%d, main=%d", got.size, want)
+	}
+	resolved, _ := resolveCapture(value, nil, false, false)
+	// Main resolves both nil and empty bytes to the empty base64 string.
+	wantView := map[string]any{"bytes": []any{"", "", map[string]any{"nil": "", "empty": ""}}}
+	if view := resolvedObject(resolved); !same(view, wantView) {
+		t.Fatalf("MCP view=%v, main=%v", view, wantView)
+	}
+}
+
+func sharedRawSizeValue(refs int) ([]any, json.RawMessage) {
+	raw := json.RawMessage(`{"text":"` + strings.Repeat("x", 16<<10) + `"}`)
+	values := make([]any, refs)
+	for at := range values {
+		values[at] = raw
+	}
+	return values, raw
+}
+
+func TestSharedRawMessageUnbudgetedResolveIsBounded(t *testing.T) {
+	smallBudget(t)
+	setupAI(t, WithEmitSpans(true))
+	value, raw := sharedRawSizeValue(2048)
+	bounded(t, func() {
+		resolved, w := resolveCapture(value, nil, false, false)
+		if w.memoHits < len(value)-1 || w.visits > 2*len(raw)+4*len(value) {
+			t.Errorf("shared RawMessage rewalked: visits=%d memo hits=%d", w.visits, w.memoHits)
+		}
+		got := (&wholeSizes{layouts: w.layouts}).size(resolved, true)
+		if want := 2 + len(value)*captureSize(raw) + len(value) - 1; got != want {
+			t.Errorf("size=%d, main=%d", got, want)
+		}
+	})
+}
+
+func TestEmptyNamedBytesLinearSizeDoesNotSaturate(t *testing.T) {
+	smallBudget(t)
+	maxWholeValues = 0
+	setupAI(t, WithEmitSpans(true))
+	value := []any{[]markedByte{}}
+	if got, want := captureValue(value).size, captureSize(value); got != want || want != 4 {
+		t.Fatalf("size=%d, main=%d", got, want)
+	}
+}
+
+func TestBudgetedContentResolveNeverEncodesDroppedLeaves(t *testing.T) {
+	smallBudget(t)
+	setupAI(t, WithEmitSpans(true))
+	for name, value := range map[string]any{
+		"leaf":   make([]countedBudgetByte, maxWalkNodes+1),
+		"nested": map[string]any{"bytes": []countedBudgetByte{1}, "kept": "ok"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			budgetByteCalls = 0
+			resolved, w := resolveCapture(value, nil, true, false)
+			_, _ = w.contentWalk().strip(resolved)
+			if budgetByteCalls != 0 || len(w.leafSizes) != 0 {
+				t.Fatalf("content-only resolve encoded a dropped leaf: calls=%d sizes=%v", budgetByteCalls, w.leafSizes)
 			}
 		})
 	}
