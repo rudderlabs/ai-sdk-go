@@ -64,23 +64,24 @@ func (s starter) possible(set asciiSet) bool {
 //
 // Each search for the next match, all the starts it tries together, gets the time one regexp2 scan
 // got: re.MatchTimeout plus up to regexp2.DefaultClockPeriod, as regexp2 reads a clock that ticks
-// that often. The error names the limit only: regexp2's own quotes the whole text, and it goes to
-// the app's onError.
+// that often. A search past that time fails however it ends, with a match or without. The error
+// names the limit only: regexp2's own quotes the whole text, and it goes to the app's onError.
 func eachMatch(r *redactRule, re *regexp2.Regexp, chars []rune, fn func(*regexp2.Match)) error {
 	searching := time.Now()
+	timedOut := func() bool { return time.Since(searching)-regexp2.DefaultClockPeriod > re.MatchTimeout }
 	for at := 0; ; {
 		p := r.starts.next(chars, at)
 		if p < 0 {
+			if timedOut() {
+				return fmt.Errorf("match timeout after %v", re.MatchTimeout)
+			}
 			return nil
 		}
 		m, err := re.FindRunesMatchStartingAt(chars, p)
-		if err != nil {
+		if err != nil || timedOut() {
 			return fmt.Errorf("match timeout after %v", re.MatchTimeout)
 		}
 		if m == nil {
-			if time.Since(searching)-regexp2.DefaultClockPeriod > re.MatchTimeout {
-				return fmt.Errorf("match timeout after %v", re.MatchTimeout)
-			}
 			at = p + 1
 			continue
 		}

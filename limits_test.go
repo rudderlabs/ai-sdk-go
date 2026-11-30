@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -555,6 +556,43 @@ func TestRedactionTimeoutAfterAMatchSendsPlaceholder(t *testing.T) {
 				t.Fatalf("masked = %q; want the placeholder", got)
 			}
 			if got := seen.all(); len(got) != 1 || got[0] != (ErrorInfo{Kind: KindRedactionTimeout, Where: "redaction pattern slow"}) {
+				t.Fatalf("hook saw %+v", got)
+			}
+		})
+	}
+}
+
+// A search whose time is up gives the placeholder, even when its last try matches or it runs out of
+// starts. The starter's scan counts toward the search, as a long run of failed tries does.
+func TestRedactionTimeoutWhenASearchEndsLate(t *testing.T) {
+	for _, tc := range []struct {
+		name, text string
+		late       func(chars []rune, from int) bool
+	}{
+		{"first match", "say x", func([]rune, int) bool { return true }},
+		{"after a match", "x x", func(_ []rune, from int) bool { return from > 0 }},
+		{"no match", "say y", func([]rune, int) bool { return true }},
+		{"folded view", "say x​", func(chars []rune, _ int) bool { return !slices.Contains(chars, '​') }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seen := &seenErrors{}
+			setupAI(t, WithOnError(seen.hook))
+			re := regexp2.MustCompile(`\Gx`, regexp2.None)
+			re.MatchTimeout = time.Millisecond
+			late := starter{next: func(chars []rune, from int) int {
+				if tc.late(chars, from) {
+					time.Sleep(re.MatchTimeout + regexp2.DefaultClockPeriod + 20*time.Millisecond)
+				}
+				if p := slices.Index(chars[from:], 'x'); p >= 0 {
+					return from + p
+				}
+				return -1
+			}}
+			rules := []redactRule{{name: "late", token: "secret", starts: late}}
+			if got := maskWith(rules, []*regexp2.Regexp{re}, tc.text); got != redactionTimedOut {
+				t.Fatalf("masked = %q; want the placeholder", got)
+			}
+			if got := seen.all(); len(got) != 1 || got[0] != (ErrorInfo{Kind: KindRedactionTimeout, Where: "redaction pattern late"}) {
 				t.Fatalf("hook saw %+v", got)
 			}
 		})
