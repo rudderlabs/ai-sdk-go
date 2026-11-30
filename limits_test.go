@@ -274,6 +274,28 @@ func TestRedactionTimeoutInFoldedViewSendsPlaceholder(t *testing.T) {
 	}
 }
 
+// The error onError gets for a masking timeout names the time limit, never the text it was masking:
+// regexp2's own timeout error quotes the whole input. Text view and folded view alike.
+func TestRedactionTimeoutErrorLeavesTheTextOut(t *testing.T) {
+	const email = "jane.doe@example.com"
+	for _, text := range []string{
+		email + " " + strings.Repeat("a", 40) + "!",
+		email + " " + strings.Repeat("aaaa\u200b", 10) + "!",
+	} {
+		var messages []string
+		setupAI(t, WithOnError(func(err error, _ ErrorInfo) { messages = append(messages, err.Error()) }))
+		slow := regexp2.MustCompile(`\G(?:(a+)+$)`, regexp2.None)
+		slow.MatchTimeout = time.Millisecond
+		rules := []redactRule{{name: "slow", token: "secret", starts: anywhere}}
+		if got := maskWith(rules, []*regexp2.Regexp{slow}, text); got != redactionTimedOut {
+			t.Fatalf("masked = %q; want the placeholder", got)
+		}
+		if len(messages) != 1 || strings.Contains(messages[0], email) || strings.Contains(messages[0], "aaaa") {
+			t.Fatalf("onError got %q", messages)
+		}
+	}
+}
+
 func TestTimedOutTextSkipsTheRedactHook(t *testing.T) {
 	called := false
 	setupAI(t, WithRedactHook(func(s string) (string, error) { called = true; return s, nil }))
