@@ -366,6 +366,13 @@ type mediaStruct struct {
 	Type    any    `json:"type"`
 }
 
+type markerAfterType struct {
+	Base64   string `json:"base64"`
+	Padding  []any  `json:"padding"`
+	Type     string `json:"type"`
+	MimeType string `json:"mime_type"`
+}
+
 type bufferShaped struct {
 	Data []int  `json:"data"`
 	Type string `json:"type"`
@@ -382,13 +389,14 @@ func TestCutMediaLosesItsPayload(t *testing.T) {
 	for _, spans := range []bool{false, true} {
 		setupAI(t, WithEmitSpans(spans))
 		for name, v := range map[string]any{
-			"map":            map[string]any{"base64": "SECRET", "padding": filler(maxWalkNodes), "type": "image"},
-			"map pointer":    map[string]any{"base64": "SECRET", "padding": filler(maxWalkNodes), "type": &image},
-			"map marshaled":  map[string]any{"base64": "SECRET", "padding": filler(maxWalkNodes), "type": marshaledType{}},
-			"struct":         mediaStruct{"SECRET", filler(maxWalkNodes), "image"},
-			"struct pointer": &mediaStruct{"SECRET", filler(maxWalkNodes), &image},
-			"buffer map":     map[string]any{"data": filler(maxWalkNodes), "type": "Buffer"},
-			"buffer struct":  bufferShaped{pad, "Buffer"},
+			"map":                           map[string]any{"base64": "SECRET", "padding": filler(maxWalkNodes), "type": "image"},
+			"map pointer":                   map[string]any{"base64": "SECRET", "padding": filler(maxWalkNodes), "type": &image},
+			"map marshaled":                 map[string]any{"base64": "SECRET", "padding": filler(maxWalkNodes), "type": marshaledType{}},
+			"struct":                        mediaStruct{"SECRET", filler(maxWalkNodes), "image"},
+			"struct pointer":                &mediaStruct{"SECRET", filler(maxWalkNodes), &image},
+			"buffer map":                    map[string]any{"data": filler(maxWalkNodes), "type": "Buffer"},
+			"buffer struct":                 bufferShaped{pad, "Buffer"},
+			"marker after a non-media type": markerAfterType{"SECRET", filler(maxWalkNodes), "note", "image/png"},
 		} {
 			for capture, got := range map[string]any{
 				"content": captureContent(map[string]any{"c": v}).(map[string]any)["c"],
@@ -693,5 +701,72 @@ func mainProperties(p map[string]any) map[string]any {
 	resolved, _ := resolveCapture(typed, nil, false, false)
 	m, _ := resolved.(map[string]any)
 	strip(m)
+	return out
+}
+
+// A tool result's struct reused by a rule property is cut in field order too, as
+// evaluateToolRule seeds it (the event itself would drop a property this large).
+func TestSeededStructKeepsFieldOrder(t *testing.T) {
+	result := &orderedFields{Zed: filler(maxWalkNodes + 5), Alpha: "a"}
+	for _, spans := range []bool{false, true} {
+		setupAI(t, WithEmitSpans(spans))
+		for name, report := range map[string]captureReport{"value": captureValue(result), "fields": captureValueFields(map[string]any{"result": result})} {
+			got := captureProperties(map[string]any{"r": result}, captureSeed{memo: report.memo, order: report.order})
+			r, _ := got["r"].(map[string]any)
+			if _, kept := r["Alpha"]; kept || r == nil {
+				t.Errorf("spans=%t %s: kept Alpha", spans, name)
+			}
+		}
+	}
+}
+
+// Input messages past the budget lose their newest messages: the oldest are kept.
+func TestInputMessagesPastTheBudgetKeepTheOldest(t *testing.T) {
+	setupAI(t, WithEmitSpans(true))
+	messages := make([]GenAIMessage, 40000)
+	for n := range messages {
+		messages[n] = GenAIMessage{Role: fmt.Sprint(n), Parts: []GenAIPart{{"type": "text", "content": "x"}}}
+	}
+	got := captureCallContent(messages, "", nil).inputMessages
+	first, last := got[0].(map[string]any)["role"], got[len(got)-1].(map[string]any)["role"]
+	if len(got) >= len(messages) || first != "0" || last != fmt.Sprint(len(got)-1) {
+		t.Fatalf("kept %d messages, %v to %v", len(got), first, last)
+	}
+}
+
+type chain struct {
+	Name string `json:"name"`
+	Next *chain `json:"next,omitempty"`
+}
+
+// Each field of call content or a tool call keeps the depth it had inside the copied holder.
+func TestFieldsKeepMainsDepth(t *testing.T) {
+	var deep *chain
+	for n := range 80 {
+		deep = &chain{Name: fmt.Sprint(n), Next: deep}
+	}
+	var deepMap any = "bottom"
+	for range 80 {
+		deepMap = map[string]any{"d": deepMap}
+	}
+	for _, spans := range []bool{false, true} {
+		setupAI(t, WithEmitSpans(spans))
+		for name, v := range map[string]any{"structs": deep, "maps": deepMap, "messages": []GenAIMessage{{Role: "user", Parts: []GenAIPart{{"type": "x", "v": deepMap}}}}} {
+			holder := map[string]any{"messages": v, "calls": []any{v}}
+			if got, want := captureFields(holder), mainContent(holder); !same(got, want) {
+				t.Errorf("spans=%t %s: fields differ from main's copy of the holder", spans, name)
+			}
+			if got, want := captureValueFields(holder).value, mainReport(holder).value; !same(got, want) {
+				t.Errorf("spans=%t %s: report fields differ from main's", spans, name)
+			}
+		}
+	}
+}
+
+// mainContent is main's captureContent: the whole walk, then one unbudgeted copy.
+func mainContent(v any) any {
+	defer enterCapture()()
+	resolved, _ := resolveCapture(v, nil, false, false)
+	out, _ := (&walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true}).strip(resolved)
 	return out
 }

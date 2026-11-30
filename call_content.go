@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // Per-call content uses OpenTelemetry GenAI shapes for inputs, output text and tool calls.
@@ -267,9 +268,11 @@ type walk struct {
 	// A serializer's output the budget cut, reused without running the serializer again.
 	dumped map[visit]serializerOutput
 	// Resolve records each struct's fields in declaration order, which a budgeted copy follows.
-	order map[uintptr][]string
+	order map[unsafe.Pointer][]string
 	// Each resolved container is copied once per depth and the copy reused where it appears.
 	copies map[copyKey]copied
+	// The field order of the struct copies a report keeps, for the captures its memo seeds.
+	copiedOrder map[unsafe.Pointer][]string
 }
 
 type serializerOutput struct {
@@ -427,6 +430,7 @@ func customTarget(rv reflect.Value) (reflect.Value, bool) {
 type captureSeed struct {
 	original, captured any
 	memo               map[visit]any
+	order              map[unsafe.Pointer][]string // the field order of the struct copies in memo
 }
 
 type captureReport struct {
@@ -435,6 +439,7 @@ type captureReport struct {
 	size  int
 	sizes map[string]int
 	memo  map[visit]any
+	order map[unsafe.Pointer][]string // the field order of the struct copies in memo and whole
 }
 
 // The recursion guard contains only identities while app code is on the current stack. It
@@ -490,7 +495,7 @@ func captureEncoded(v any) (b []byte, err error) {
 // of the root map a captured value of its own.
 func resolveCapture(v any, seeds []captureSeed, budget, fields bool) (any, *walk) {
 	w := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, resolve: true, serializers: true, memo: map[visit]any{},
-		budget: budget, fields: fields, order: map[uintptr][]string{}}
+		budget: budget, fields: fields, order: map[unsafe.Pointer][]string{}}
 	for _, seed := range seeds {
 		w.seed(reflect.ValueOf(seed.original), seed.captured, 0)
 		if len(seed.memo) > 0 {
@@ -499,6 +504,7 @@ func resolveCapture(v any, seeds []captureSeed, budget, fields bool) (any, *walk
 		for key, value := range seed.memo {
 			w.memo[key] = value
 		}
+		maps.Copy(w.order, seed.order)
 	}
 	resolved, _ := w.strip(v)
 	return resolved, w
@@ -531,7 +537,7 @@ func plainValues(p map[string]any) bool {
 // one budget covers them all, in key order; each is stripped on its own, so the map's own shape
 // never drops them all.
 func captureProperties(p map[string]any, seeds ...captureSeed) map[string]any {
-	resolved, order := p, map[uintptr][]string(nil)
+	resolved, order := p, map[unsafe.Pointer][]string(nil)
 	// Plain values run no app code; otherwise everything resolves in one pass.
 	if !plainValues(p) {
 		defer enterCapture()()
@@ -654,12 +660,18 @@ func (w *walk) fieldsContent(resolved any) map[string]any {
 	m, _ := resolved.(map[string]any)
 	out := make(map[string]any, len(m))
 	for k, value := range m {
-		if v, keep := w.contentWalk().entry(value); keep {
+		c := w.contentWalk()
+		c.depth = holderDepth
+		if v, keep := c.entry(value); keep {
 			out[k] = v
 		}
 	}
 	return out
 }
+
+// holderDepth is the depth a value of a holder map starts at: the map and the interface holding
+// the value, as copying the whole holder counted them.
+const holderDepth = 2
 
 // consume reads the resolved tree synchronously, for base wire-shaped callback inputs. The
 // report stores only the stripped snapshot; neither this tree nor its bytes survive the pass.
@@ -712,13 +724,14 @@ func captureResolvedWith(v any, fields bool, consume func(any), seeds []captureS
 	// One pass copies each memoised container once per depth and reuses the copy where it appears,
 	// so the work is linear in distinct containers. The copies are whole: a later captured value
 	// that reuses one keeps its own budget.
-	shared := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true, copies: map[copyKey]copied{}}
+	shared := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true, copies: map[copyKey]copied{},
+		order: w.order, copiedOrder: map[unsafe.Pointer][]string{}}
 	memo := make(map[visit]any, len(w.memo))
 	for key, value := range w.memo {
 		memo[key], _ = shared.strip(value)
 	}
 	whole, _ := shared.strip(resolved)
-	return captureReport{value: out, whole: whole, size: size, sizes: sizes, memo: memo}
+	return captureReport{value: out, whole: whole, size: size, sizes: sizes, memo: memo, order: shared.copiedOrder}
 }
 
 // wholeSizes measures sizes as main did, by encoding, while a value's JSON holds at most
@@ -1340,7 +1353,7 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		if rv.IsNil() {
 			return nil, true
 		}
-		m := make(map[string]any, rv.Len())
+		m := make(map[string]any, w.capacity(rv.Len()))
 		// Resolve key names before visiting values, as encoding/json does.
 		type entry struct {
 			name  string
@@ -1366,7 +1379,7 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 			entries = append(entries, entry{name, it.Value()})
 		}
 		sort.Slice(entries, func(i, j int) bool { return entries[i].name < entries[j].name })
-		if names := w.order[rv.Pointer()]; names != nil && !w.resolve {
+		if names := w.order[rv.UnsafePointer()]; names != nil && !w.resolve {
 			// A resolved struct: its fields keep their declaration order.
 			at := make(map[string]int, len(names))
 			for n, name := range names {
@@ -1408,6 +1421,9 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		if w.resolve {
 			return m, true
 		}
+		if names := w.order[rv.UnsafePointer()]; names != nil && w.copiedOrder != nil {
+			w.copiedOrder[reflect.ValueOf(m).UnsafePointer()] = names
+		}
 		return stripMap(m), true
 	case reflect.Struct:
 		m := map[string]any{}
@@ -1417,7 +1433,7 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 			dropPayload(m, structMedia(rv))
 		}
 		if w.resolve && w.order != nil && len(m) > 1 {
-			w.order[reflect.ValueOf(m).Pointer()] = names
+			w.order[reflect.ValueOf(m).UnsafePointer()] = names
 		}
 		if !w.resolve && !w.legacy && isBytes(m) {
 			w.omitted = true
@@ -1831,20 +1847,23 @@ func structMedia(rv reflect.Value) bool {
 		if mediaKeys[f.name] {
 			return true
 		}
-		if f.name != "type" {
-			continue
+		if f.name == "type" && mediaType(fieldAt(rv, f.index)) {
+			return true
 		}
-		fv := rv
-		for _, n := range f.index {
-			if fv.Kind() == reflect.Pointer {
-				if fv.IsNil() {
-					return false
-				}
-				fv = fv.Elem()
-			}
-			fv = fv.Field(n)
-		}
-		return mediaType(fv)
 	}
 	return false
+}
+
+// fieldAt follows a field's promotion path; invalid past a nil embedded pointer.
+func fieldAt(rv reflect.Value, index []int) reflect.Value {
+	for _, n := range index {
+		if rv.Kind() == reflect.Pointer {
+			if rv.IsNil() {
+				return reflect.Value{}
+			}
+			rv = rv.Elem()
+		}
+		rv = rv.Field(n)
+	}
+	return rv
 }
