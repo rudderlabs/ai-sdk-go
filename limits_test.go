@@ -572,7 +572,7 @@ func TestRedactionTimeoutWhenASearchEndsLate(t *testing.T) {
 		{"first match", "say x", func([]rune, int) bool { return true }},
 		{"after a match", "x x", func(_ []rune, from int) bool { return from > 0 }},
 		{"no match", "say y", func([]rune, int) bool { return true }},
-		{"folded view", "say x​", func(chars []rune, _ int) bool { return !slices.Contains(chars, '​') }},
+		{"folded view", "say x\u200b", func(chars []rune, _ int) bool { return !slices.Contains(chars, '\u200b') }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			seen := &seenErrors{}
