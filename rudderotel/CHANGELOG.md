@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.1](https://github.com/rudderlabs/ai-sdk-go/compare/rudderotel/v0.6.0...rudderotel/v0.6.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **core:** handle cyclic and deep app context and properties [SDK-7299] ([#137](https://github.com/rudderlabs/ai-sdk-go/issues/137)) ([bdce5d6](https://github.com/rudderlabs/ai-sdk-go/commit/bdce5d6dbdf176763a7a25b2afdd3df25dcec555))
+
 ## [0.6.0](https://github.com/rudderlabs/ai-sdk-go/compare/rudderotel/v0.5.0...rudderotel/v0.6.0) (2026-11-27)
 
 

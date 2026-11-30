@@ -18,6 +18,26 @@
 - SDK-5989: add `OneShot: true` on interactions and tasks, using the interaction ID as conversation ID when no thread exists. Existing chat defaults retain a separate generated ID.
 - SDK-5989: extend the shared client schemas, documentation and checker fixtures for web/mobile prompts, actionable suggestions, scoped feedback, exports, conversation/agent controls, limits and declared client tool events.
 
+## [0.17.0](https://github.com/rudderlabs/ai-sdk-go/compare/v0.16.0...v0.17.0) (2026-11-30)
+
+
+### Bug Fixes
+
+* **capture:** bound content capture on shared graphs [SDK-7248] ([#134](https://github.com/rudderlabs/ai-sdk-go/issues/134)) ([f757679](https://github.com/rudderlabs/ai-sdk-go/commit/f75767920fc56f1b4cc331991af7a1e8f5fd5e67))
+* **core:** handle cyclic and deep app context and properties [SDK-7299] ([#137](https://github.com/rudderlabs/ai-sdk-go/issues/137)) ([bdce5d6](https://github.com/rudderlabs/ai-sdk-go/commit/bdce5d6dbdf176763a7a25b2afdd3df25dcec555))
+* **core:** keep tool outcomes and durations past the call cap [SDK-6951] ([#133](https://github.com/rudderlabs/ai-sdk-go/issues/133)) ([17dcc31](https://github.com/rudderlabs/ai-sdk-go/commit/17dcc31da766c7dde1079b477d6cf6f4c9a4f382))
+
+
+### Performance Improvements
+
+* **masking:** run each rule only where a match can begin [SDK-6932] ([#132](https://github.com/rudderlabs/ai-sdk-go/issues/132)) ([e7945a8](https://github.com/rudderlabs/ai-sdk-go/commit/e7945a8c8dca39d1ddeec55de80e7d28f659bdd7))
+
+
+### Miscellaneous
+
+* keep Dependabot from raising published require floors [SDK-7296] ([#130](https://github.com/rudderlabs/ai-sdk-go/issues/130)) ([2864051](https://github.com/rudderlabs/ai-sdk-go/commit/28640515fed56c3e11ad85a996e415b7417366a6))
+* open only security updates from dependabot [SDK-7308] ([#138](https://github.com/rudderlabs/ai-sdk-go/issues/138)) ([e94f0db](https://github.com/rudderlabs/ai-sdk-go/commit/e94f0db51a157825086674186a4aa460821a61c7))
+
 ## [0.16.0](https://github.com/rudderlabs/ai-sdk-go/compare/v0.15.0...v0.16.0) (2026-11-27)
 
 
