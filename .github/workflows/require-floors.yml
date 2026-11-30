@@ -1,0 +1,60 @@
+name: Require floors
+
+on:
+  pull_request:
+    # labeled and unlabeled rerun the check when floor-bump changes; edited when the PR is
+    # retargeted to another base.
+    types: ['opened', 'reopened', 'synchronize', 'edited', 'labeled', 'unlabeled']
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  require-floors:
+    name: Published require floors
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read # actions/checkout
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The PR merged into its base, plus the base as its first parent.
+          fetch-depth: 2
+
+      # The check reads go.mod files with go mod edit; it downloads no modules.
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Test the check
+        run: .github/scripts/check-require-floors_test.sh
+
+      - name: Check the published modules' direct requires
+        env:
+          FLOOR_BUMP: ${{ contains(github.event.pull_request.labels.*.name, 'floor-bump') }}
+        run: |
+          raised=$(.github/scripts/check-require-floors.sh HEAD^1 HEAD)
+          if [ -z "$raised" ]; then
+            echo "No published module raises a direct require."
+            exit 0
+          fi
+          echo "$raised"
+          if [ "$FLOOR_BUMP" = true ]; then
+            echo "::notice::The floor-bump label allows these raised minimums."
+            exit 0
+          fi
+          echo "::error::Users of the published modules inherit these minimums. Keep the old versions, or add the floor-bump label if the raise is deliberate (CONTRIBUTING.md, Dependencies)."
+          exit 1

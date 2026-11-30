@@ -22,8 +22,10 @@ updates:
         patterns:
           - '*'
 
-  # The library modules. Their MCP and provider SDK requirements are tested minimums, raised
-  # deliberately (CONTRIBUTING.md), so Dependabot leaves them alone.
+  # The published modules. Users inherit their requires as minimums (CONTRIBUTING.md), so only
+  # security updates open: limit 0 stops version updates, and there is no ignore list, as ignore
+  # also blocks security updates. The require-floors workflow fails a PR, security updates
+  # included, that raises a direct require without the floor-bump label.
   - package-ecosystem: 'gomod'
     directories:
       - '/'
@@ -33,14 +35,6 @@ updates:
       - '/rudderbedrock'
       - '/rudderotel'
       - '/cmd/aicheck'
-    ignore:
-      - dependency-name: 'github.com/mark3labs/mcp-go'
-      - dependency-name: 'github.com/modelcontextprotocol/go-sdk'
-      - dependency-name: 'github.com/openai/openai-go/*'
-      - dependency-name: 'github.com/anthropics/anthropic-sdk-go'
-      - dependency-name: 'google.golang.org/genai'
-      - dependency-name: 'github.com/aws/*'
-      - dependency-name: 'go.opentelemetry.io/otel/*'
     schedule:
       interval: 'weekly'
     cooldown:
@@ -49,7 +43,7 @@ updates:
         - 'github.com/rudderlabs/*'
     labels:
       - 'dependencies'
-    open-pull-requests-limit: 4
+    open-pull-requests-limit: 0
     commit-message:
       prefix: 'chore'
       include: 'scope'
@@ -58,19 +52,6 @@ updates:
         applies-to: 'security-updates'
         patterns:
           - '*'
-      gomod-non-major:
-        applies-to: 'version-updates'
-        patterns:
-          - '*'
-        update-types:
-          - 'minor'
-          - 'patch'
-      gomod-major:
-        applies-to: 'version-updates'
-        patterns:
-          - '*'
-        update-types:
-          - 'major'
 
   # The rest of go.work: the conformance runner and the examples track the latest SDKs.
   - package-ecosystem: 'gomod'
