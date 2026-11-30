@@ -108,14 +108,38 @@ func appValueMapFrom(m, root map[string]any) map[string]any {
 	if root == nil {
 		root = m
 	}
-	w := &walk{path: map[visit]bool{}}
-	key, _ := w.enter(reflect.ValueOf(root))
-	defer w.leave(key)
+	return appValueMapRoots(m, contextRoots(m, root, nil))
+}
+
+type appRoots map[string]map[string]any
+
+func contextRoots(m, root map[string]any, inherited appRoots) appRoots {
+	out := make(appRoots, len(m))
+	for k := range m {
+		out[k] = root
+		if supplied := inherited[k]; supplied != nil {
+			out[k] = supplied
+		}
+	}
+	return out
+}
+
+func appValueMapRoots(m map[string]any, roots appRoots) map[string]any {
+	if m == nil {
+		return nil
+	}
 	out := make(map[string]any, len(m))
+	w := &walk{path: map[visit]bool{}}
 	for k, v := range m {
+		root := roots[k]
+		if root == nil {
+			root = m
+		}
+		key, _ := w.enter(reflect.ValueOf(root))
 		if c, keep := w.appValue(v); keep {
 			out[k] = c
 		}
+		w.leave(key)
 	}
 	return out
 }

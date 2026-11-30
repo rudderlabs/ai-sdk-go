@@ -581,11 +581,11 @@ func fillContext(own, fill map[string]any) map[string]any {
 	if len(fill) == 0 {
 		return own
 	}
-	out := appValueMap(fill)
+	out := maps.Clone(fill)
 	for k := range own {
 		delete(out, k)
 	}
-	maps.Copy(out, appValueMap(own))
+	maps.Copy(out, own)
 	return out
 }
 
@@ -593,9 +593,13 @@ func fillContext(own, fill map[string]any) map[string]any {
 // snapshot's, then the session. Without a snapshot context it is the one built at start.
 func (i *Interaction) messageContext() map[string]any {
 	if len(i.ctxFill) == 0 {
-		return appValueMapFrom(i.msgContext, i.ctxRoot)
+		return appValueMapRoots(i.msgContext, i.ctxRoots)
 	}
-	return withSessionID(fillContext(i.ctxOwn, i.ctxFill), i.sessionID)
+	roots := contextRoots(i.ctxFill, i.ctxFill, nil)
+	for k, root := range contextRoots(i.ctxOwn, i.ctxOwn, i.ctxRoots) {
+		roots[k] = root
+	}
+	return withSessionID(appValueMapRoots(fillContext(i.ctxOwn, i.ctxFill), roots), i.sessionID)
 }
 
 // snapshotContext is the message context in the JSON form events send it, without the cookie
@@ -774,8 +778,8 @@ type Interaction struct {
 	capture           capture.Resolved
 	explicitAnalytics analytics.Client
 	msgContext        map[string]any
-	// ctxRoot preserves the app root when the cookie session adds a shallow copy.
-	ctxRoot map[string]any
+	// ctxRoots keeps each supplying app root until the event walk.
+	ctxRoots appRoots
 	// ctxOwn is the restoring call's context (or the enclosing one), live; ctxFill the snapshot's
 	// own copy, which fills only its gaps. Both nil unless the snapshot carried a context.
 	ctxOwn, ctxFill map[string]any
@@ -1016,8 +1020,9 @@ func newInteraction(ctx context.Context, o InteractionOptions) *Interaction {
 		started = now.Add(-now.Sub(o.startedAt))
 	}
 	msgContext := o.Context
+	roots := contextRoots(msgContext, msgContext, nil)
 	if msgContext == nil {
-		msgContext = cv.appContext()
+		msgContext, roots = cv.appContext(), cv.appRoots()
 	}
 	var ctxOwn, ctxFill map[string]any
 	if resumed {
@@ -1064,7 +1069,7 @@ func newInteraction(ctx context.Context, o InteractionOptions) *Interaction {
 		explicitAnalytics: analyticsClient,
 		adapterAnalytics:  o.adapterAnalytics,
 		msgContext:        withSessionID(msgContext, id.sessionID),
-		ctxRoot:           msgContext,
+		ctxRoots:          roots,
 		ctxOwn:            ctxOwn,
 		ctxFill:           ctxFill,
 		started:           started,
