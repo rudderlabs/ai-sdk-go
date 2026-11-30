@@ -35,7 +35,7 @@ func emitAIRates(client analytics.Client, event, userID, anonymousID string, pro
 			"specVersion": SpecVersion,
 			"integration": first(integration, IntegrationManual),
 		}
-		extra := jsonSafeMap(msgContext)
+		extra := jsonSafeMap(appValueMap(msgContext))
 		if extra == nil {
 			extra = map[string]any{}
 		}

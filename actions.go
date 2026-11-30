@@ -2,7 +2,6 @@ package rudderstackai
 
 import (
 	"context"
-	"maps"
 
 	analytics "github.com/rudderlabs/analytics-go/v4"
 )
@@ -63,7 +62,7 @@ func TrackAction(ctx context.Context, o TrackActionOptions) {
 		put(p, "variant", first(o.Variant, cv.variant))
 		put(p, "surface", string(first2(surfaceOf(o.Surface), surfaceOf(cv.surface))))
 		if o.ActionDetails != nil {
-			details := maps.Clone(o.ActionDetails)
+			details := appValueMap(o.ActionDetails)
 			capture := currentCapture(ctx)
 			for key := range details {
 				if dropContentProperty(key, capture) {

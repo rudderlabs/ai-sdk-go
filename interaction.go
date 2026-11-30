@@ -566,7 +566,7 @@ func restoredFill(saved map[string]any) map[string]any {
 	if len(saved) == 0 {
 		return nil
 	}
-	out, _ := deepCopyJSON(saved).(map[string]any)
+	out, _ := deepCopyJSON(appValueMap(saved)).(map[string]any)
 	for _, key := range sdkContextKeys {
 		delete(out, key)
 	}
@@ -581,9 +581,11 @@ func fillContext(own, fill map[string]any) map[string]any {
 	if len(fill) == 0 {
 		return own
 	}
-	out := make(map[string]any, len(own)+len(fill))
-	maps.Copy(out, fill)
-	maps.Copy(out, own)
+	out := appValueMap(fill)
+	for k := range own {
+		delete(out, k)
+	}
+	maps.Copy(out, appValueMap(own))
 	return out
 }
 
@@ -591,7 +593,7 @@ func fillContext(own, fill map[string]any) map[string]any {
 // snapshot's, then the session. Without a snapshot context it is the one built at start.
 func (i *Interaction) messageContext() map[string]any {
 	if len(i.ctxFill) == 0 {
-		return i.msgContext
+		return appValueMapFrom(i.msgContext, i.ctxRoot)
 	}
 	return withSessionID(fillContext(i.ctxOwn, i.ctxFill), i.sessionID)
 }
@@ -772,6 +774,8 @@ type Interaction struct {
 	capture           capture.Resolved
 	explicitAnalytics analytics.Client
 	msgContext        map[string]any
+	// ctxRoot preserves the app root when the cookie session adds a shallow copy.
+	ctxRoot map[string]any
 	// ctxOwn is the restoring call's context (or the enclosing one), live; ctxFill the snapshot's
 	// own copy, which fills only its gaps. Both nil unless the snapshot carried a context.
 	ctxOwn, ctxFill map[string]any
@@ -1060,6 +1064,7 @@ func newInteraction(ctx context.Context, o InteractionOptions) *Interaction {
 		explicitAnalytics: analyticsClient,
 		adapterAnalytics:  o.adapterAnalytics,
 		msgContext:        withSessionID(msgContext, id.sessionID),
+		ctxRoot:           msgContext,
 		ctxOwn:            ctxOwn,
 		ctxFill:           ctxFill,
 		started:           started,
@@ -2333,7 +2338,7 @@ var reservedProperties = set(
 // customProperties are the extra properties without SDK-owned names.
 func customProperties(extra map[string]any, capture capture.Resolved, owned map[string]any) map[string]any {
 	props := map[string]any{}
-	for k, v := range extra {
+	for k, v := range appValueMap(extra) {
 		name := propertyName(k)
 		_, sdkOwned := owned[name]
 		if !dropContentProperty(k, capture) && !reservedProperties[name] && !sdkOwned {

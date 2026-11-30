@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"reflect"
 	"slices"
+
+	"github.com/rudderlabs/ai-sdk-go/internal/hook"
 )
 
 // jsonSafeMap returns a deep copy of m that the RudderStack client encodes without running any
@@ -87,4 +90,83 @@ func encodeNow(v any) (out any, ok bool) {
 		return nil, false
 	}
 	return json.RawMessage(b), true
+}
+
+func init() {
+	hook.Tracing.AppValueMap = appValueMap
+}
+
+// appValueMap keeps the source root on the path before callers merge or filter its keys.
+func appValueMap(m map[string]any) map[string]any {
+	return appValueMapFrom(m, m)
+}
+
+func appValueMapFrom(m, root map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	if root == nil {
+		root = m
+	}
+	w := &walk{path: map[visit]bool{}}
+	key, _ := w.enter(reflect.ValueOf(root))
+	defer w.leave(key)
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		if c, keep := w.appValue(v); keep {
+			out[k] = c
+		}
+	}
+	return out
+}
+
+func (w *walk) appValue(v any) (any, bool) {
+	switch v.(type) {
+	case map[string]any, []any, []map[string]any, []string:
+	default:
+		return v, true
+	}
+	key, ok := w.enter(reflect.ValueOf(v))
+	if !ok {
+		return nil, false
+	}
+	defer w.leave(key)
+	switch x := v.(type) {
+	case []string:
+		return slices.Clone(x), true
+	case map[string]any:
+		if x == nil {
+			return x, true
+		}
+		out := make(map[string]any, len(x))
+		for k, e := range x {
+			if c, keep := w.appValue(e); keep {
+				out[k] = c
+			}
+		}
+		return out, true
+	case []any:
+		if x == nil {
+			return x, true
+		}
+		out := make([]any, 0, len(x))
+		for _, e := range x {
+			if c, keep := w.appValue(e); keep {
+				out = append(out, c)
+			}
+		}
+		return out, true
+	case []map[string]any:
+		if x == nil {
+			return x, true
+		}
+		out := make([]map[string]any, 0, len(x))
+		for _, e := range x {
+			if c, keep := w.appValue(e); keep {
+				out = append(out, c.(map[string]any))
+			}
+		}
+		return out, true
+	}
+	return v, true
 }

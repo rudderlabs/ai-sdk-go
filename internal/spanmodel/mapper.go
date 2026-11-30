@@ -142,6 +142,9 @@ func build(s Span, options Options) (*analytics.Track, object, []map[string]any,
 		p["gen_ai"] = g
 	}
 	extra := options.ExtraProperties
+	if hook.Tracing.AppValueMap != nil {
+		extra = hook.Tracing.AppValueMap(extra)
+	}
 	for k, v := range extra {
 		if _, exists := p[k]; !exists {
 			p[k] = v
