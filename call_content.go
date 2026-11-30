@@ -1847,7 +1847,7 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 				present[e.name] = e.value
 			}
 			sorted := entries
-			entries = make([]entry, 0, len(lay.names)+len(sorted))
+			entries = make([]entry, 0, len(lay.names)) // keys a copy added are rare: append grows for them
 			for _, name := range lay.names {
 				entries = append(entries, entry{name, present[name]})
 				delete(present, name)
