@@ -761,9 +761,11 @@ func captureResolvedWith(v any, fields bool, consume func(any), seeds []captureS
 	z := wholeSizes{}
 	if w.memoHits == 0 {
 		// Nothing was shared, so the walk's visits bound every count: when the root and each of
-		// its fields fit together, the sizes are main's encodings without counting.
+		// the fields sized below fit together, the sizes are main's encodings without counting.
 		parts := 1
-		if m, ok := v.(map[string]any); ok {
+		if m, ok := v.(map[string]any); ok && !w.usedSerializer && !w.incomplete {
+			parts += len(m)
+		} else if m, ok := resolved.(map[string]any); ok && (w.usedSerializer || w.incomplete) {
 			parts += len(m)
 		}
 		z.fits = w.visits+1 <= maxWholeValues/parts
@@ -795,13 +797,11 @@ func captureResolvedWith(v any, fields bool, consume func(any), seeds []captureS
 	} else {
 		out, _ = w.contentWalk().strip(resolved)
 	}
-	// The copies are whole: a later captured value that reuses one keeps its own budget. Where the
-	// value shares containers, one pass copies each once per depth and reuses the copy where it
-	// appears, so the work stays linear in distinct containers.
-	shared := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true, layouts: w.layouts, layoutsOn: true}
-	if w.memoHits > 0 {
-		shared.copies = map[copyKey]copied{}
-	}
+	// One pass copies each memoised container once per depth and reuses the copy where it appears,
+	// so the work is linear in distinct containers. The copies are whole: a later captured value
+	// that reuses one keeps its own budget.
+	shared := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true, layouts: w.layouts, layoutsOn: true,
+		copies: map[copyKey]copied{}}
 	memo := make(map[visit]any, len(w.memo))
 	for key, value := range w.memo {
 		memo[key], _ = shared.strip(value)
