@@ -1,9 +1,13 @@
+# Security first (DAMP policy): Dependabot opens a separate PR for each security fix.
+# open-pull-requests-limit: 0 stops routine version-update PRs; the team reviews necessary
+# maintenance monthly. The routine groups stay for that review. No security group: a broad
+# group would put unrelated fixes in one PR.
 version: 2
 updates:
   - package-ecosystem: 'github-actions'
     directory: '/'
     schedule:
-      interval: 'weekly'
+      interval: 'monthly'
     cooldown:
       default-days: 7
       exclude:
@@ -11,21 +15,16 @@ updates:
     labels:
       - 'dependencies'
       - 'github_actions'
-    open-pull-requests-limit: 2
+    open-pull-requests-limit: 0
     groups:
-      github-actions-security:
-        applies-to: 'security-updates'
-        patterns:
-          - '*'
       github-actions-version:
         applies-to: 'version-updates'
         patterns:
           - '*'
 
-  # The published modules. Users inherit their requires as minimums (CONTRIBUTING.md), so only
-  # security updates open: limit 0 stops version updates, and there is no ignore list, as ignore
-  # also blocks security updates. The require-floors workflow fails a PR, security updates
-  # included, that raises a direct require without the floor-bump label.
+  # The published modules. Users inherit their requires as minimums (CONTRIBUTING.md), so there
+  # is no ignore list, as ignore also blocks security updates. The require-floors workflow fails
+  # a PR, security updates included, that raises a direct require without the floor-bump label.
   - package-ecosystem: 'gomod'
     directories:
       - '/'
@@ -36,7 +35,25 @@ updates:
       - '/rudderotel'
       - '/cmd/aicheck'
     schedule:
-      interval: 'weekly'
+      interval: 'monthly'
+    cooldown:
+      default-days: 7
+      exclude:
+        - 'github.com/rudderlabs/*'
+    labels:
+      - 'dependencies'
+    open-pull-requests-limit: 0
+    commit-message:
+      prefix: 'chore'
+      include: 'scope'
+
+  # The rest of go.work: the conformance runner and the examples.
+  - package-ecosystem: 'gomod'
+    directories:
+      - '/internal/conformance'
+      - '/examples'
+    schedule:
+      interval: 'monthly'
     cooldown:
       default-days: 7
       exclude:
@@ -48,33 +65,6 @@ updates:
       prefix: 'chore'
       include: 'scope'
     groups:
-      gomod-security:
-        applies-to: 'security-updates'
-        patterns:
-          - '*'
-
-  # The rest of go.work: the conformance runner and the examples track the latest SDKs.
-  - package-ecosystem: 'gomod'
-    directories:
-      - '/internal/conformance'
-      - '/examples'
-    schedule:
-      interval: 'weekly'
-    cooldown:
-      default-days: 7
-      exclude:
-        - 'github.com/rudderlabs/*'
-    labels:
-      - 'dependencies'
-    open-pull-requests-limit: 4
-    commit-message:
-      prefix: 'chore'
-      include: 'scope'
-    groups:
-      gomod-security:
-        applies-to: 'security-updates'
-        patterns:
-          - '*'
       gomod-non-major:
         applies-to: 'version-updates'
         patterns:

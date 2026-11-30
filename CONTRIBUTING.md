@@ -62,9 +62,9 @@ CI also runs `gofmt -l .` and `go vet` on their own, tests on the latest support
 
 ## Dependencies
 
-Everything is pinned exactly: `go.mod` versions, tool versions in the `Makefile` and CI, and GitHub Actions (by full commit SHA with a version comment). Dependabot proposes updates weekly after a 7-day cooldown.
+Everything is pinned exactly: `go.mod` versions, tool versions in the `Makefile` and CI, and GitHub Actions (by full commit SHA with a version comment). Dependabot opens security updates only, one PR for each fix; we review routine updates monthly. Updates wait for a 7-day cooldown.
 
-Module minimums and dependency resolution: [Compatibility](docs/integrations.md#compatibility). Raise those minimums deliberately. For the published modules Dependabot opens security updates only; it keeps updating the examples, conformance runner and CI tools weekly. CI fails a PR that raises a direct `require` in a published module's `go.mod` unless the PR has the `floor-bump` label.
+Module minimums and dependency resolution: [Compatibility](docs/integrations.md#compatibility). Raise those minimums deliberately. CI fails a PR that raises a direct `require` in a published module's `go.mod` unless the PR has the `floor-bump` label.
 
 ## Tooling choices
 
