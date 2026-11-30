@@ -2644,10 +2644,10 @@ func (i *Interaction) unlockSpan(sendSpan func()) {
 			leave := i.enterCallback(false)
 			defer leave()
 			if e.pinned {
-				emitAIRates(e.client, e.event, i.userID, i.anonymousID, e.props, i.messageContext(), e.integration, e.at, e.rates)
+				emitPreparedAIRates(e.client, e.event, i.userID, i.anonymousID, e.props, i.messageContext(), e.integration, e.at, e.rates)
 				return
 			}
-			emitAI(e.client, e.event, i.userID, i.anonymousID, e.props, i.messageContext(), e.integration, e.at)
+			emitPreparedAI(e.client, e.event, i.userID, i.anonymousID, e.props, i.messageContext(), e.integration, e.at)
 		}()
 	}
 	if capped {

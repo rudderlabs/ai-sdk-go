@@ -174,11 +174,13 @@ func sendStandalone(cv *contextValues, event, userID, anonymousID string, client
 	if client == nil {
 		client = c.analytics
 	}
-	roots := contextRoots(msgContext, msgContext, nil)
 	if msgContext == nil {
-		msgContext, roots = cv.appContext(), cv.appRoots()
+		msgContext = appValueMapRoots(withSessionID(cv.appContext(), id.sessionID), cv.appRoots())
+	} else {
+		// An explicit context has one supplying root, even when the cookie adds a key.
+		msgContext = appValueMapFrom(withSessionID(msgContext, id.sessionID), msgContext)
 	}
-	emitAI(client, event, id.userID, id.anonymousID, props, appValueMapRoots(withSessionID(msgContext, id.sessionID), roots), IntegrationManual, time.Now())
+	emitPreparedAI(client, event, id.userID, id.anonymousID, props, msgContext, IntegrationManual, time.Now())
 }
 
 // Classifier kinds for [TrackClassificationOptions.Classifier].

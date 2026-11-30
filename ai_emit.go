@@ -18,6 +18,19 @@ func emitAI(client analytics.Client, event, userID, anonymousID string, properti
 
 // emitAIRates is emitAI under one rates snapshot, so an event fitted under it is sampled under it.
 func emitAIRates(client analytics.Client, event, userID, anonymousID string, properties, msgContext map[string]any, integration string, at time.Time, rates map[string]float64) {
+	emitAIRatesContext(client, event, userID, anonymousID, properties, msgContext, integration, at, rates, false)
+}
+
+// emitPreparedAI sends context already walked with its supplying roots on the path.
+func emitPreparedAI(client analytics.Client, event, userID, anonymousID string, properties, msgContext map[string]any, integration string, at time.Time) {
+	emitPreparedAIRates(client, event, userID, anonymousID, properties, msgContext, integration, at, cfg().sampleRates)
+}
+
+func emitPreparedAIRates(client analytics.Client, event, userID, anonymousID string, properties, msgContext map[string]any, integration string, at time.Time, rates map[string]float64) {
+	emitAIRatesContext(client, event, userID, anonymousID, properties, msgContext, integration, at, rates, true)
+}
+
+func emitAIRatesContext(client analytics.Client, event, userID, anonymousID string, properties, msgContext map[string]any, integration string, at time.Time, rates map[string]float64, contextPrepared bool) {
 	safely(func() {
 		if client == nil {
 			warnOnce("no-client", "no RudderStack client configured (Configure(WithAnalytics(client))); AI events are dropped", 0)
@@ -35,7 +48,10 @@ func emitAIRates(client analytics.Client, event, userID, anonymousID string, pro
 			"specVersion": SpecVersion,
 			"integration": first(integration, IntegrationManual),
 		}
-		extra := jsonSafeMap(appValueMap(msgContext))
+		if !contextPrepared {
+			msgContext = appValueMap(msgContext)
+		}
+		extra := jsonSafeMap(msgContext)
 		if extra == nil {
 			extra = map[string]any{}
 		}

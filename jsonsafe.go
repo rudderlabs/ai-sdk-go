@@ -98,7 +98,7 @@ func init() {
 }
 
 // appValueMap keeps the source root on the path before callers merge or filter its keys.
-// Maps without containers are returned unchanged; callers that mutate them must copy first.
+// Containers are copied only on the path to a cut edge; callers that mutate must copy first.
 func appValueMap(m map[string]any) map[string]any {
 	return appValueMapFrom(m, m)
 }
@@ -135,7 +135,7 @@ func appValueMapWalk(m, root map[string]any, roots appRoots) map[string]any {
 		return m
 	}
 	var out map[string]any
-	var w *walk
+	var w *appWalk
 	for k, v := range m {
 		switch v.(type) {
 		case map[string]any, []any, []map[string]any, []string:
@@ -143,18 +143,23 @@ func appValueMapWalk(m, root map[string]any, roots appRoots) map[string]any {
 			continue
 		}
 		if w == nil {
-			out = maps.Clone(m)
-			w = &walk{path: map[visit]bool{}}
+			w = &appWalk{walk: walk{path: map[visit]bool{}}, clean: map[appVisit]bool{}}
 		}
 		source := roots[k]
 		if source == nil {
 			source = root
 		}
 		key, _ := w.enter(reflect.ValueOf(source))
-		if c, keep := w.appValue(v); keep {
-			out[k] = c
-		} else {
-			delete(out, k)
+		w.root = key
+		if c, keep, changed := w.appValue(v); changed {
+			if out == nil {
+				out = maps.Clone(m)
+			}
+			if keep {
+				out[k] = c
+			} else {
+				delete(out, k)
+			}
 		}
 		w.leave(key)
 	}
@@ -164,53 +169,93 @@ func appValueMapWalk(m, root map[string]any, roots appRoots) map[string]any {
 	return out
 }
 
-func (w *walk) appValue(v any) (any, bool) {
+// Only fully traversed, unchanged subtrees are memoized, within this invocation.
+// Root and depth keep supplying-root provenance and the depth limit in the cache key.
+// A clean subtree cannot reach another ancestor on its path without itself containing a cycle.
+type appVisit struct {
+	container visit
+	root      visit
+	depth     int
+}
+
+type appWalk struct {
+	walk
+	root  visit
+	clean map[appVisit]bool
+}
+
+// appValue reports whether an edge was cut in this subtree. Unchanged containers retain
+// their identity so the capture resolver can reuse a shared container's serializers.
+func (w *appWalk) appValue(v any) (value any, keep, changed bool) {
 	switch v.(type) {
 	case map[string]any, []any, []map[string]any, []string:
 	default:
-		return v, true
+		return v, true, false
 	}
 	key, ok := w.enter(reflect.ValueOf(v))
 	if !ok {
-		return nil, false
+		return nil, false, true
 	}
 	defer w.leave(key)
-	switch x := v.(type) {
-	case []string:
-		return slices.Clone(x), true
-	case map[string]any:
-		if x == nil {
-			return x, true
+	memoKey := appVisit{key, w.root, w.depth}
+	if w.clean[memoKey] {
+		return v, true, false
+	}
+	defer func() {
+		if !changed && key.ptr != 0 {
+			w.clean[memoKey] = true
 		}
-		out := make(map[string]any, len(x))
+	}()
+	switch x := v.(type) {
+	case map[string]any:
+		var out map[string]any
 		for k, e := range x {
-			if c, keep := w.appValue(e); keep {
+			c, keep, changed := w.appValue(e)
+			if !changed {
+				continue
+			}
+			if out == nil {
+				out = maps.Clone(x)
+			}
+			if keep {
 				out[k] = c
+			} else {
+				delete(out, k)
 			}
 		}
-		return out, true
-	case []any:
-		if x == nil {
-			return x, true
+		if out != nil {
+			return out, true, true
 		}
-		out := make([]any, 0, len(x))
-		for _, e := range x {
-			if c, keep := w.appValue(e); keep {
+	case []any:
+		var out []any
+		for n, e := range x {
+			c, keep, changed := w.appValue(e)
+			if changed && out == nil {
+				out = make([]any, n, len(x))
+				copy(out, x[:n])
+			}
+			if out != nil && keep {
 				out = append(out, c)
 			}
 		}
-		return out, true
-	case []map[string]any:
-		if x == nil {
-			return x, true
+		if out != nil {
+			return out, true, true
 		}
-		out := make([]map[string]any, 0, len(x))
-		for _, e := range x {
-			if c, keep := w.appValue(e); keep {
+	case []map[string]any:
+		var out []map[string]any
+		for n, e := range x {
+			c, keep, changed := w.appValue(e)
+			if changed && out == nil {
+				out = make([]map[string]any, n, len(x))
+				copy(out, x[:n])
+			}
+			if out != nil && keep {
 				out = append(out, c.(map[string]any))
 			}
 		}
-		return out, true
+		if out != nil {
+			return out, true, true
+		}
 	}
-	return v, true
+	return v, true, false
 }
