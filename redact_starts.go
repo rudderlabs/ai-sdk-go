@@ -1,7 +1,9 @@
 package rudderstackai
 
 import (
+	"fmt"
 	"slices"
+	"time"
 
 	"github.com/dlclark/regexp2"
 )
@@ -58,8 +60,10 @@ func (s starter) possible(set asciiSet) bool {
 
 // eachMatch passes rule r's matches in chars to fn in order: the matches a scan of the whole text
 // with the rule's pattern finds, those its check rejects included. re is the pattern anchored
-// with \G, tried only where r.starts says a match can begin.
+// with \G, tried only where r.starts says a match can begin. re.MatchTimeout bounds each search
+// for the next match, all the starts it tries together, as it bounded one scan.
 func eachMatch(r *redactRule, re *regexp2.Regexp, chars []rune, fn func(*regexp2.Match)) error {
+	searching, tried := time.Now(), 0
 	for at := 0; ; {
 		p := r.starts.next(chars, at)
 		if p < 0 {
@@ -70,11 +74,16 @@ func eachMatch(r *redactRule, re *regexp2.Regexp, chars []rune, fn func(*regexp2
 			return err
 		}
 		if m == nil {
+			// Reading the clock costs about as much as a quick try, so check every 16th.
+			if tried++; tried%16 == 0 && time.Since(searching) > re.MatchTimeout {
+				return fmt.Errorf("match timeout after %v", re.MatchTimeout)
+			}
 			at = p + 1
 			continue
 		}
 		fn(m)
 		at = max(m.Index+m.Length, p+1)
+		searching, tried = time.Now(), 0
 	}
 }
 

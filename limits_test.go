@@ -493,6 +493,51 @@ func TestPausedSharedIDOwnersRemainWeakAndRestoreAfterGC(t *testing.T) {
 	}
 }
 
+// A rule's timeout bounds its whole search for the next match, every start it tries, not each try:
+// thousands of quick failed tries add up to the placeholder, as one scan of the text did.
+func TestRedactionTimeoutCoversEveryStartOfOneSearch(t *testing.T) {
+	seen := &seenErrors{}
+	setupAI(t, WithOnError(seen.hook))
+	// A few thousand backtracking steps from each start: far under the timeout alone, about a
+	// second in all.
+	slow := regexp2.MustCompile(`\G(?:(a+)+b)`, regexp2.None)
+	slow.MatchTimeout = 20 * time.Millisecond
+	rules := []redactRule{{name: "slow", token: "secret", starts: anywhere}}
+	if got := maskWith(rules, []*regexp2.Regexp{slow}, strings.Repeat(strings.Repeat("a", 12)+"!", 4000)); got != redactionTimedOut {
+		t.Fatalf("masked %d bytes; want the placeholder", len(got))
+	}
+	if got := seen.all(); len(got) != 1 || got[0] != (ErrorInfo{Kind: KindRedactionTimeout, Where: "redaction pattern slow"}) {
+		t.Fatalf("hook saw %+v", got)
+	}
+}
+
+// A timeout after a rule's first match, kept or rejected by its check, still gives the placeholder
+// and reports it.
+func TestRedactionTimeoutAfterAMatchSendsPlaceholder(t *testing.T) {
+	for _, tc := range []struct {
+		name, text string
+		check      func(string) bool
+	}{
+		{"after one match", "x " + strings.Repeat("a", 40) + "!", nil},
+		{"after a rejected match", "x " + strings.Repeat("a", 40) + "!", func(string) bool { return false }},
+		{"after several matches", "x x x " + strings.Repeat("a", 40) + "!", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seen := &seenErrors{}
+			setupAI(t, WithOnError(seen.hook))
+			slow := regexp2.MustCompile(`\G(?:x|(a+)+$)`, regexp2.None)
+			slow.MatchTimeout = time.Millisecond
+			rules := []redactRule{{name: "slow", token: "secret", check: tc.check, starts: anywhere}}
+			if got := maskWith(rules, []*regexp2.Regexp{slow}, tc.text); got != redactionTimedOut {
+				t.Fatalf("masked = %q; want the placeholder", got)
+			}
+			if got := seen.all(); len(got) != 1 || got[0] != (ErrorInfo{Kind: KindRedactionTimeout, Where: "redaction pattern slow"}) {
+				t.Fatalf("hook saw %+v", got)
+			}
+		})
+	}
+}
+
 // A masking timeout gives the placeholder; agent-written MCP text withholds it (spec/fixtures/mcp-agent-text-v0.1.json).
 func TestAgentTextWithheldOnMaskingTimeout(t *testing.T) {
 	setupAI(t, WithOnError(func(error, ErrorInfo) {}))
