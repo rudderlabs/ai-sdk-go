@@ -2,6 +2,7 @@ package rudderstackai
 
 import (
 	"context"
+	"maps"
 
 	analytics "github.com/rudderlabs/analytics-go/v4"
 )
@@ -62,7 +63,7 @@ func TrackAction(ctx context.Context, o TrackActionOptions) {
 		put(p, "variant", first(o.Variant, cv.variant))
 		put(p, "surface", string(first2(surfaceOf(o.Surface), surfaceOf(cv.surface))))
 		if o.ActionDetails != nil {
-			details := appValueMap(o.ActionDetails)
+			details := maps.Clone(o.ActionDetails)
 			capture := currentCapture(ctx)
 			for key := range details {
 				if dropContentProperty(key, capture) {
@@ -82,6 +83,7 @@ func TrackAction(ctx context.Context, o TrackActionOptions) {
 					delete(details, k)
 				}
 			}
+			details = appValueMapFrom(details, o.ActionDetails)
 			if text, ok := details["feedback_text"].(string); ok {
 				if masked, ok := redactText(text); ok {
 					details["feedback_text"] = masked

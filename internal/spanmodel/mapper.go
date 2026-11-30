@@ -141,15 +141,17 @@ func build(s Span, options Options) (*analytics.Track, object, []map[string]any,
 	if g := genAISummary(a); len(g) > 0 {
 		p["gen_ai"] = g
 	}
-	extra := options.ExtraProperties
-	if hook.Tracing.AppValueMap != nil {
-		extra = hook.Tracing.AppValueMap(extra)
-	}
-	for k, v := range extra {
+	extra := make(map[string]any, len(options.ExtraProperties))
+	for k, v := range options.ExtraProperties {
 		if _, exists := p[k]; !exists {
-			p[k] = v
+			extra[k] = v
 		}
 	}
+	if hook.Tracing.AppValueMap != nil {
+		extra = hook.Tracing.AppValueMap(extra, options.ExtraProperties)
+	}
+	maps.Copy(p, extra)
+
 	id := struct{ UserID, AnonymousID string }{
 		UserID:      spanOrResource(s, "user.id", "traceloop.association.properties.user_id"),
 		AnonymousID: spanOrResource(s, AnonymousIDAttribute, "session.id", "traceloop.association.properties.session_id"),

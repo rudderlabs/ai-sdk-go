@@ -2350,14 +2350,14 @@ var reservedProperties = set(
 // customProperties are the extra properties without SDK-owned names.
 func customProperties(extra map[string]any, capture capture.Resolved, owned map[string]any) map[string]any {
 	props := map[string]any{}
-	for k, v := range appValueMap(extra) {
+	for k, v := range extra {
 		name := propertyName(k)
 		_, sdkOwned := owned[name]
 		if !dropContentProperty(k, capture) && !reservedProperties[name] && !sdkOwned {
 			props[k] = v
 		}
 	}
-	return props
+	return appValueMapFrom(props, extra)
 }
 
 var toolEventReserved = func() map[string]bool {

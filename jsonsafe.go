@@ -93,7 +93,7 @@ func encodeNow(v any) (out any, ok bool) {
 }
 
 func init() {
-	hook.Tracing.AppValueMap = appValueMap
+	hook.Tracing.AppValueMap = appValueMapFrom
 }
 
 // appValueMap keeps the source root on the path before callers merge or filter its keys.

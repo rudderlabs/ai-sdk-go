@@ -36,7 +36,7 @@ var Tracing struct {
 	Redact         func(string) (string, bool)
 	StripBinary    func(any) any
 	NormalizeValue func(any) (any, bool)
-	AppValueMap    func(map[string]any) map[string]any
+	AppValueMap    func(map[string]any, map[string]any) map[string]any
 	RememberClient func(analytics.Client)
 	Wait           func(context.Context) bool
 	FlushClient    func(context.Context, analytics.Client) bool
