@@ -2123,6 +2123,10 @@ func (z *wholeSizes) leafSize(rv reflect.Value) int {
 // mark an app serializer as used: byte elements and left-out values are absent from main's resolve.
 func (w *walk) leafSize(rv reflect.Value) int {
 	key, shared := serializerIdentity(rv)
+	if !shared && rv.Kind() == reflect.Array && rv.CanAddr() {
+		// An array reached through a pointer is shared wherever that pointer is.
+		key, shared = visit{ptr: rv.UnsafeAddr(), typ: rv.Type()}, true
+	}
 	if shared {
 		if size, seen := w.leafSizes[key]; seen {
 			return size

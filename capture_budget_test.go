@@ -1827,3 +1827,46 @@ func TestSharedMapLayoutIsRebuiltOnce(t *testing.T) {
 		}
 	}
 }
+
+// Past the allowance a byte array that pointers share is encoded once, not at each reference.
+func TestSharedByteArrayIsEncodedOncePastCap(t *testing.T) {
+	whole := maxWholeValues
+	maxWholeValues = 1000
+	t.Cleanup(func() { maxWholeValues = whole })
+	array := &[4096]byte{1, 2, 3}
+	refs := func(n int) []any {
+		out := make([]any, n)
+		for i := range out {
+			out[i] = array
+		}
+		return out
+	}
+	allocated := func(f func()) uint64 { // the least of a few runs: encoding/json's buffer pool varies
+		f()
+		least := uint64(math.MaxUint64)
+		for range 3 {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			f()
+			runtime.ReadMemStats(&after)
+			least = min(least, after.TotalAlloc-before.TotalAlloc)
+		}
+		return least
+	}
+	for _, spans := range []bool{false, true} {
+		setupAI(t, WithEmitSpans(spans))
+		t.Run(fmt.Sprintf("spans=%t", spans), func(t *testing.T) {
+			two, many := refs(2), refs(32)
+			for _, value := range [][]any{two, many} {
+				if got, want := captureValue(value).size, captureSize(value); got != want {
+					t.Errorf("%d references: size=%d, main %d", len(value), got, want)
+				}
+			}
+			few, lots := allocated(func() { captureValue(two) }), allocated(func() { captureValue(many) })
+			t.Logf("2 references: %d bytes, 32 references: %d bytes", few, lots)
+			if lots > few+30*1024 { // one encode of the array allocates about 11 KB
+				t.Errorf("%d bytes for 32 references, %d for 2: the array is encoded at each", lots, few)
+			}
+		})
+	}
+}
