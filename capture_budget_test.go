@@ -19,6 +19,14 @@ import (
 	"github.com/rudderlabs/ai-sdk-go/internal/mcpbridge"
 )
 
+// smallBudget lowers the budget for one test, so values past it stay cheap under the race
+// detector; the shared fixture and the bounds tests keep the real one.
+func smallBudget(t *testing.T) {
+	nodes, whole := maxWalkNodes, maxWholeValues
+	maxWalkNodes, maxWholeValues = 1000, 64*1000
+	t.Cleanup(func() { maxWalkNodes, maxWholeValues = nodes, whole })
+}
+
 func nodeCount(v any) int {
 	switch x := v.(type) {
 	case map[string]any:
@@ -243,17 +251,19 @@ func TestSharedGraphsFinishWithinBounds(t *testing.T) {
 }
 
 func TestEachFieldHasItsOwnBudget(t *testing.T) {
+	smallBudget(t)
 	setupAI(t, WithEmitSpans(true))
-	big := filler(70000)
+	part := maxWalkNodes * 7 / 10
+	big := filler(part)
 	got := captureFields(map[string]any{"a": big, "b": big})
 	for _, k := range []string{"a", "b"} {
-		if n := len(got[k].([]any)); n != 70000 {
+		if n := len(got[k].([]any)); n != part {
 			t.Fatalf("%s kept %d", k, n)
 		}
 	}
 	r := captureValueFields(map[string]any{"args": big, "result": big})
 	for _, k := range []string{"args", "result"} {
-		if n := len(r.value.(map[string]any)[k].([]any)); n != 70000 {
+		if n := len(r.value.(map[string]any)[k].([]any)); n != part {
 			t.Fatalf("%s kept %d", k, n)
 		}
 	}
@@ -261,7 +271,7 @@ func TestEachFieldHasItsOwnBudget(t *testing.T) {
 		t.Fatalf("one captured value kept %d", n)
 	}
 	attrs := captureAttributes(map[string]any{"a": big, "b": big})
-	if len(attrs["a"].([]any))+len(attrs["b"].([]any)) != 140000 {
+	if len(attrs["a"].([]any))+len(attrs["b"].([]any)) != 2*part {
 		t.Fatal("span attributes share a budget")
 	}
 	props := captureProperties(map[string]any{"a": big, "b": big})
@@ -279,6 +289,7 @@ func (c *countingMarshaler) MarshalJSON() ([]byte, error) {
 
 // A value one captured value's budget cut is captured again by another, and its serializer is not run again.
 func TestCutValueIsCapturedAgainByTheNextField(t *testing.T) {
+	smallBudget(t)
 	setupAI(t, WithEmitSpans(true))
 	calls := 0
 	shared := map[string]any{"a": &countingMarshaler{&calls}, "b": 7}
@@ -299,6 +310,7 @@ func TestCutValueIsCapturedAgainByTheNextField(t *testing.T) {
 
 // A rule property reusing a tool result the result's own budget cut is captured within its own budget.
 func TestRulePropertyDoesNotReuseACutResult(t *testing.T) {
+	smallBudget(t)
 	var seen any
 	rule := EventRules{Tools: map[string]ToolEventRule{"lookup": {Event: "looked_up",
 		Properties: func(_ map[string]any, result any) map[string]any {
@@ -316,6 +328,7 @@ func TestRulePropertyDoesNotReuseACutResult(t *testing.T) {
 }
 
 func TestEntriesWithDroppedKeysCount(t *testing.T) {
+	smallBudget(t)
 	setupAI(t, WithEmitSpans(true))
 	m := map[any]any{"keep": 1}
 	for n := range maxWalkNodes {
@@ -327,6 +340,7 @@ func TestEntriesWithDroppedKeysCount(t *testing.T) {
 }
 
 func TestCustomPropertiesCountEntriesTheCaptureLeavesOut(t *testing.T) {
+	smallBudget(t)
 	setupAI(t, WithEmitSpans(true))
 	props := map[string]any{"z": 1}
 	for i := range maxWalkNodes - 1 {
@@ -348,6 +362,7 @@ type orderedFields struct {
 
 // Struct fields count in declaration order, as encoding/json writes them; map keys in sorted order.
 func TestStructFieldsCountInDeclarationOrder(t *testing.T) {
+	smallBudget(t)
 	setupAI(t, WithEmitSpans(true))
 	got := captureContent(orderedFields{Zed: filler(maxWalkNodes), Alpha: "a"}).(map[string]any)
 	if _, kept := got["Alpha"]; kept || len(got["zed"].([]any)) != maxWalkNodes-2 {
@@ -387,6 +402,7 @@ func (marshaledType) MarshalJSON() ([]byte, error) { return []byte(`"image"`), n
 
 // A media or Buffer value the budget cut loses its payload, as its marker may be left out.
 func TestCutMediaLosesItsPayload(t *testing.T) {
+	smallBudget(t)
 	image := "image"
 	pad := make([]int, maxWalkNodes)
 	for _, spans := range []bool{false, true} {
@@ -451,6 +467,7 @@ func TestSliceCaptureAllocatesWithinTheBudget(t *testing.T) {
 
 // Finish reasons, which the span summary reads, are captured whole, as on main and in the Node.js SDK.
 func TestFinishReasonsStayWhole(t *testing.T) {
+	smallBudget(t)
 	setupAI(t, WithEmitSpans(true))
 	reasons := append([]any{"stop"}, filler(maxWalkNodes+5)...)
 	reasons = append(reasons, []byte("x"), map[string]any{"k": "v"}, "length")
@@ -471,6 +488,7 @@ func TestSizeArithmeticSaturates(t *testing.T) {
 // An MCP rule property reusing the app's structured content gets the whole value, not the result
 // copy the result's own budget cut.
 func TestMCPRulePropertyDoesNotReuseACutResult(t *testing.T) {
+	smallBudget(t)
 	z := map[string]any{"ok": true, "items": filler(10)}
 	content := make([]mcp.Content, maxWalkNodes)
 	for n := range content {
@@ -723,6 +741,7 @@ func mainProperties(p map[string]any) map[string]any {
 // A tool result's struct reused by a rule property is cut in field order too, as
 // evaluateToolRule seeds it (the event itself would drop a property this large).
 func TestSeededStructKeepsFieldOrder(t *testing.T) {
+	smallBudget(t)
 	result := &orderedFields{Zed: filler(maxWalkNodes + 5), Alpha: "a"}
 	for _, spans := range []bool{false, true} {
 		setupAI(t, WithEmitSpans(spans))
@@ -738,8 +757,9 @@ func TestSeededStructKeepsFieldOrder(t *testing.T) {
 
 // Input messages past the budget lose their newest messages: the oldest are kept.
 func TestInputMessagesPastTheBudgetKeepTheOldest(t *testing.T) {
+	smallBudget(t)
 	setupAI(t, WithEmitSpans(true))
-	messages := make([]GenAIMessage, 40000)
+	messages := make([]GenAIMessage, maxWalkNodes*2/5)
 	for n := range messages {
 		messages[n] = GenAIMessage{Role: fmt.Sprint(n), Parts: []GenAIPart{{"type": "text", "content": "x"}}}
 	}
@@ -825,8 +845,9 @@ func TestBytesCountTheirElementsForTheWholeValueCap(t *testing.T) {
 
 // The root and each of its fields share one allowance of whole-value encoding per report.
 func TestReportSizesShareOneAllowance(t *testing.T) {
+	smallBudget(t)
 	setupAI(t, WithEmitSpans(true))
-	shared := sharedMaps(18)
+	shared := sharedMaps(12)
 	result := map[string]any{}
 	for n := range 1000 {
 		result[fmt.Sprint(n)] = shared
@@ -840,10 +861,11 @@ func TestReportSizesShareOneAllowance(t *testing.T) {
 
 // Wherever the budget cuts input messages, each kept message still has its role and parts.
 func TestCutMessagesKeepRoleAndParts(t *testing.T) {
+	smallBudget(t)
 	for _, spans := range []bool{false, true} {
 		setupAI(t, WithEmitSpans(spans))
 		for extra := range 7 {
-			messages := make([]GenAIMessage, 40000)
+			messages := make([]GenAIMessage, maxWalkNodes*2/5)
 			for n := range messages {
 				messages[n] = GenAIMessage{Role: "user", Parts: []GenAIPart{{"type": "text", "content": "x"}}}
 			}
@@ -892,6 +914,7 @@ func TestSharedSerializerOutputIsReadOnce(t *testing.T) {
 // On the tool path, whose resolution is whole, values main leaves out still count against the
 // copy's budget where they were, as in the content-only captures.
 func TestToolResultCountsValuesTheCaptureLeavesOut(t *testing.T) {
+	smallBudget(t)
 	funcs := map[string]any{"z": 1}
 	for i := range maxWalkNodes - 1 {
 		funcs[fmt.Sprintf("a%06d", i)] = func() {}
@@ -933,6 +956,7 @@ func (c *countingKind) MarshalJSON() ([]byte, error) {
 // A span attribute's serializers past its budget never run, and a cut attribute leaves its
 // siblings alone, even ones its markers name.
 func TestSpanAttributesStopAtTheirBudget(t *testing.T) {
+	smallBudget(t)
 	setupAI(t, WithEmitSpans(true))
 	calls := 0
 	big := make([]any, maxWalkNodes+100)
@@ -971,6 +995,7 @@ func TestToolCallHolderIsNoRuleSeed(t *testing.T) {
 // Every copy counts what its resolution left out once: custom properties whose plain values
 // follow left-out ones, a list whose every item was left out, and keys that cannot be named.
 func TestCopiesCountLeftOutValues(t *testing.T) {
+	smallBudget(t)
 	for _, spans := range []bool{false, true} {
 		setupAI(t, WithEmitSpans(spans))
 		funcs := make([]any, maxWalkNodes)
@@ -1004,6 +1029,7 @@ func TestCopiesCountLeftOutValues(t *testing.T) {
 // A rule property reusing a tool value counts what the tool report's resolution and copy left
 // out, as a fresh capture of the value does.
 func TestSeededValuesCountWhatTheirReportLeftOut(t *testing.T) {
+	smallBudget(t)
 	self := make([]any, maxWalkNodes)
 	for n := range self {
 		self[n] = self
@@ -1064,6 +1090,7 @@ func TestSharedEmptyListWithLeftOutItemsIsCopiedOnce(t *testing.T) {
 
 // Each captured value of a report counts a shared container's left-out values once on its own.
 func TestEachFieldCountsLeftOutValuesItself(t *testing.T) {
+	smallBudget(t)
 	setupAI(t, WithEmitSpans(true))
 	x := map[string]any{"z": "kept"}
 	for n := range maxWalkNodes {
@@ -1079,6 +1106,7 @@ func TestEachFieldCountsLeftOutValuesItself(t *testing.T) {
 
 // Keys a copy adds (inlineFree's mime_type for a data URI) survive in a seeded rule property.
 func TestSeededCopyKeepsKeysItAdded(t *testing.T) {
+	smallBudget(t)
 	setupAI(t, WithEmitSpans(true))
 	part := map[string]any{"type": "uri", "uri": "data:image/png;base64,AAAA", "skip": func() {}}
 	report := captureValueFields(map[string]any{"args": map[string]any{"p": part}, "result": nil})
@@ -1092,6 +1120,7 @@ func TestSeededCopyKeepsKeysItAdded(t *testing.T) {
 // A rule property reusing a tool value counts what the tool report left out, end to end, for
 // a recorded tool call and an MCP tool call.
 func TestRulePropertiesCountWhatTheToolReportLeftOut(t *testing.T) {
+	smallBudget(t)
 	self := make([]any, maxWalkNodes)
 	for n := range self {
 		self[n] = self // each a cycle: left out

@@ -232,12 +232,13 @@ func isBytes(v any) bool {
 const maxWalkDepth = 64
 
 // maxWalkNodes is the values one captured value keeps, counted depth first at each place a value
-// is reached: a shared value counts every time, so a graph costs what its JSON would.
-const maxWalkNodes = 100_000
+// is reached: a shared value counts every time, so a graph costs what its JSON would. A var so
+// tests can lower it.
+var maxWalkNodes = 100_000
 
 // maxWholeValues is the JSON values a whole-value pass (a size) reads as main does; past it the
 // pass reads each shared container once.
-var maxWholeValues = 64 * maxWalkNodes // a var so tests can force the linear path
+var maxWholeValues = 64 * maxWalkNodes // a var so tests can lower it
 
 type visit struct {
 	ptr uintptr
