@@ -1034,7 +1034,15 @@ func newInteraction(ctx context.Context, o InteractionOptions) *Interaction {
 	var ctxOwn, ctxFill map[string]any
 	if resumed {
 		id.sessionID = snapshot.SessionID
-		if ctxFill = restoredFill(snapshot.Context); ctxFill != nil {
+		ctxFill = restoredFill(snapshot.Context)
+		if _, set := snapshot.Context["sessionId"]; set {
+			if _, kept := ctxFill["sessionId"]; !kept {
+				// A cut stored override still hides the cookie session, including when
+				// nothing else remains to fill or a later JSON restore loses the key.
+				id.sessionID = 0
+			}
+		}
+		if ctxFill != nil {
 			ctxOwn = msgContext
 			msgContext = fillContext(ctxOwn, ctxFill)
 		}
