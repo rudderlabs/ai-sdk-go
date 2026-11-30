@@ -275,6 +275,9 @@ type walk struct {
 	copies map[copyKey]copied
 	// The layouts of the copies a report keeps, for the captures its memo seeds.
 	copiedLayouts map[unsafe.Pointer]*layout
+	// decoded is > 0 inside JSON the SDK decoded (serializer output, raw JSON): fresh objects no
+	// app value is, so they are never memoised as seeds, where a freed one could match a later map.
+	decoded int
 	// A copy counts the values its resolve left out once each, where it first reaches them.
 	countsLeftOut bool
 	leftOut       map[unsafe.Pointer]bool
@@ -565,6 +568,9 @@ func resolveCapture(v any, seeds []captureSeed, budget, fields bool) (any, *walk
 			}
 			w.layouts[p] = lay
 		}
+	}
+	if key, ok := serializerIdentity(reflect.ValueOf(v)); ok && len(seeds) > 0 {
+		delete(w.memo, key) // the SDK's own holder: a seed at its address is a freed object's
 	}
 	resolved, _ := w.strip(v)
 	return resolved, w
@@ -1283,7 +1289,9 @@ func (w *walk) custom(rv reflect.Value) (any, bool) {
 // captured value of the report reads it again, whole, without running the serializer again.
 func (w *walk) finishCustom(key visit, stable bool, decoded any, raw []byte) any {
 	cuts := w.cuts
+	w.decoded++
 	out, _ := w.strip(decoded)
+	w.decoded--
 	if w.resolve && raw != nil {
 		out = serialized{value: out, raw: raw}
 	}
@@ -1367,7 +1375,7 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		return nil, true
 	}
 	w.omitted = false
-	if w.serializers {
+	if w.serializers && w.decoded == 0 {
 		if key, stable := serializerIdentity(rv); stable {
 			if value, seen := w.memo[key]; seen {
 				return value, true
@@ -1396,6 +1404,8 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		if json.Unmarshal(rv.Bytes(), &decoded) != nil {
 			return nil, false
 		}
+		w.decoded++
+		defer func() { w.decoded-- }()
 		return w.strip(decoded)
 	}
 	if w.serializers {
@@ -1410,16 +1420,20 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		return nil, false
 	}
 	defer w.leave(key)
-	if w.copies != nil && key.ptr != 0 {
+	cacheKey := key
+	if cacheKey.ptr == 0 && rv.Kind() == reflect.Slice && rv.Cap() > 0 {
+		cacheKey = visit{ptr: rv.Pointer(), typ: t} // an empty list can still carry a layout
+	}
+	if w.copies != nil && cacheKey.ptr != 0 {
 		// A copy depends only on the depth left, so each container is copied once per depth.
-		at := copyKey{key, w.depth}
+		at := copyKey{cacheKey, w.depth}
 		if c, ok := w.copies[at]; ok {
 			w.omitted = c.omitted
 			return c.out, c.keep
 		}
 		defer func() { w.copies[at] = copied{out, keep, w.omitted} }()
 	}
-	if w.serializers && key.ptr != 0 {
+	if w.serializers && key.ptr != 0 && w.decoded == 0 {
 		defer func() {
 			if keep && !w.cutOpen[key] {
 				w.memo[key] = out

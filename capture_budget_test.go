@@ -45,7 +45,7 @@ func bounded(t *testing.T, f func()) {
 	started := time.Now()
 	f()
 	runtime.ReadMemStats(&after)
-	if d := time.Since(started); d > 20*time.Second {
+	if d := time.Since(started); d > 20*time.Second*raceSlowdown {
 		t.Fatalf("took %v", d)
 	}
 	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 1<<30 {
@@ -1028,4 +1028,36 @@ func TestSeededValuesCountWhatTheirReportLeftOut(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Objects the SDK creates itself (decoded serializer output, the holder of what it captures)
+// never act as rule seeds: a freed one's address could otherwise match a later map.
+func TestSDKObjectsAreNeverSeeds(t *testing.T) {
+	setupAI(t, WithEmitSpans(true))
+	calls := 0
+	report := captureValue(map[string]any{"s": &countingMarshaler{&calls}})
+	// The holder and the serializer's receiver; not the map its output decoded to.
+	if len(report.memo) != 2 {
+		t.Fatalf("%d seeds", len(report.memo))
+	}
+	props := map[string]any{"z": []any{"fresh"}}
+	key, _ := serializerIdentity(reflect.ValueOf(props))
+	stale := captureSeed{memo: map[visit]any{key: map[string]any{"stale": "CONTENT"}}}
+	if got := captureProperties(props, stale); !reflect.DeepEqual(got, map[string]any{"z": []any{"fresh"}}) {
+		t.Fatalf("properties=%v", got)
+	}
+}
+
+// Many references to an empty list that left all its items out are copied once.
+func TestSharedEmptyListWithLeftOutItemsIsCopiedOnce(t *testing.T) {
+	setupAI(t, WithEmitSpans(true))
+	self := make([]any, maxWalkNodes)
+	for n := range self {
+		self[n] = self
+	}
+	refs := make([]any, maxWalkNodes)
+	for n := range refs {
+		refs[n] = self
+	}
+	bounded(t, func() { captureValue(refs) })
 }
