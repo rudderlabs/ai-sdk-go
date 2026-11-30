@@ -78,4 +78,4 @@ err := rudderstackai.Configure(
 
 MCP agent-written text follows its [content controls](mcp.md#options). Span export follows [Privacy and size](tracing.md#privacy-and-size).
 
-Each masking pattern has a 100 ms budget. On timeout, text is sent as `[redaction timed out]`, never unmasked (`redaction_timeout`).
+Each masking pattern has a 100 ms budget, which regexp2's 100 ms clock ticks can stretch to 200 ms. On timeout, text is sent as `[redaction timed out]`, never unmasked (`redaction_timeout`); the error `onError` receives names the budget, not the text.

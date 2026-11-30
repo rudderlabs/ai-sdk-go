@@ -63,13 +63,14 @@ func TestMaskingGuaranteeOverVariants(t *testing.T) {
 		}
 		return m
 	}
+	compiled := compileRules()
 	check := func(v string) string {
-		own, ok := ownView(v).spans(redactRules, compiledRules)
-		folded, ok2 := foldedView(v).spans(redactRules, compiledRules)
+		own, ok := ownView(v).spans(redactRules, compiled)
+		folded, ok2 := foldedView(v).spans(redactRules, compiled)
 		if !ok || !ok2 {
 			return "timed out"
 		}
-		if got, want := applySpans(v, own), maskPlain(redactRules, compiledRules, v); got != want {
+		if got, want := applySpans(v, own), maskPlain(redactRules, compiled, v); got != want {
 			return fmt.Sprintf("own spans give %q, the plain engine %q", got, want)
 		}
 		merged := covered(mergeSpans(own, folded))
@@ -150,8 +151,8 @@ func TestFoldedViewIsNFKCPerCodePoint(t *testing.T) {
 // accent composes) takes the plain path: one pass, so a rule's check runs once per match.
 func TestMaskPlainPathWhenFoldedViewEqualsText(t *testing.T) {
 	calls := 0
-	rules := []redactRule{{name: "email", pattern: `\S+@example\.com`, token: "email", check: func(string) bool { calls++; return true }}}
-	compiled := []*regexp2.Regexp{regexp2.MustCompile(rules[0].pattern, regexp2.None)}
+	rules := []redactRule{{name: "email", pattern: `\S+@example\.com`, token: "email", check: func(string) bool { calls++; return true }, starts: anywhere}}
+	compiled := []*regexp2.Regexp{regexp2.MustCompile(`\G(?:`+rules[0].pattern+`)`, regexp2.None)}
 	text := "Mail josé@example.com today"
 	if string(foldedView(text).chars) != text || norm.NFKC.IsNormalString(text) {
 		t.Fatal("fixture text must be non-NFKC as a whole yet fold to itself")
@@ -161,5 +162,43 @@ func TestMaskPlainPathWhenFoldedViewEqualsText(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("check ran %d times, want 1 (plain path)", calls)
+	}
+}
+
+// Compiled rules outlive garbage collections: compiling them takes about 4,000 allocations, which
+// the content benchmarks' allocation budgets would catch on every collection.
+func TestMaskKeepsCompiledRulesAcrossGC(t *testing.T) {
+	for range 4 * runtime.GOMAXPROCS(0) {
+		maskBuiltIn("warm up")
+	}
+	runtime.GC()
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	maskBuiltIn("Thanks, see you tomorrow.")
+	runtime.ReadMemStats(&after)
+	if n := after.Mallocs - before.Mallocs; n > 100 {
+		t.Fatalf("masking a short text after two collections took %d allocations", n)
+	}
+}
+
+// Masking 4 KB of prose or of digit-dense text, alone and from every CPU at once.
+func BenchmarkMaskBuiltIn(b *testing.B) {
+	for _, tc := range []struct{ name, text string }{
+		{"prose", strings.Repeat("Where is my order? Reach me at jane.doe@example.com or +1 415 555 0100. ", 57)},
+		{"digits", strings.Repeat("1 22 333 4444 55555 +1 (2) 3-4 5.6 7:8 ", 105)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			for b.Loop() {
+				maskBuiltIn(tc.text)
+			}
+		})
+		b.Run(tc.name+"/parallel", func(b *testing.B) {
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					maskBuiltIn(tc.text)
+				}
+			})
+		})
 	}
 }

@@ -138,23 +138,24 @@ func (v *view) spans(rules []redactRule, compiled []*regexp2.Regexp) (_ []span, 
 	var tokens []string // token id n is tokens[n-1]
 	var cuts []cut
 	var spare *view
-	for i, r := range rules {
-		if len(r.needs) > 0 && !slices.ContainsFunc(r.needs, func(sub string) bool { return hasRunes(v.chars, sub) }) {
+	have := asciiIn(v.chars)
+	for i := range rules {
+		r := &rules[i]
+		if !r.starts.possible(have) {
 			continue
 		}
 		cuts = cuts[:0]
-		m, err := compiled[i].FindRunesMatch(v.chars)
-		for ; err == nil && m != nil; m, err = compiled[i].FindNextMatch(m) {
+		err := eachMatch(r, compiled[i], v.chars, func(m *regexp2.Match) {
 			kept := 0
 			if r.keep {
 				kept = m.GroupByNumber(1).Length
 			}
 			a, b := m.Index+kept, m.Index+m.Length
 			if r.check != nil && !r.check(string(v.chars[a:b])) {
-				continue
+				return
 			}
 			cuts = append(cuts, cut{a, b, "[" + r.token + "]"})
-		}
+		})
 		if err != nil {
 			report(KindRedactionTimeout, "redaction pattern "+r.name, err)
 			return nil, false
@@ -192,27 +193,6 @@ func (v *view) spans(rules []redactRule, compiled []*regexp2.Regexp) (_ []span, 
 		}
 	}
 	return out, true
-}
-
-func hasRunes(chars []rune, sub string) bool {
-	first, size := utf8.DecodeRuneInString(sub)
-	for i, c := range chars {
-		if c != first {
-			continue
-		}
-		j := i + 1
-		for _, r := range sub[size:] {
-			if j >= len(chars) || chars[j] != r {
-				j = -1
-				break
-			}
-			j++
-		}
-		if j >= 0 {
-			return true
-		}
-	}
-	return false
 }
 
 func (v *view) copyRange(from *view, a, b int) {

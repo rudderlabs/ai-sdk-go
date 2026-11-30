@@ -106,6 +106,7 @@ jobs:
         include:
           - { package: ., target: FuzzJoinIDs }
           - { package: ., target: FuzzTraceparent }
+          - { package: ., target: FuzzMaskMatchesReference }
           - { package: ./rudderopenai, target: FuzzChatUsage }
           - { package: ./rudderopenai, target: FuzzChatStreamSplit }
           - { package: ./rudderopenai, target: FuzzChatStreamCut }

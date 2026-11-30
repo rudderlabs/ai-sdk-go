@@ -1,6 +1,6 @@
 # Performance and limits
 
-The SDK runs in your process for each model call and MCP request. It adds tens of microseconds to model calls that take hundreds of milliseconds to seconds: well under 1%. Content capture adds a few milliseconds per interaction (see below).
+The SDK runs in your process for each model call and MCP request. It adds tens of microseconds to model calls that take hundreds of milliseconds to seconds: well under 1%. Content capture adds under a millisecond per interaction, and up to a few for CJK or emoji text (see below).
 
 - [Overhead](#overhead)
 - [How it is measured](#how-it-is-measured)
@@ -20,11 +20,11 @@ The overhead is the median (p50) of the same call with and without the SDK. "CI"
 | Each streamed chunk                                                    | ≤ 9 µs                      | 4.5 µs              | 3.9 µs              |
 | `WithEmitSpans`, added per model call                                  | ≤ +60 µs                    | +28 µs              | +24 µs              |
 | `WithEmitSpans`, added per streamed chunk                              | ≤ +1.5 µs                   | +0.6 µs             | under 1 µs          |
-| `WithCaptureContent` with `WithLLMCallEvents`, 8 KB of prompt and answer | ≤ 8 ms                    | 3.7 ms              | 3.3 ms              |
+| `WithCaptureContent` with `WithLLMCallEvents`, 8 KB of prompt and answer | ≤ 1.3 ms                  | 0.63 ms             | 0.32 ms             |
 
-On CI the MCP round trip's p50 did not change measurably (the go-sdk in-memory round trip alone takes 118 µs and varies more than that), while process CPU, which counts every goroutine, rose by about 131 µs per call; that row therefore has a CPU budget too. Masking captured text is the slowest step.
+On CI the MCP round trip's p50 did not change measurably (the go-sdk in-memory round trip alone takes 118 µs and varies more than that), while process CPU, which counts every goroutine, rose by about 131 µs per call; that row therefore has a CPU budget too. The content row's CI figure comes from an AMD EPYC 7763 runner. Masking captured text is the slowest step; text with fullwidth forms or format characters, such as CJK punctuation or emoji ZWJ sequences, is also masked in a folded view and costs a few times more (`interaction/openai+content-cjk` and `-emoji` below).
 
-Extra allocations per call repeat exactly from run to run and are gated in CI: about 300 for an interaction with one wrapped call, 315 for an MCP call, 48 per streamed chunk and 700 with content capture. Each must stay within `internal/benchreport/alloc_budget.json`, set at the measurement plus 25%. Timings are a published target, not a CI gate.
+Extra allocations per call repeat exactly from run to run and are gated in CI: about 300 for an interaction with one wrapped call, 315 for an MCP call, 48 per streamed chunk and 640 with content capture. Each must stay within `internal/benchreport/alloc_budget.json`, set at the measurement plus 25%. Timings are a published target, not a CI gate.
 
 ## How it is measured
 
@@ -62,16 +62,19 @@ analytics-go drops whole batches instead, passing every message in them to `Conf
 
 Memory caps and their effects: [configuration](configuration.md#limits). Product-event trimming: [events](events.md#event-size). MCP state caps: [MCP limits](mcp.md#limits). Span budgets: [tracing](tracing.md#privacy-and-size).
 
+Masking keeps one compiled copy of its rules per CPU (`GOMAXPROCS` when the process starts), about 46 KB each, so that masking goroutines don't queue on regexp2's locks; masking calls take turns over the copies, so a process that masks at all keeps all of them.
+
 An interaction leaves only its ID behind once it ends, in a map of recently ended IDs capped at `MaxMapEntries`. MCP keeps each session's or interaction's call position, and one `retry_count` entry per distinct tool and arguments, so a long session can fill a map. These maps hold up to `MaxMapEntries` entries per server and drop the least recently set first.
 
 ## Fuzz tests
 
-Go's native fuzzing covers the protocol and content parsers. Every `go test` runs the seed inputs; a weekly CI job fuzzes each target for 60 seconds and uploads any failing input.
+Go's native fuzzing covers the protocol and content parsers, and masking. Every `go test` runs the seed inputs; a weekly CI job fuzzes each target for 60 seconds and uploads any failing input.
 
 | Target | Package | Checks |
 | --- | --- | --- |
 | `FuzzJoinIDs` | root | Any `_meta` JSON gives bounded IDs, and a valid `traceparent` wins over `com.rudderstack/trace_id` |
 | `FuzzTraceparent` | root | A `traceparent` whose fields are hex of the right length gives a trace ID exactly when it is valid W3C; any other gives a 32-digit lowercase ID or none |
+| `FuzzMaskMatchesReference` | root | Masking gives byte for byte what running every rule over the whole text gives |
 | `FuzzChatUsage`, `FuzzMessagesUsage`, `FuzzUsage` | `rudderopenai`, `rudderanthropic`, `ruddergenai` | Whatever a response carries as usage, the app gets the provider SDK's result unchanged, and every event validates with non-negative integer token totals |
 | `FuzzChatStreamSplit`, `FuzzResponsesStreamSplit`, `FuzzMessagesStreamSplit` | `rudderopenai`, `rudderanthropic` | A recorded stream gives the same chunks and events however its bytes are split |
 | `FuzzChatStreamCut`, `FuzzResponsesStreamCut`, `FuzzMessagesStreamCut` | `rudderopenai`, `rudderanthropic` | A cut or corrupted stream reaches the app exactly as the provider SDK alone delivers it, and still ends in one conforming answer |

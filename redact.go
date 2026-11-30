@@ -1,7 +1,9 @@
 package rudderstackai
 
 import (
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -10,9 +12,11 @@ import (
 
 // Built-in masking of opt-in text (call_reason, capability_detail). The rules are shared with
 // the Node.js and Python SDKs through spec/fixtures/redaction-v0.1.json; regexp2 is used because
-// the patterns rely on lookbehind, which RE2 lacks. Text that is not plain NFKC is also matched in a
-// folded view (format characters dropped, each code point NFKC on its own, redact_fold.go): the mask
-// is the union of both views' matches, so nothing the rules mask on the text itself is lost.
+// the patterns rely on lookbehind, which RE2 lacks. A rule's pattern runs only where a match can
+// begin (redact_starts.go), and finds what a scan of the whole text finds. Text that is not plain
+// NFKC is also matched in a folded view (format characters dropped, each code point NFKC on its
+// own, redact_fold.go): the mask is the union of both views' matches, so nothing the rules mask on
+// the text itself is lost.
 
 // maxMaskedCodePoints: longer text is withheld rather than masked.
 const maxMaskedCodePoints = 32_000
@@ -31,45 +35,62 @@ type redactRule struct {
 	token   string
 	check   func(string) bool
 	keep    bool
-	// needs: a match contains at least one of these substrings, so a text with none skips the rule
-	// in the folded and own views (never changes the result; the plain engine runs every rule).
-	needs []string
+	// starts finds where a match can begin (redact_starts.go); the pattern runs only there.
+	starts starter
 }
 
 var redactRules = []redactRule{
-	{name: "pem_private_key", pattern: `-----BEGIN[A-Z0-9 ]*PRIVATE KEY-----(?:[^-]|-(?!----))*(?:-----END[A-Z0-9 ]*PRIVATE KEY-----)?`, token: "secret"},
-	{name: "bearer", pattern: `(?<![A-Za-z0-9_-])[Bb]earer[ \t]+[A-Za-z0-9._~+/-]{16,}=*`, token: "secret", needs: []string{"earer"}},
-	{name: "jwt", pattern: `(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`, token: "secret"},
-	{name: "openai_anthropic_key", pattern: `(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}`, token: "secret"},
-	{name: "stripe_key", pattern: `(?<![A-Za-z0-9_-])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}`, token: "secret", needs: []string{"_live_", "_test_"}},
-	{name: "google_api_key", pattern: `(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])`, token: "secret"},
-	{name: "google_oauth_token", pattern: `(?<![A-Za-z0-9_-])ya29\.[0-9A-Za-z_-]{20,}`, token: "secret"},
-	{name: "slack_token", pattern: `(?<![A-Za-z0-9_-])xox[abposr]-[A-Za-z0-9-]{10,}`, token: "secret"},
-	{name: "github_token", pattern: `(?<![A-Za-z0-9_-])gh[pousr]_[A-Za-z0-9]{20,}`, token: "secret"},
-	{name: "aws_access_key", pattern: `(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])`, token: "secret"},
-	{name: "url_password", pattern: `((?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://[^ \t\r\n:/@]*:)[^ \t\r\n/@]+(?=@)`, token: "secret", needs: []string{"://"}, keep: true},
-	{name: "key_value_secret", pattern: `((?<![A-Za-z0-9_-])(?:[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Aa][Cc][Cc][Ee][Ss][Ss][_-]?[Tt][Oo][Kk][Ee][Nn]|[Aa][Uu][Tt][Hh][_-]?[Tt][Oo][Kk][Ee][Nn]|[Cc][Ll][Ii][Ee][Nn][Tt][_-]?[Ss][Ee][Cc][Rr][Ee][Tt]|[Ss][Ee][Cc][Rr][Ee][Tt][_-]?[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Pp][Ww][Dd])["']?[ \t]*[:=][ \t]*["']?)[^ \t\r\n"'&,;]{4,}`, token: "secret", needs: []string{":", "="}, keep: true},
-	{name: "email", pattern: `(?<![A-Za-z0-9._%+\u00C0-\uD7FF-])[A-Za-z0-9._%+\u00C0-\uD7FF-]+@[A-Za-z0-9\u00C0-\uD7FF-]+(?:\.[A-Za-z0-9\u00C0-\uD7FF-]+)*\.[A-Za-z\u00C0-\uD7FF]{2,}`, token: "email", needs: []string{"@"}},
-	{name: "ipv4", pattern: `(?<![A-Za-z0-9.])(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?![0-9]|\.[0-9])`, token: "ip", needs: []string{"."}},
-	{name: "ipv6", pattern: `(?<![A-Za-z0-9:.])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![A-Za-z0-9:])`, token: "ip", needs: []string{":"}, check: checkIPv6},
-	{name: "iban", pattern: `(?<![A-Za-z0-9])[A-Z]{2}[0-9]{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?(?![A-Za-z0-9])`, token: "iban", check: checkIBAN},
-	{name: "us_ssn", pattern: `(?<![0-9-])[0-9]{3}-[0-9]{2}-[0-9]{4}(?![0-9-])`, token: "ssn", check: checkSSN},
-	{name: "card", pattern: `(?<![0-9])[0-9](?:[ -]?[0-9]){12,18}(?![0-9])`, token: "card", check: checkLuhn},
-	{name: "phone", pattern: `(?<![A-Za-z0-9+])(?<![0-9][ .-])(?:\+[0-9]{1,3}(?:[ .-]?(?:\([0-9]{1,4}\)|[0-9]{1,4})){2,6}|(?:\([0-9]{2,4}\)[ .-]?|[0-9]{2,4}[ .-])[0-9]{3,4}[ .-][0-9]{3,4}|[0-9]{4,5}[ .-][0-9]{5,6})(?![0-9A-Za-z]|[ .-][0-9])`, token: "phone", check: checkPhone},
+	{name: "pem_private_key", pattern: `-----BEGIN[A-Z0-9 ]*PRIVATE KEY-----(?:[^-]|-(?!----))*(?:-----END[A-Z0-9 ]*PRIVATE KEY-----)?`, token: "secret", starts: literalAt("-----BEGIN", 0)},
+	{name: "bearer", pattern: `(?<![A-Za-z0-9_-])[Bb]earer[ \t]+[A-Za-z0-9._~+/-]{16,}=*`, token: "secret", starts: literalAt("earer", 1)},
+	{name: "jwt", pattern: `(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`, token: "secret", starts: literalAt("eyJ", 0)},
+	{name: "openai_anthropic_key", pattern: `(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}`, token: "secret", starts: literalAt("sk-", 0)},
+	{name: "stripe_key", pattern: `(?<![A-Za-z0-9_-])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}`, token: "secret", starts: literalAt("k_", 1)},
+	{name: "google_api_key", pattern: `(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])`, token: "secret", starts: literalAt("AIza", 0)},
+	{name: "google_oauth_token", pattern: `(?<![A-Za-z0-9_-])ya29\.[0-9A-Za-z_-]{20,}`, token: "secret", starts: literalAt("ya29.", 0)},
+	{name: "slack_token", pattern: `(?<![A-Za-z0-9_-])xox[abposr]-[A-Za-z0-9-]{10,}`, token: "secret", starts: literalAt("xox", 0)},
+	{name: "github_token", pattern: `(?<![A-Za-z0-9_-])gh[pousr]_[A-Za-z0-9]{20,}`, token: "secret", starts: literalAt("gh", 0)},
+	{name: "aws_access_key", pattern: `(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])`, token: "secret", starts: literalAt("IA", 2)},
+	{name: "url_password", pattern: `((?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://[^ \t\r\n:/@]*:)[^ \t\r\n/@]+(?=@)`, token: "secret", keep: true, starts: runBefore("://", isSchemeChar, 1, -1)},
+	{name: "key_value_secret", pattern: `((?<![A-Za-z0-9_-])(?:[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Aa][Cc][Cc][Ee][Ss][Ss][_-]?[Tt][Oo][Kk][Ee][Nn]|[Aa][Uu][Tt][Hh][_-]?[Tt][Oo][Kk][Ee][Nn]|[Cc][Ll][Ii][Ee][Nn][Tt][_-]?[Ss][Ee][Cc][Rr][Ee][Tt]|[Ss][Ee][Cc][Rr][Ee][Tt][_-]?[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Pp][Ww][Dd])["']?[ \t]*[:=][ \t]*["']?)[^ \t\r\n"'&,;]{4,}`, token: "secret", keep: true, starts: starter{any: ":=", next: keyValueStarts}},
+	{name: "email", pattern: `(?<![A-Za-z0-9._%+\u00C0-\uD7FF-])[A-Za-z0-9._%+\u00C0-\uD7FF-]+@[A-Za-z0-9\u00C0-\uD7FF-]+(?:\.[A-Za-z0-9\u00C0-\uD7FF-]+)*\.[A-Za-z\u00C0-\uD7FF]{2,}`, token: "email", starts: runBefore("@", isEmailLocalChar, 1, -1)},
+	{name: "ipv4", pattern: `(?<![A-Za-z0-9.])(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?![0-9]|\.[0-9])`, token: "ip", starts: runBefore(".", isDigit, 1, 3).withAny(anyDigit)},
+	{name: "ipv6", pattern: `(?<![A-Za-z0-9:.])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![A-Za-z0-9:])`, token: "ip", check: checkIPv6, starts: runBefore(":", isHex, 0, 4)},
+	{name: "iban", pattern: `(?<![A-Za-z0-9])[A-Z]{2}[0-9]{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?(?![A-Za-z0-9])`, token: "iban", check: checkIBAN, starts: starter{any: anyDigit, next: ibanStarts}},
+	{name: "us_ssn", pattern: `(?<![0-9-])[0-9]{3}-[0-9]{2}-[0-9]{4}(?![0-9-])`, token: "ssn", check: checkSSN, starts: runBefore("-", isDigit, 3, 3).withAny(anyDigit)},
+	{name: "card", pattern: `(?<![0-9])[0-9](?:[ -]?[0-9]){12,18}(?![0-9])`, token: "card", check: checkLuhn, starts: starter{any: anyDigit, next: digitRunStarts}},
+	{name: "phone", pattern: `(?<![A-Za-z0-9+])(?<![0-9][ .-])(?:\+[0-9]{1,3}(?:[ .-]?(?:\([0-9]{1,4}\)|[0-9]{1,4})){2,6}|(?:\([0-9]{2,4}\)[ .-]?|[0-9]{2,4}[ .-])[0-9]{3,4}[ .-][0-9]{3,4}|[0-9]{4,5}[ .-][0-9]{5,6})(?![0-9A-Za-z]|[ .-][0-9])`, token: "phone", check: checkPhone, starts: starter{any: anyDigit, next: phoneStarts}},
 	// Runs after phone and card, so it only takes an SSN with a lone trailing hyphen they did not take.
-	{name: "us_ssn_trailing_hyphen", pattern: `(?<![0-9-])[0-9]{3}-[0-9]{2}-[0-9]{4}(?=-(?![0-9]))`, token: "ssn", check: checkSSN},
+	{name: "us_ssn_trailing_hyphen", pattern: `(?<![0-9-])[0-9]{3}-[0-9]{2}-[0-9]{4}(?=-(?![0-9]))`, token: "ssn", check: checkSSN, starts: runBefore("-", isDigit, 3, 3).withAny(anyDigit)},
 	// Last, so a number the phone rule took keeps [phone]: a card followed by a separated 1-2 digit group (an expiry month).
-	{name: "card_trailing_group", pattern: `(?<![0-9])[0-9](?:[ -]?[0-9]){12,18}(?![0-9])`, token: "card", check: checkCardTrailingGroup},
+	{name: "card_trailing_group", pattern: `(?<![0-9])[0-9](?:[ -]?[0-9]){12,18}(?![0-9])`, token: "card", check: checkCardTrailingGroup, starts: starter{any: anyDigit, next: digitRunStarts}},
 }
 
-var compiledRules = func() []*regexp2.Regexp {
+func compileRules() []*regexp2.Regexp {
 	out := make([]*regexp2.Regexp, len(redactRules))
 	for i, r := range redactRules {
-		out[i] = regexp2.MustCompile(r.pattern, regexp2.None)
+		out[i] = regexp2.MustCompile(`\G(?:`+r.pattern+`)`, regexp2.None)
 		out[i].MatchTimeout = redactMatchTimeout * raceSlowdown
 	}
 	return out
-}()
+}
+
+// ruleCopies holds GOMAXPROCS copies of the compiled rules, each compiled on first use and kept,
+// and masking calls take turns over them: regexp2 takes a lock on the Regexp for every match call,
+// and goroutines masking at once with one copy queue on it.
+var (
+	ruleCopies = make([]atomic.Pointer[[]*regexp2.Regexp], runtime.GOMAXPROCS(0))
+	ruleTurn   atomic.Uint32
+)
+
+func builtInRules() []*regexp2.Regexp {
+	c := &ruleCopies[ruleTurn.Add(1)%uint32(len(ruleCopies))]
+	if rules := c.Load(); rules != nil {
+		return *rules
+	}
+	rules := compileRules()
+	c.CompareAndSwap(nil, &rules)
+	return *c.Load()
+}
 
 func digits(s string) string {
 	var b strings.Builder
@@ -178,7 +199,7 @@ func checkIBAN(m string) bool {
 
 // maskBuiltIn replaces emails, phone numbers, cards, IPs, IDs and keys/tokens with tokens. When a
 // pattern runs out of time the whole text becomes redactionTimedOut (reported).
-func maskBuiltIn(text string) string { return maskWith(redactRules, compiledRules, text) }
+func maskBuiltIn(text string) string { return maskWith(redactRules, builtInRules(), text) }
 
 func maskWith(rules []redactRule, compiled []*regexp2.Regexp, text string) string {
 	if isFolded(text) {
@@ -202,28 +223,54 @@ func maskWith(rules []redactRule, compiled []*regexp2.Regexp, text string) strin
 	return applySpans(text, mergeSpans(own, folded))
 }
 
-// maskPlain runs each rule over the previous rule's output, on the text as written.
+// maskPlain runs each rule over the previous rule's output, on the text as written. Like
+// regexp2's ReplaceFunc, a rule with any match rebuilds the text from its runes, so invalid UTF-8
+// becomes U+FFFD once a rule matches.
 func maskPlain(rules []redactRule, compiled []*regexp2.Regexp, text string) string {
-	out := text
-	for i, r := range rules {
-		token := "[" + r.token + "]"
-		replaced, err := compiled[i].ReplaceFunc(out, func(m regexp2.Match) string {
-			s := m.String()
-			if r.check != nil && !r.check(s) {
-				return s
+	chars := []rune(text)
+	have := asciiIn(chars)
+	var next []rune
+	changed := false
+	for i := range rules {
+		r := &rules[i]
+		if !r.starts.possible(have) {
+			continue
+		}
+		next = next[:0]
+		prev, matched := 0, false
+		err := eachMatch(r, compiled[i], chars, func(m *regexp2.Match) {
+			matched = true
+			a, b := m.Index, m.Index+m.Length
+			next = append(next, chars[prev:a]...)
+			prev = b
+			if r.check != nil && !r.check(string(chars[a:b])) {
+				next = append(next, chars[a:b]...)
+				return
 			}
 			if r.keep {
-				return m.GroupByNumber(1).String() + token
+				g := m.GroupByNumber(1)
+				next = append(next, chars[g.Index:g.Index+g.Length]...)
 			}
-			return token
-		}, -1, -1)
+			next = append(next, '[')
+			for _, c := range r.token {
+				next = append(next, c)
+			}
+			next = append(next, ']')
+		})
 		if err != nil {
 			report(KindRedactionTimeout, "redaction pattern "+r.name, err)
 			return redactionTimedOut
 		}
-		out = replaced
+		if matched {
+			next = append(next, chars[prev:]...)
+			chars, next = next, chars
+			changed = true
+		}
 	}
-	return out
+	if !changed {
+		return text
+	}
+	return string(chars)
 }
 
 func hasSensitive(text string) bool { return maskBuiltIn(text) != text }
