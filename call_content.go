@@ -268,12 +268,26 @@ type walk struct {
 	cutOpen map[visit]bool
 	// A serializer's output the budget cut, reused without running the serializer again.
 	dumped map[visit]serializerOutput
-	// Resolve records each struct's fields in declaration order, which a budgeted copy follows.
-	order map[unsafe.Pointer][]string
+	// Resolve records where a container left values out and each struct's field order, which a
+	// budgeted copy follows and counts.
+	layouts map[unsafe.Pointer]*layout
 	// Each resolved container is copied once per depth and the copy reused where it appears.
 	copies map[copyKey]copied
-	// The field order of the struct copies a report keeps, for the captures its memo seeds.
-	copiedOrder map[unsafe.Pointer][]string
+	// The layouts of the copies a report keeps, for the captures its memo seeds.
+	copiedLayouts map[unsafe.Pointer]*layout
+	// whole marks a resolve without a budget: values it left out were never counted, so its copy
+	// counts them, once each, where it first reaches them (leftOut).
+	whole   bool
+	leftOut map[unsafe.Pointer]bool
+}
+
+// layout is what a resolved container no longer shows but a copy of it must still count: its
+// entries in walk order with the ones left out, keys left out before any order, and the list
+// positions where items were left out.
+type layout struct {
+	names []string
+	lead  int
+	skips []int
 }
 
 type serializerOutput struct {
@@ -431,16 +445,16 @@ func customTarget(rv reflect.Value) (reflect.Value, bool) {
 type captureSeed struct {
 	original, captured any
 	memo               map[visit]any
-	order              map[unsafe.Pointer][]string // the field order of the struct copies in memo
+	layouts            map[unsafe.Pointer]*layout // the layouts of the copies in memo
 }
 
 type captureReport struct {
-	value any
-	whole any // the whole value, copied without a budget, for rule seeds; never sent
-	size  int
-	sizes map[string]int
-	memo  map[visit]any
-	order map[unsafe.Pointer][]string // the field order of the struct copies in memo and whole
+	value   any
+	whole   any // the whole value, copied without a budget, for rule seeds; never sent
+	size    int
+	sizes   map[string]int
+	memo    map[visit]any
+	layouts map[unsafe.Pointer]*layout // the layouts of the copies in memo and whole
 }
 
 // The recursion guard contains only identities while app code is on the current stack. It
@@ -496,7 +510,7 @@ func captureEncoded(v any) (b []byte, err error) {
 // of the root map a captured value of its own.
 func resolveCapture(v any, seeds []captureSeed, budget, fields bool) (any, *walk) {
 	w := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, resolve: true, serializers: true, memo: map[visit]any{},
-		budget: budget, fields: fields, order: map[unsafe.Pointer][]string{}}
+		budget: budget, fields: fields, layouts: map[unsafe.Pointer]*layout{}, whole: !budget}
 	for _, seed := range seeds {
 		w.seed(reflect.ValueOf(seed.original), seed.captured, 0)
 		if len(seed.memo) > 0 {
@@ -505,7 +519,7 @@ func resolveCapture(v any, seeds []captureSeed, budget, fields bool) (any, *walk
 		for key, value := range seed.memo {
 			w.memo[key] = value
 		}
-		maps.Copy(w.order, seed.order)
+		maps.Copy(w.layouts, seed.layouts)
 	}
 	resolved, _ := w.strip(v)
 	return resolved, w
@@ -513,7 +527,11 @@ func resolveCapture(v any, seeds []captureSeed, budget, fields bool) (any, *walk
 
 // contentWalk is a budgeted copy of resolved captured content, the only form a report sends.
 func (w *walk) contentWalk() *walk {
-	return &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true, budget: true, order: w.order}
+	c := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true, budget: true, layouts: w.layouts}
+	if w.whole {
+		c.leftOut = map[unsafe.Pointer]bool{}
+	}
+	return c
 }
 
 // entry copies one value of a holder map as stripping the holder would: false when it is left out.
@@ -522,37 +540,45 @@ func (w *walk) entry(value any) (any, bool) {
 	return out, keep && !w.isBytes(out)
 }
 
-// plainValues is whether every value is a scalar, which no app code can encode.
-func plainValues(p map[string]any) bool {
-	for _, value := range p {
-		switch value.(type) {
-		case nil, string, bool, int, int64, float64:
-		default:
-			return false
-		}
+// plain is whether a value is a scalar, which no app code can encode.
+func plain(value any) bool {
+	switch value.(type) {
+	case nil, string, bool, int, int64, float64:
+		return true
 	}
-	return true
+	return false
 }
 
 // captureProperties captures custom event properties in one pass. They are one captured value, so
 // one budget covers them all, in key order; each is stripped on its own, so the map's own shape
 // never drops them all.
 func captureProperties(p map[string]any, seeds ...captureSeed) map[string]any {
-	resolved, order := p, map[unsafe.Pointer][]string(nil)
-	// Plain values run no app code; otherwise everything resolves in one pass.
-	if !plainValues(p) {
+	// Plain values run no app code and are copied as they are; the rest resolve in one pass.
+	var typed, resolved map[string]any
+	for k, value := range p {
+		if !plain(value) {
+			if typed == nil {
+				typed = map[string]any{}
+			}
+			typed[k] = value
+		}
+	}
+	c := (&walk{}).contentWalk()
+	if typed != nil {
 		defer enterCapture()()
-		r, w := resolveCapture(p, seeds, true, false)
+		r, w := resolveCapture(typed, seeds, true, false)
 		resolved, _ = r.(map[string]any)
-		order = w.order
+		c = w.contentWalk()
 	}
 	out := make(map[string]any, len(p))
-	c := (&walk{order: order}).contentWalk()
 	for _, k := range slices.Sorted(maps.Keys(p)) {
 		if !c.take() {
 			break
 		}
-		value, ok := resolved[k] // one the capture left out still took its place in the budget
+		value, ok := p[k], true
+		if _, isTyped := typed[k]; isTyped {
+			value, ok = resolved[k] // one the capture left out still took its place in the budget
+		}
 		if !ok {
 			continue
 		}
@@ -654,6 +680,13 @@ func captureResolvedWith(v any, fields bool, consume func(any), seeds []captureS
 	if consume != nil {
 		consume(resolved)
 	}
+	if fields {
+		// The holder is the SDK's own map: no app value is it, and once freed its address must
+		// not match a later map through the rule seeds.
+		if key, ok := serializerIdentity(reflect.ValueOf(v)); ok {
+			delete(w.memo, key)
+		}
+	}
 	z := wholeSizes{}
 	sizes := map[string]int{}
 	var size int
@@ -686,13 +719,13 @@ func captureResolvedWith(v any, fields bool, consume func(any), seeds []captureS
 	// so the work is linear in distinct containers. The copies are whole: a later captured value
 	// that reuses one keeps its own budget.
 	shared := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true, copies: map[copyKey]copied{},
-		order: w.order, copiedOrder: map[unsafe.Pointer][]string{}}
+		layouts: w.layouts, copiedLayouts: map[unsafe.Pointer]*layout{}}
 	memo := make(map[visit]any, len(w.memo))
 	for key, value := range w.memo {
 		memo[key], _ = shared.strip(value)
 	}
 	whole, _ := shared.strip(resolved)
-	return captureReport{value: out, whole: whole, size: size, sizes: sizes, memo: memo, order: shared.copiedOrder}
+	return captureReport{value: out, whole: whole, size: size, sizes: sizes, memo: memo, layouts: shared.copiedLayouts}
 }
 
 // wholeSizes measures sizes as main did, by encoding, while the values encoded for one report stay
@@ -1390,8 +1423,17 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 			return nil, true
 		}
 		list := make([]any, 0, w.capacity(rv.Len()))
-		for n := 0; n < rv.Len(); n++ {
-			if !w.take() {
+		var skips []int // resolve: where items were left out
+		var lay *layout // copy: where resolve left items out, still counted here
+		if !w.resolve && rv.Kind() == reflect.Slice && rv.Len() > 0 {
+			lay = w.countLeftOut(rv.UnsafePointer())
+		}
+		at := 0
+		for n := 0; n <= rv.Len(); n++ {
+			if lay != nil && !w.takeSkips(lay, &at, n) {
+				break
+			}
+			if n == rv.Len() || !w.take() {
 				break
 			}
 			item := rv.Index(n)
@@ -1407,7 +1449,12 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 				list = append(list, nil)
 			} else if ok && !w.isBytes(e) {
 				list = append(list, e)
+			} else if w.resolve {
+				skips = append(skips, len(list))
 			}
+		}
+		if len(skips) > 0 && len(list) > 0 && w.layouts != nil {
+			w.layouts[reflect.ValueOf(list).UnsafePointer()] = &layout{skips: skips}
 		}
 		return list, true
 	case reflect.Map:
@@ -1443,15 +1490,38 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 			entries = append(entries, entry{name, it.Value()})
 		}
 		sort.Slice(entries, func(i, j int) bool { return entries[i].name < entries[j].name })
-		if names := w.order[rv.UnsafePointer()]; names != nil && !w.resolve {
-			// A resolved struct: its fields keep their declaration order.
-			at := make(map[string]int, len(names))
-			for n, name := range names {
-				at[name] = n
+		var lay *layout
+		count := false // whether the entries resolve left out count here
+		if !w.resolve {
+			if lay = w.layouts[rv.UnsafePointer()]; lay != nil {
+				count = w.countLeftOut(rv.UnsafePointer()) != nil
 			}
-			sort.SliceStable(entries, func(i, j int) bool { return at[entries[i].name] < at[entries[j].name] })
+		}
+		if lay != nil {
+			// A resolved container: its entries in walk order, the ones it left out included,
+			// which count without being copied.
+			present := make(map[string]reflect.Value, len(entries))
+			for _, e := range entries {
+				present[e.name] = e.value
+			}
+			sorted := entries
+			entries = make([]entry, 0, len(lay.names)+len(sorted))
+			for _, name := range lay.names {
+				entries = append(entries, entry{name, present[name]})
+				delete(present, name)
+			}
+			for _, e := range sorted { // keys a copy added (inlineFree's mime_type) follow, sorted
+				if _, extra := present[e.name]; extra {
+					entries = append(entries, e)
+				}
+			}
+			if count {
+				dropped = lay.lead
+			}
 		}
 		cuts := w.cuts
+		var names []string // resolve: every entry visited, in order
+		omitted := false
 		// Entries whose keys are left out still count; with no place in the order they count first.
 		for ; dropped > 0; dropped-- {
 			if !w.take() {
@@ -1459,17 +1529,29 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 			}
 		}
 		for _, entry := range entries {
+			if !entry.value.IsValid() && !count {
+				continue // left out where it was resolved, and counted there
+			}
 			if w.fields && w.depth == 1 {
 				w.newRoot() // each value of the root is a captured value of its own
 				w.budget = entry.name != finishReasons
 			} else if !w.take() {
 				break
 			}
+			if !entry.value.IsValid() {
+				continue // left out where it was resolved: counts once, here
+			}
+			names = append(names, entry.name)
 			if e, ok := w.typed(entry.value); ok && !w.isBytes(e) {
 				m[entry.name] = e
+			} else {
+				omitted = true
 			}
 		}
-		if w.cuts != cuts {
+		if w.resolve && w.layouts != nil && (omitted || dropped > 0) {
+			w.layouts[reflect.ValueOf(m).UnsafePointer()] = &layout{names: names, lead: dropped}
+		}
+		if w.cuts != cuts && (!w.fields || w.depth != 1) { // the fields root only holds captured values
 			media, blob := false, false
 			for _, entry := range entries {
 				m, b := markers(entry.name, entry.value)
@@ -1487,20 +1569,20 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		if w.resolve {
 			return m, true
 		}
-		if names := w.order[rv.UnsafePointer()]; names != nil && w.copiedOrder != nil {
-			w.copiedOrder[reflect.ValueOf(m).UnsafePointer()] = names
+		if lay != nil && w.copiedLayouts != nil {
+			w.copiedLayouts[reflect.ValueOf(m).UnsafePointer()] = &layout{names: lay.names, lead: lay.lead}
 		}
 		return stripMap(m), true
 	case reflect.Struct:
 		m := map[string]any{}
 		cuts := w.cuts
-		names := w.structFields(rv, m)
+		names, omitted := w.structFields(rv, m)
 		if w.cuts != cuts {
 			media, blob := structMarkers(rv)
 			w.cutPayload(m, media, blob)
 		}
-		if w.resolve && w.order != nil && len(m) > 1 {
-			w.order[reflect.ValueOf(m).UnsafePointer()] = names
+		if w.resolve && w.layouts != nil && (len(names) > 1 || omitted) {
+			w.layouts[reflect.ValueOf(m).UnsafePointer()] = &layout{names: names}
 		}
 		if !w.resolve && !w.legacy && isBytes(m) {
 			w.omitted = true
@@ -1519,8 +1601,8 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 }
 
 // structFields follows encoding/json selection, promotion, conflicts and omission rules. It
-// returns the names it set, in field order.
-func (w *walk) structFields(rv reflect.Value, m map[string]any) (names []string) {
+// returns the names of the fields it visited, in field order, and whether it left any out.
+func (w *walk) structFields(rv reflect.Value, m map[string]any) (names []string, omitted bool) {
 	for _, f := range cachedJSONFields(rv.Type()) {
 		fv, ok := jsonFieldValue(rv, f)
 		if !ok {
@@ -1529,8 +1611,10 @@ func (w *walk) structFields(rv reflect.Value, m map[string]any) (names []string)
 		if !w.take() {
 			break
 		}
+		names = append(names, f.name)
 		e, ok := w.typed(fv)
 		if !ok || w.isBytes(e) {
+			omitted = true
 			continue
 		}
 		// encoding/json ignores ,string on fields with custom JSON/Text encoders.
@@ -1541,9 +1625,29 @@ func (w *walk) structFields(rv reflect.Value, m map[string]any) (names []string)
 			}
 		}
 		m[f.name] = e
-		names = append(names, f.name)
 	}
-	return names
+	return names, omitted
+}
+
+// countLeftOut is the layout of a resolved container whose left-out values this copy still has to
+// count: only after a resolve without a budget, and only the first time the copy reaches it.
+func (w *walk) countLeftOut(p unsafe.Pointer) *layout {
+	lay := w.layouts[p]
+	if lay == nil || w.leftOut == nil || w.leftOut[p] {
+		return nil
+	}
+	w.leftOut[p] = true
+	return lay
+}
+
+// takeSkips counts the items resolve left out of a list before its position n.
+func (w *walk) takeSkips(lay *layout, at *int, n int) bool {
+	for ; *at < len(lay.skips) && lay.skips[*at] == n; *at++ {
+		if !w.take() {
+			return false
+		}
+	}
+	return true
 }
 
 // genAIMessagesValue is the messages as generic JSON: parts without a string type are skipped, and

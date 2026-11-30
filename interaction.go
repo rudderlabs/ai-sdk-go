@@ -2179,11 +2179,11 @@ func (i *Interaction) recordToolCalls(fromSpan, outputFailure bool, calls ...Too
 			if tool.args == nil {
 				tool.args = call.Args
 				m, _ := captured[n].value.(map[string]any)
-				tool.argsContent = captureReport{value: m["args"], size: captured[n].sizes["args"], memo: captured[n].memo, order: captured[n].order}
+				tool.argsContent = captureReport{value: m["args"], size: captured[n].sizes["args"], memo: captured[n].memo, layouts: captured[n].layouts}
 			}
 			if call.Result != nil && !tool.hasResult {
 				m, _ := captured[n].value.(map[string]any)
-				tool.resultContent = captureReport{value: m["result"], size: captured[n].sizes["result"], memo: captured[n].memo, order: captured[n].order}
+				tool.resultContent = captureReport{value: m["result"], size: captured[n].sizes["result"], memo: captured[n].memo, layouts: captured[n].layouts}
 			}
 			mergeToolResult(tool, ToolResult{Error: call.Error, ErrorType: call.ErrorType, Duration: call.Duration, Result: call.Result}, call.Result != nil, outputFailure)
 			fire = append(fire, tool)
@@ -2449,7 +2449,7 @@ func evaluateToolRule(rule ToolEventRule, t recordedTool, capture capture.Resolv
 		}
 	}
 	// Rule callbacks see the originals above. Encoding sees their detached report snapshots.
-	properties := captureProperties(custom, captureSeed{memo: t.argsContent.memo, order: t.argsContent.order}, captureSeed{memo: t.resultContent.memo, order: t.resultContent.order})
+	properties := captureProperties(custom, captureSeed{memo: t.argsContent.memo, layouts: t.argsContent.layouts}, captureSeed{memo: t.resultContent.memo, layouts: t.resultContent.layouts})
 	resultSize := -1
 	if t.hasResult {
 		resultSize = t.resultContent.size

@@ -1233,7 +1233,7 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, captured .
 	}
 	var seeds []captureSeed
 	if len(captured) > 0 {
-		seeds = append(seeds, captureSeed{memo: captured[0].memo, order: captured[0].order})
+		seeds = append(seeds, captureSeed{memo: captured[0].memo, layouts: captured[0].layouts})
 	}
 	sdk := map[string]any{}
 	for _, key := range []string{"argument_keys", "invalid_arguments", "request_id", "tool_name", "client_title"} {

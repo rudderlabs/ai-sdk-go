@@ -583,6 +583,9 @@ func TestNonContentFieldsMatchMain(t *testing.T) {
 					got := captureValue(c.value)
 					holder := map[string]any{"args": c.value, "result": c.value}
 					fields, wantFields := captureValueFields(holder), mainReport(holder)
+					// The SDK's own holder is no rule seed: a freed one could match a later map.
+					holderKey, _ := serializerIdentity(reflect.ValueOf(holder))
+					delete(wantFields.memo, holderKey)
 					if limit == 0 && c.lossy {
 						t.Logf("linear size %d, main's %d (documented limit past the cap)", got.size, want.size)
 					} else {
@@ -722,7 +725,7 @@ func TestSeededStructKeepsFieldOrder(t *testing.T) {
 	for _, spans := range []bool{false, true} {
 		setupAI(t, WithEmitSpans(spans))
 		for name, report := range map[string]captureReport{"value": captureValue(result), "fields": captureValueFields(map[string]any{"result": result})} {
-			got := captureProperties(map[string]any{"r": result}, captureSeed{memo: report.memo, order: report.order})
+			got := captureProperties(map[string]any{"r": result}, captureSeed{memo: report.memo, layouts: report.layouts})
 			r, _ := got["r"].(map[string]any)
 			if _, kept := r["Alpha"]; kept || r == nil {
 				t.Errorf("spans=%t %s: kept Alpha", spans, name)
@@ -882,4 +885,83 @@ func TestSharedSerializerOutputIsReadOnce(t *testing.T) {
 			t.Errorf("view isError=%v", got["isError"])
 		}
 	})
+}
+
+// On the tool path, whose resolution is whole, values main leaves out still count against the
+// copy's budget where they were, as in the content-only captures.
+func TestToolResultCountsValuesTheCaptureLeavesOut(t *testing.T) {
+	funcs := map[string]any{"z": 1}
+	for i := range maxWalkNodes - 1 {
+		funcs[fmt.Sprintf("a%06d", i)] = func() {}
+	}
+	cycle := make([]any, maxWalkNodes)
+	for i := range cycle {
+		cycle[i] = cycle
+	}
+	cycle[len(cycle)-1] = "z"
+	for _, spans := range []bool{false, true} {
+		setupAI(t, WithEmitSpans(spans))
+		for name, result := range map[string]any{"map": funcs, "list": cycle, "struct": &orderedFields{Zed: []any{func() {}}, Alpha: "a"}} {
+			got := captureValueFields(map[string]any{"args": map[string]any{}, "result": result}).value.(map[string]any)["result"]
+			switch name {
+			case "map":
+				if _, kept := got.(map[string]any)["z"]; kept {
+					t.Errorf("spans=%t map: z kept after 99,999 left-out values", spans)
+				}
+			case "list":
+				if list, _ := got.([]any); len(list) != 0 {
+					t.Errorf("spans=%t list: kept %d", spans, len(list))
+				}
+			case "struct":
+				if m := got.(map[string]any); m["Alpha"] != "a" {
+					t.Errorf("spans=%t struct: %v", spans, m)
+				}
+			}
+		}
+	}
+}
+
+type countingKind struct{ calls *int }
+
+func (c *countingKind) MarshalJSON() ([]byte, error) {
+	*c.calls++
+	return []byte(`"k"`), nil
+}
+
+// A span attribute's serializers past its budget never run, and a cut attribute leaves its
+// siblings alone, even ones its markers name.
+func TestSpanAttributesStopAtTheirBudget(t *testing.T) {
+	setupAI(t, WithEmitSpans(true))
+	calls := 0
+	big := make([]any, maxWalkNodes+100)
+	for n := range big {
+		big[n] = &countingKind{&calls}
+	}
+	got := captureAttributes(map[string]any{"big": big, "data": []any{"kept"}, "type": &countingKind{&calls}})
+	if calls > maxWalkNodes {
+		t.Fatalf("%d serializers ran", calls)
+	}
+	if !reflect.DeepEqual(got["data"], []any{"kept"}) {
+		t.Fatalf("data=%v", got["data"])
+	}
+}
+
+// A plain property is copied as it is, as before: a NaN still reaches the unencodable report.
+func TestPlainPropertiesAreNotResolved(t *testing.T) {
+	setupAI(t, WithEmitSpans(false))
+	got := captureProperties(map[string]any{"n": math.NaN(), "typed": []any{1}})
+	if n, ok := got["n"].(float64); !ok || !math.IsNaN(n) {
+		t.Fatalf("n=%v", got["n"])
+	}
+}
+
+// The SDK's holder of a tool call's arguments and result is no rule seed: once freed, its address
+// could otherwise match a later map and copy that report's content into it.
+func TestToolCallHolderIsNoRuleSeed(t *testing.T) {
+	setupAI(t, WithEmitSpans(true))
+	holder := map[string]any{"args": map[string]any{"a": "ARGS"}, "result": "RESULT"}
+	key, _ := serializerIdentity(reflect.ValueOf(holder))
+	if _, seeded := captureValueFields(holder).memo[key]; seeded {
+		t.Fatal("the holder is a rule seed")
+	}
 }
