@@ -565,6 +565,7 @@ func TestNonContentFieldsMatchMain(t *testing.T) {
 	}
 	pm := &ptrMarshaler{n: 7}
 	rawRefs, rawLeaf := sharedRawSizeValue(8)
+	leftOutMap, leftOutStruct := leftOutValue("map", 3, true), leftOutValue("struct", 3, true)
 	corpus := map[string]struct {
 		value any
 	}{
@@ -605,6 +606,7 @@ func TestNonContentFieldsMatchMain(t *testing.T) {
 		"nil bool-key map":    {value: map[string]any{"m": map[bool]int(nil)}},
 		"number past float64": {value: map[string]any{"n": json.Number("1e400"), "ok": true, "list": []any{json.Number("-1e999"), 1}}},
 		"raw cut deep first":  {value: deepThenShallowRaw(30, false)},
+		"shared left-outs":    {value: []any{leftOutMap, []any{leftOutMap}, leftOutStruct, []any{leftOutStruct}}},
 	}
 	defer func(saved int) { maxWholeValues = saved }(maxWholeValues)
 	for _, spans := range []bool{false, true} {
@@ -1735,6 +1737,91 @@ func TestSharedEmptyResolvedLayoutIsSizedOnce(t *testing.T) {
 				// Allocations stand in for the work: they follow the shared value's items, not its references.
 				if n := after.Mallocs - before.Mallocs; n > 100*items {
 					t.Errorf("%d allocations: the layout is read at every reference", n)
+				}
+			})
+		}
+	}
+}
+
+// leftOutValue is a map, or a struct pointer, of n nil RawMessages, which encoding/json writes as
+// null and the capture leaves out in both modes; with kept it also holds one entry the capture keeps.
+func leftOutValue(kind string, n int, kept bool) any {
+	if kind == "map" {
+		m := make(map[string]any, n+1)
+		for i := range n {
+			m[fmt.Sprintf("a%03d", i)] = json.RawMessage(nil)
+		}
+		if kept {
+			m["z"] = "kept"
+		}
+		return m
+	}
+	fields := make([]reflect.StructField, n+1)
+	for i := range n {
+		fields[i] = reflect.StructField{Name: fmt.Sprintf("A%03d", i), Type: rawMessageType, Tag: reflect.StructTag(fmt.Sprintf(`json:"a%03d"`, i))}
+	}
+	fields[n] = reflect.StructField{Name: "Z", Type: reflect.TypeFor[string](), Tag: `json:"z,omitempty"`}
+	v := reflect.New(reflect.StructOf(fields))
+	if kept {
+		v.Elem().Field(n).SetString("kept")
+	}
+	return v.Interface()
+}
+
+// references is refs references to one value build makes, or with distinct to a new one each.
+func references(build func() any, refs int, distinct bool) []any {
+	out := make([]any, refs)
+	shared := build()
+	for i := range out {
+		out[i] = shared
+		if distinct {
+			out[i] = build()
+		}
+	}
+	return out
+}
+
+// A shared map or struct that left many entries out is ordered once: its first reference counts
+// them and the others copy only the entries it holds, so one kept entry costs its copy at each
+// reference, not the entries left out. Content, sizes and cuts are those of the same value with
+// a separate copy at each reference.
+func TestSharedMapLayoutIsRebuiltOnce(t *testing.T) {
+	const refs, leftOut = 250, 300
+	allocated := func(value []any) uint64 {
+		captureContent(value) // a new struct type's field cache is built once, outside the measure
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		captureContent(value)
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	for _, spans := range []bool{false, true} {
+		setupAI(t, WithEmitSpans(spans))
+		for _, kind := range []string{"map", "struct"} {
+			build := func(kept bool) func() any { return func() any { return leftOutValue(kind, leftOut, kept) } }
+			t.Run(fmt.Sprintf("%s/spans=%t", kind, spans), func(t *testing.T) {
+				none, one := allocated(references(build(false), refs, false)), allocated(references(build(true), refs, false))
+				if one > none+refs*1024 {
+					t.Errorf("%d bytes for %d references with one kept entry, %d with none: the layout is rebuilt at each", one, refs, none)
+				}
+				shared, distinct := references(build(true), refs, false), references(build(true), refs, true)
+				if got, want := captureValue(shared), captureValue(distinct); got.size != want.size || !same(got.value, want.value) {
+					t.Errorf("size=%d, separate copies %d", got.size, want.size)
+				}
+				fields := captureValueFields(map[string]any{"args": shared, "result": shared})
+				want := captureValueFields(map[string]any{"args": distinct, "result": references(build(true), refs, true)})
+				if fields.size != want.size || !same(fields.sizes, want.sizes) || !same(fields.value, want.value) {
+					t.Errorf("field sizes=%d %v, separate copies %d %v", fields.size, fields.sizes, want.size, want.sizes)
+				}
+			})
+			// Past the budget the cut falls where it falls when only the first reference leaves entries out.
+			t.Run(fmt.Sprintf("%s/spans=%t/cut", kind, spans), func(t *testing.T) {
+				smallBudget(t)
+				shared := references(build(true), 2*maxWalkNodes, false)
+				first := append([]any{shared[0]}, references(func() any { return map[string]any{"z": "kept"} }, len(shared)-1, false)...)
+				got, want := captureValue(shared).value, captureValue(first).value
+				if n := len(got.([]any)); n >= len(shared) || !same(got, want) {
+					t.Errorf("%d references kept, %d with the entries left out once", n, len(want.([]any)))
 				}
 			})
 		}

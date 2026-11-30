@@ -292,7 +292,21 @@ type walk struct {
 	// A copy counts the values its resolve left out once each, where it first reaches them.
 	countsLeftOut bool
 	leftOut       map[unsafe.Pointer]bool
-	layoutsOn     bool // resolve records layouts; a report's copy keeps them in copiedLayouts
+	layoutsOn     bool                         // resolve records layouts; a report's copy keeps them in copiedLayouts
+	orders        map[unsafe.Pointer]*mapOrder // a copy orders each resolved map with a layout once
+}
+
+// mapEntry is a map entry under its JSON name; a left-out one has no value.
+type mapEntry struct {
+	name  string
+	value reflect.Value
+}
+
+// mapOrder is a resolved map's entries in walk order. A reference that counts the left-out
+// entries walks all; the others walk kept, so they cost the entries the map holds.
+type mapOrder struct {
+	all, kept []mapEntry
+	dropped   int // keys with no JSON name
 }
 
 // layout is what a resolved container no longer shows but a copy of it must still count: its
@@ -1865,29 +1879,32 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 			return nil, true
 		}
 		m := make(map[string]any, w.capacity(rv.Len()))
-		// Resolve key names before visiting values, as encoding/json does.
-		type entry struct {
-			name  string
-			value reflect.Value
-		}
-		entries := make([]entry, 0, rv.Len())
+		// A resolved map this copy already ordered: its other references reuse that order.
+		order := w.orders[rv.UnsafePointer()]
+		var entries []mapEntry
 		dropped := 0
-		for it := rv.MapRange(); it.Next(); {
-			name, ok := mapKey(it.Key())
-			if w.serializers && legacyValidMapKey(it.Key().Type()) {
-				if it.Key().Kind() != reflect.String && it.Key().Type().Implements(textType) {
-					w.usedSerializer = true
+		if order != nil {
+			entries, dropped = order.all, order.dropped
+		} else {
+			// Resolve key names before visiting values, as encoding/json does.
+			entries = make([]mapEntry, 0, rv.Len())
+			for it := rv.MapRange(); it.Next(); {
+				name, ok := mapKey(it.Key())
+				if w.serializers && legacyValidMapKey(it.Key().Type()) {
+					if it.Key().Kind() != reflect.String && it.Key().Type().Implements(textType) {
+						w.usedSerializer = true
+					}
+					name, ok = legacyMapKey(it.Key())
 				}
-				name, ok = legacyMapKey(it.Key())
-			}
-			if !ok {
-				if w.legacy {
-					return nil, false
+				if !ok {
+					if w.legacy {
+						return nil, false
+					}
+					dropped++
+					continue
 				}
-				dropped++
-				continue
+				entries = append(entries, mapEntry{name, it.Value()})
 			}
-			entries = append(entries, entry{name, it.Value()})
 		}
 		var lay *layout
 		count := false // whether the entries resolve left out count here
@@ -1896,18 +1913,18 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 				count = w.countLeftOut(rv.UnsafePointer()) != nil
 			}
 		}
-		if lay != nil && lay.orderOnly {
+		if order == nil && lay != nil && lay.orderOnly {
 			// A resolved struct: its fields in declaration order; keys a copy added follow, sorted.
-			slices.SortFunc(entries, func(a, b entry) int {
+			slices.SortFunc(entries, func(a, b mapEntry) int {
 				if d := lay.position(a.name) - lay.position(b.name); d != 0 {
 					return d
 				}
 				return strings.Compare(a.name, b.name)
 			})
-		} else {
-			slices.SortFunc(entries, func(a, b entry) int { return strings.Compare(a.name, b.name) })
+		} else if order == nil {
+			slices.SortFunc(entries, func(a, b mapEntry) int { return strings.Compare(a.name, b.name) })
 		}
-		if lay != nil && !lay.orderOnly && (count || len(entries) > 0) {
+		if order == nil && lay != nil && !lay.orderOnly && (count || len(entries) > 0) {
 			// A resolved container: its entries in walk order, the ones it left out included,
 			// which count without being copied. An empty one whose left-out entries counted
 			// elsewhere has nothing to order, so its other references never read its layout.
@@ -1916,9 +1933,9 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 				present[e.name] = e.value
 			}
 			sorted := entries
-			entries = make([]entry, 0, len(lay.names)) // keys a copy added are rare: append grows for them
+			entries = make([]mapEntry, 0, len(lay.names)) // keys a copy added are rare: append grows for them
 			for _, name := range lay.names {
-				entries = append(entries, entry{name, present[name]})
+				entries = append(entries, mapEntry{name, present[name]})
 				delete(present, name)
 			}
 			for _, e := range sorted { // keys a copy added (inlineFree's mime_type) follow, sorted
@@ -1926,9 +1943,22 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 					entries = append(entries, e)
 				}
 			}
-			if count {
-				dropped = lay.lead
+			order = &mapOrder{all: entries, dropped: dropped}
+			for _, e := range entries {
+				if e.value.IsValid() {
+					order.kept = append(order.kept, e)
+				}
 			}
+			if w.orders == nil {
+				w.orders = map[unsafe.Pointer]*mapOrder{}
+			}
+			w.orders[rv.UnsafePointer()] = order
+		}
+		walked := entries // a reference that does not count the left-out entries walks only the kept ones
+		if count {
+			dropped = lay.lead
+		} else if order != nil {
+			walked = order.kept
 		}
 		cuts := w.cuts
 		visited := 0 // entries reached, a prefix of entries
@@ -1941,7 +1971,7 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 				break
 			}
 		}
-		for _, entry := range entries {
+		for _, entry := range walked {
 			if !entry.value.IsValid() && !count {
 				continue // left out where it was resolved, and counted there
 			}
