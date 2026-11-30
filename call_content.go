@@ -5,9 +5,11 @@ import (
 	"encoding"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -227,6 +229,14 @@ func isBytes(v any) bool {
 // that cycle detection cannot see.
 const maxWalkDepth = 64
 
+// maxWalkNodes is the values one captured value keeps, counted depth first at each place a value
+// is reached: a shared value counts every time, so a graph costs what its JSON would.
+const maxWalkNodes = 100_000
+
+// maxWholeValues is the JSON values a whole-value pass (a size) reads as main does; past it the
+// pass reads each shared container once.
+var maxWholeValues = 64 * maxWalkNodes // a var so tests can force the linear path
+
 type visit struct {
 	ptr uintptr
 	typ reflect.Type
@@ -246,6 +256,56 @@ type walk struct {
 	usedSerializer bool
 	incomplete     bool
 	memo           map[visit]any
+
+	budget bool // the walk keeps at most maxWalkNodes values of each captured value
+	fields bool // the root map holds separate captured values, each with its own budget
+	nodes  int  // values counted in the current captured value; its root counts itself
+	cuts   int  // times the budget stopped a loop
+	// Containers open when the budget cut: never memoised, so another captured value of the
+	// report reads them again within its own budget.
+	cutOpen map[visit]bool
+	// A serializer's output the budget cut, reused without running the serializer again.
+	dumped map[visit]serializerOutput
+	// Resolve records each struct's fields in declaration order, which a budgeted copy follows.
+	order map[uintptr][]string
+	// Each resolved container is copied once per depth and the copy reused where it appears.
+	copies map[copyKey]copied
+}
+
+type serializerOutput struct {
+	decoded any
+	raw     []byte
+}
+
+type copyKey struct {
+	visit
+	depth int
+}
+
+// take counts one more value; false once the budget is spent, so the walk stops and leaves the
+// rest out like values past the depth cap.
+func (w *walk) take() bool {
+	if !w.budget {
+		return true
+	}
+	if w.nodes >= maxWalkNodes-1 {
+		w.cuts++
+		if w.cutOpen == nil {
+			w.cutOpen = map[visit]bool{}
+		}
+		for key := range w.path {
+			w.cutOpen[key] = true
+		}
+		return false
+	}
+	w.nodes++
+	return true
+}
+
+// newRoot starts the budget of another captured value of the same walk.
+func (w *walk) newRoot() {
+	w.nodes = 0
+	clear(w.cutOpen)
 }
 
 // enter marks a pointer, map or slice as on the path; false when it is already there (a cycle) or
@@ -289,7 +349,7 @@ func (w *walk) leave(key visit) {
 // too deeply nested value is dropped (nil).
 func stripBinary(v any) any {
 	if !cfg().emitSpans {
-		out, _ := (&walk{path: map[visit]bool{}, legacy: true}).strip(v)
+		out, _ := (&walk{path: map[visit]bool{}, legacy: true, budget: true}).strip(v)
 		return out
 	}
 	out, _ := normalizeSpanValue(v)
@@ -297,7 +357,7 @@ func stripBinary(v any) any {
 }
 
 func normalizeSpanValue(v any) (any, bool) {
-	out, keep := (&walk{path: map[visit]bool{}}).strip(v)
+	out, keep := (&walk{path: map[visit]bool{}, budget: true}).strip(v)
 	return out, keep && !isBytes(out)
 }
 
@@ -371,6 +431,7 @@ type captureSeed struct {
 
 type captureReport struct {
 	value any
+	whole any // the whole value, copied without a budget, for rule seeds; never sent
 	size  int
 	sizes map[string]int
 	memo  map[visit]any
@@ -424,8 +485,12 @@ func captureEncoded(v any) (b []byte, err error) {
 	return compactJSON(v)
 }
 
-func resolveCapture(v any, seeds []captureSeed) (any, *walk) {
-	w := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, resolve: true, serializers: true, memo: map[visit]any{}}
+// resolveCapture resolves v in one pass: each app serializer runs once and each container is
+// memoised. budget bounds a walk whose output is only captured content; fields makes each value
+// of the root map a captured value of its own.
+func resolveCapture(v any, seeds []captureSeed, budget, fields bool) (any, *walk) {
+	w := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, resolve: true, serializers: true, memo: map[visit]any{},
+		budget: budget, fields: fields, order: map[uintptr][]string{}}
 	for _, seed := range seeds {
 		w.seed(reflect.ValueOf(seed.original), seed.captured, 0)
 		if len(seed.memo) > 0 {
@@ -439,24 +504,80 @@ func resolveCapture(v any, seeds []captureSeed) (any, *walk) {
 	return resolved, w
 }
 
-// captureProperties captures event properties or attributes in one pass. The map only holds
-// them: each value is stripped on its own, so the map's own shape never drops them all.
-func captureProperties(p map[string]any, seeds ...captureSeed) map[string]any {
-	out := make(map[string]any, len(p))
-	strip := func(m map[string]any) {
-		for k, value := range m {
-			if v, keep := (&walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true}).strip(value); keep {
-				out[k] = v
-			}
-		}
-	}
-	// Plain values run no app code; the rest resolve in one pass.
-	var typed map[string]any
-	plain := make(map[string]any, len(p))
-	for k, value := range p {
+// contentWalk is a budgeted copy of resolved captured content, the only form a report sends.
+func (w *walk) contentWalk() *walk {
+	return &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true, budget: true, order: w.order}
+}
+
+// entry copies one value of a holder map as stripping the holder would: false when it is left out.
+func (w *walk) entry(value any) (any, bool) {
+	out, keep := w.strip(value)
+	return out, keep && !w.isBytes(out)
+}
+
+// plainValues is whether every value is a scalar, which no app code can encode.
+func plainValues(p map[string]any) bool {
+	for _, value := range p {
 		switch value.(type) {
 		case nil, string, bool, int, int64, float64:
-			plain[k] = value
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// captureProperties captures custom event properties in one pass. They are one captured value, so
+// one budget covers them all, in key order; each is stripped on its own, so the map's own shape
+// never drops them all.
+func captureProperties(p map[string]any, seeds ...captureSeed) map[string]any {
+	resolved, order := p, map[uintptr][]string(nil)
+	// Plain values run no app code; otherwise everything resolves in one pass.
+	if !plainValues(p) {
+		defer enterCapture()()
+		r, w := resolveCapture(p, seeds, true, false)
+		resolved, _ = r.(map[string]any)
+		order = w.order
+	}
+	out := make(map[string]any, len(p))
+	c := (&walk{order: order}).contentWalk()
+	for _, k := range slices.Sorted(maps.Keys(p)) {
+		if !c.take() {
+			break
+		}
+		value, ok := resolved[k] // one the capture left out still took its place in the budget
+		if !ok {
+			continue
+		}
+		if v, keep := c.strip(value); keep {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// finishReasons is the span attribute the span summary reads: kept whole when it is a flat list,
+// as on main, since the summary is not content.
+const finishReasons = "gen_ai.response.finish_reasons"
+
+// captureAttributes captures span attributes in one pass, each its own captured value with its
+// own budget.
+func captureAttributes(p map[string]any) map[string]any {
+	out := make(map[string]any, len(p))
+	var typed map[string]any
+	for k, value := range p {
+		if c := (&walk{}).contentWalk(); k == finishReasons && flatScalars(value) {
+			c.budget = false // no app code and no sharing: linear as it is
+			if v, keep := c.strip(value); keep {
+				out[k] = v
+			}
+			continue
+		}
+		switch value.(type) {
+		case nil, string, bool, int, int64, float64:
+			if v, keep := (&walk{}).contentWalk().strip(value); keep {
+				out[k] = v
+			}
 		default:
 			if typed == nil {
 				typed = map[string]any{}
@@ -464,71 +585,307 @@ func captureProperties(p map[string]any, seeds ...captureSeed) map[string]any {
 			typed[k] = value
 		}
 	}
-	strip(plain)
 	if typed != nil {
 		defer enterCapture()()
-		resolved, _ := resolveCapture(typed, seeds)
-		m, _ := resolved.(map[string]any)
-		strip(m)
+		r, w := resolveCapture(typed, nil, true, true)
+		m, _ := r.(map[string]any)
+		for k, value := range m {
+			if v, keep := w.contentWalk().strip(value); keep {
+				out[k] = v
+			}
+		}
 	}
 	return out
 }
 
+// flatScalars is whether v is a slice or array of scalars that no app code encodes.
+func flatScalars(v any) bool {
+	rv := reflect.ValueOf(v)
+	if !rv.IsValid() || (rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array) {
+		return false
+	}
+	if _, custom := customTarget(rv); custom || rv.Type().Elem().Kind() == reflect.Uint8 {
+		return false
+	}
+	for n := range rv.Len() {
+		item := rv.Index(n)
+		if _, custom := customTarget(item); custom {
+			return false
+		}
+		if item.Kind() == reflect.Interface {
+			if item.IsNil() {
+				continue
+			}
+			if item = item.Elem(); item.Type() == rawMessageType {
+				return false
+			}
+			if _, custom := customTarget(item); custom {
+				return false
+			}
+		}
+		switch item.Kind() {
+		case reflect.String, reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Float32, reflect.Float64:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // captureContent is the detached snapshot of a report that needs no sizes and seeds no later
-// capture, such as call content or span context.
+// capture, such as span context.
 func captureContent(v any) any {
 	defer enterCapture()()
-	resolved, _ := resolveCapture(v, nil)
-	out, _ := (&walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true}).strip(resolved)
+	resolved, w := resolveCapture(v, nil, true, false)
+	out, _ := w.contentWalk().strip(resolved)
+	return out
+}
+
+// captureFields is captureContent for a map whose values are separate captured values, such as
+// call content: each has its own budget, so a large one cannot cut another.
+func captureFields(v map[string]any) map[string]any {
+	defer enterCapture()()
+	r, w := resolveCapture(v, nil, true, true)
+	return w.fieldsContent(r)
+}
+
+func (w *walk) fieldsContent(resolved any) map[string]any {
+	m, _ := resolved.(map[string]any)
+	out := make(map[string]any, len(m))
+	for k, value := range m {
+		if v, keep := w.contentWalk().entry(value); keep {
+			out[k] = v
+		}
+	}
 	return out
 }
 
 // consume reads the resolved tree synchronously, for base wire-shaped callback inputs. The
 // report stores only the stripped snapshot; neither this tree nor its bytes survive the pass.
 func captureResolved(v any, consume func(any), seeds ...captureSeed) captureReport {
+	return captureResolvedWith(v, false, consume, seeds)
+}
+
+// captureValueFields is captureValue for a map whose values are separate captured values, such as
+// a tool call's arguments and result.
+func captureValueFields(v map[string]any) captureReport {
+	return captureResolvedWith(v, true, nil, nil)
+}
+
+func captureResolvedWith(v any, fields bool, consume func(any), seeds []captureSeed) captureReport {
 	defer enterCapture()()
-	resolved, w := resolveCapture(v, seeds)
+	// Whole, as on main: sizes, status and rule seeds read all of it. The walk is memoised, so
+	// linear in distinct containers; only the content copy below is budgeted.
+	resolved, w := resolveCapture(v, seeds, false, false)
 	if consume != nil {
 		consume(resolved)
 	}
+	z := wholeSizes{}
 	sizes := map[string]int{}
 	var size int
 	if !w.usedSerializer && !w.incomplete {
 		// The complete walk proved that no serializer can run. Measure the base JSON encoding,
 		// preserving float32 precision, struct tags and encoding failures without another app call.
-		size = captureSize(v)
+		size = z.original(v, resolved)
 		if m, ok := v.(map[string]any); ok {
+			r, _ := resolved.(map[string]any)
 			for k, value := range m {
-				sizes[k] = captureSize(value)
+				sizes[k] = z.original(value, r[k])
 			}
 		}
 	} else {
-		size = resolvedSize(v, resolved)
+		size = z.resolved(v, resolved)
 		if m, ok := resolved.(map[string]any); ok {
 			original, _ := v.(map[string]any)
 			for k, value := range m {
-				sizes[k] = resolvedSize(original[k], value)
+				sizes[k] = z.resolved(original[k], value)
 			}
 		}
 	}
-	out, _ := (&walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true}).strip(resolved)
+	var out any
+	if fields {
+		out = w.fieldsContent(resolved)
+	} else {
+		out, _ = w.contentWalk().strip(resolved)
+	}
+	// One pass copies each memoised container once per depth and reuses the copy where it appears,
+	// so the work is linear in distinct containers. The copies are whole: a later captured value
+	// that reuses one keeps its own budget.
+	shared := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true, copies: map[copyKey]copied{}}
 	memo := make(map[visit]any, len(w.memo))
 	for key, value := range w.memo {
-		memo[key], _ = (&walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true}).strip(value)
+		memo[key], _ = shared.strip(value)
 	}
-	return captureReport{value: out, size: size, sizes: sizes, memo: memo}
+	whole, _ := shared.strip(resolved)
+	return captureReport{value: out, whole: whole, size: size, sizes: sizes, memo: memo}
 }
 
-// resolvedSize is base's encoded size: serializer output counts as the bytes encoding/json
-// wrote for it, HTML escapes included.
-func resolvedSize(original, resolved any) int {
+// wholeSizes measures sizes as main did, by encoding, while a value's JSON holds at most
+// maxWholeValues values; past that, from the resolved tree with each shared container sized once.
+type wholeSizes struct {
+	counts map[visit]int
+	sized  map[visit]int
+}
+
+// original is main's size of a value no serializer reached: its own encoding.
+func (z *wholeSizes) original(original, resolved any) int {
+	if _, text := original.(string); text || z.within(resolved) {
+		return captureSize(original)
+	}
+	return z.size(resolved)
+}
+
+// resolved is base's encoded size: serializer output counts as the bytes encoding/json wrote for
+// it, HTML escapes included.
+func (z *wholeSizes) resolved(original, resolved any) int {
 	if _, ok := original.(string); ok {
 		return captureSize(resolved)
 	}
-	if b, err := compactJSON(resolved); err == nil {
-		return len(b)
+	if z.within(resolved) {
+		if b, err := compactJSON(resolved); err == nil {
+			return len(b)
+		}
+		return -1
 	}
-	return -1
+	return z.size(resolved)
+}
+
+func (z *wholeSizes) within(resolved any) bool {
+	if z.counts == nil {
+		z.counts = map[visit]int{}
+	}
+	return z.count(resolved) <= maxWholeValues
+}
+
+// count is the values of a resolved tree's JSON, a shared container counted at each place,
+// saturating past maxWholeValues.
+func (z *wholeSizes) count(v any) int {
+	switch x := v.(type) {
+	case serialized:
+		return z.count(x.value)
+	case map[string]any:
+		key, ok := treeIdentity(x)
+		if n, seen := z.counts[key]; ok && seen {
+			return n
+		}
+		n := 1
+		for _, e := range x {
+			n = min(n+z.count(e), maxWholeValues+1)
+		}
+		if ok {
+			z.counts[key] = n
+		}
+		return n
+	case []any:
+		key, ok := treeIdentity(x)
+		if n, seen := z.counts[key]; ok && seen {
+			return n
+		}
+		n := 1
+		for _, e := range x {
+			n = min(n+z.count(e), maxWholeValues+1)
+		}
+		if ok {
+			z.counts[key] = n
+		}
+		return n
+	}
+	return 1
+}
+
+// size is len(compactJSON(v)) of a resolved tree, -1 when encoding/json fails, sizing each
+// distinct container once. Leaves and keys are encoded by encoding/json itself.
+func (z *wholeSizes) size(v any) int {
+	if z.sized == nil {
+		z.sized = map[visit]int{}
+	}
+	n, ok := z.measure(v)
+	if !ok {
+		return -1
+	}
+	return n
+}
+
+func (z *wholeSizes) measure(v any) (int, bool) {
+	var key visit
+	var shared bool
+	switch x := v.(type) {
+	case map[string]any:
+		if x == nil {
+			return len("null"), true
+		}
+		if key, shared = treeIdentity(x); shared {
+			if n, seen := z.sized[key]; seen {
+				return n, n >= 0
+			}
+		}
+		n := len("{}")
+		for k, e := range x {
+			b, err := compactJSON(k)
+			m, ok := z.measure(e)
+			if err != nil || !ok {
+				return z.remember(key, shared, -1)
+			}
+			n = addSize(n, len(b)+len(":")+m)
+		}
+		if len(x) > 1 {
+			n = addSize(n, len(x)-1) // commas
+		}
+		return z.remember(key, shared, n)
+	case []any:
+		if x == nil {
+			return len("null"), true
+		}
+		if key, shared = treeIdentity(x); shared {
+			if n, seen := z.sized[key]; seen {
+				return n, n >= 0
+			}
+		}
+		n := len("[]")
+		for _, e := range x {
+			m, ok := z.measure(e)
+			if !ok {
+				return z.remember(key, shared, -1)
+			}
+			n = addSize(n, m)
+		}
+		if len(x) > 1 {
+			n = addSize(n, len(x)-1)
+		}
+		return z.remember(key, shared, n)
+	}
+	b, err := compactJSON(v)
+	return len(b), err == nil
+}
+
+func (z *wholeSizes) remember(key visit, shared bool, n int) (int, bool) {
+	if shared {
+		z.sized[key] = n
+	}
+	return n, n >= 0
+}
+
+// addSize adds without overflowing: a shared graph can describe more bytes than an int holds.
+func addSize(a, b int) int {
+	if a > math.MaxInt-b {
+		return math.MaxInt
+	}
+	return a + b
+}
+
+// treeIdentity is a resolved container's identity: the same map, or the same slice of a
+// backing array, appears at every place it is shared.
+func treeIdentity(v any) (visit, bool) {
+	rv := reflect.ValueOf(v)
+	if rv.Len() == 0 {
+		return visit{}, false
+	}
+	key := visit{ptr: rv.Pointer(), typ: rv.Type()}
+	if rv.Kind() == reflect.Slice {
+		key.n = rv.Len()
+	}
+	return key, true
 }
 
 // serialized is a serializer's output inside a resolved tree: its decoded value, and the bytes
@@ -732,6 +1089,9 @@ func (w *walk) custom(rv reflect.Value) (any, bool) {
 		if value, seen := w.memo[key]; seen {
 			return value, true
 		}
+		if d, seen := w.dumped[key]; seen {
+			return w.finishCustom(key, stable, d.decoded, d.raw), true
+		}
 		w.memo[key] = nil
 	}
 	id := callbackCaller()
@@ -760,14 +1120,29 @@ func (w *walk) custom(rv reflect.Value) (any, bool) {
 		captureActive.Unlock()
 	}()
 	decoded, raw := decodeSerializer(target)
+	return w.finishCustom(key, stable, decoded, raw), true
+}
+
+// finishCustom captures a serializer's output. An output the budget cut is not memoised: another
+// captured value of the report reads it again, whole, without running the serializer again.
+func (w *walk) finishCustom(key visit, stable bool, decoded any, raw []byte) any {
+	cuts := w.cuts
 	out, _ := w.strip(decoded)
 	if w.resolve && raw != nil {
 		out = serialized{value: out, raw: raw}
 	}
 	if stable {
-		w.memo[key] = out
+		if w.cuts == cuts {
+			w.memo[key] = out
+		} else {
+			delete(w.memo, key)
+			if w.dumped == nil {
+				w.dumped = map[visit]serializerOutput{}
+			}
+			w.dumped[key] = serializerOutput{decoded, raw}
+		}
 	}
-	return out, true
+	return out
 }
 
 // Primitive map keys use Node String() conventions; other keys are dropped.
@@ -879,9 +1254,18 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		return nil, false
 	}
 	defer w.leave(key)
+	if w.copies != nil && key.ptr != 0 {
+		// A copy depends only on the depth left, so each container is copied once per depth.
+		at := copyKey{key, w.depth}
+		if c, ok := w.copies[at]; ok {
+			w.omitted = c.omitted
+			return c.out, c.keep
+		}
+		defer func() { w.copies[at] = copied{out, keep, w.omitted} }()
+	}
 	if w.serializers && key.ptr != 0 {
 		defer func() {
-			if keep {
+			if keep && !w.cutOpen[key] {
 				w.memo[key] = out
 			}
 		}()
@@ -928,8 +1312,11 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		if rv.Kind() == reflect.Slice && rv.IsNil() {
 			return nil, true
 		}
-		list := make([]any, 0, rv.Len())
+		list := make([]any, 0, w.capacity(rv.Len()))
 		for n := 0; n < rv.Len(); n++ {
+			if !w.take() {
+				break
+			}
 			item := rv.Index(n)
 			// Binary items are stripped; other unrepresentable values keep their positions.
 			if item.Kind() == reflect.Interface && !item.IsNil() {
@@ -960,6 +1347,7 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 			value reflect.Value
 		}
 		entries := make([]entry, 0, rv.Len())
+		dropped := 0
 		for it := rv.MapRange(); it.Next(); {
 			name, ok := mapKey(it.Key())
 			if w.serializers && legacyValidMapKey(it.Key().Type()) {
@@ -972,15 +1360,43 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 				if w.legacy {
 					return nil, false
 				}
+				dropped++
 				continue
 			}
 			entries = append(entries, entry{name, it.Value()})
 		}
 		sort.Slice(entries, func(i, j int) bool { return entries[i].name < entries[j].name })
+		if names := w.order[rv.Pointer()]; names != nil && !w.resolve {
+			// A resolved struct: its fields keep their declaration order.
+			at := make(map[string]int, len(names))
+			for n, name := range names {
+				at[name] = n
+			}
+			sort.SliceStable(entries, func(i, j int) bool { return at[entries[i].name] < at[entries[j].name] })
+		}
+		cuts := w.cuts
+		// Entries whose keys are left out still count; with no place in the order they count first.
+		for ; dropped > 0; dropped-- {
+			if !w.take() {
+				break
+			}
+		}
 		for _, entry := range entries {
+			if w.fields && w.depth == 1 {
+				w.newRoot() // each value of the root is a captured value of its own
+			} else if !w.take() {
+				break
+			}
 			if e, ok := w.typed(entry.value); ok && !w.isBytes(e) {
 				m[entry.name] = e
 			}
+		}
+		if w.cuts != cuts {
+			media := false
+			for _, entry := range entries {
+				media = media || mediaKeys[entry.name] || (entry.name == "type" && mediaType(entry.value))
+			}
+			dropPayload(m, media)
 		}
 		if !w.resolve && !w.legacy && isBytes(m) {
 			w.omitted = true
@@ -995,7 +1411,14 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		return stripMap(m), true
 	case reflect.Struct:
 		m := map[string]any{}
-		w.structFields(rv, m)
+		cuts := w.cuts
+		names := w.structFields(rv, m)
+		if w.cuts != cuts {
+			dropPayload(m, structMedia(rv))
+		}
+		if w.resolve && w.order != nil && len(m) > 1 {
+			w.order[reflect.ValueOf(m).Pointer()] = names
+		}
 		if !w.resolve && !w.legacy && isBytes(m) {
 			w.omitted = true
 			return nil, false
@@ -1012,12 +1435,16 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 	return nil, false
 }
 
-// structFields follows encoding/json selection, promotion, conflicts and omission rules.
-func (w *walk) structFields(rv reflect.Value, m map[string]any) {
+// structFields follows encoding/json selection, promotion, conflicts and omission rules. It
+// returns the names it set, in field order.
+func (w *walk) structFields(rv reflect.Value, m map[string]any) (names []string) {
 	for _, f := range cachedJSONFields(rv.Type()) {
 		fv, ok := jsonFieldValue(rv, f)
 		if !ok {
 			continue
+		}
+		if !w.take() {
+			break
 		}
 		e, ok := w.typed(fv)
 		if !ok || w.isBytes(e) {
@@ -1031,7 +1458,9 @@ func (w *walk) structFields(rv reflect.Value, m map[string]any) {
 			}
 		}
 		m[f.name] = e
+		names = append(names, f.name)
 	}
+	return names
 }
 
 // genAIMessagesValue is the messages as generic JSON: parts without a string type are skipped, and
@@ -1070,7 +1499,7 @@ func captureCallContent(inputMessages []GenAIMessage, outputText string, outputT
 			rawCalls[n].Arguments = json.RawMessage("null")
 		}
 	}
-	resolved, _ := captureContent(map[string]any{"messages": inputMessages, "calls": rawCalls}).(map[string]any)
+	resolved := captureFields(map[string]any{"messages": inputMessages, "calls": rawCalls})
 	inputMessages = nil
 	if messages, ok := resolved["messages"].([]any); ok {
 		for _, value := range messages {
@@ -1339,4 +1768,83 @@ func legacyMapKey(k reflect.Value) (string, bool) {
 		return strconv.FormatUint(k.Uint(), 10), true
 	}
 	return "", false
+}
+
+// copied is a container's copy at one depth, and how the walk left it.
+type copied struct {
+	out           any
+	keep, omitted bool
+}
+
+// capacity bounds a list's preallocation by the budget left.
+func (w *walk) capacity(n int) int {
+	if w.budget {
+		return min(n, maxWalkNodes-w.nodes)
+	}
+	return n
+}
+
+// dropPayload removes a cut media or Buffer value's payload: its marker may be among the values
+// the budget left out.
+func dropPayload(m map[string]any, media bool) {
+	if media {
+		for k := range payloadKeys {
+			delete(m, k)
+		}
+	}
+}
+
+// mediaType is whether a `type` value marks media or a Buffer, read through pointers and
+// interfaces without running app code. A value with its own encoder counts, since its text is
+// unknown.
+func mediaType(v reflect.Value) bool {
+	for range maxWalkDepth {
+		if !v.IsValid() {
+			return false
+		}
+		if v.Type() == serializedType {
+			v = reflect.ValueOf(v.Interface().(serialized).value)
+			continue
+		}
+		if _, custom := customTarget(v); custom {
+			return true
+		}
+		switch v.Kind() {
+		case reflect.Pointer, reflect.Interface:
+			if v.IsNil() {
+				return false
+			}
+			v = v.Elem()
+			continue
+		case reflect.String:
+			return v.Type() != jsonNumberType && (mediaTypes[v.String()] || v.String() == "Buffer")
+		}
+		return false
+	}
+	return false
+}
+
+// structMedia is whether a struct's JSON fields mark it as media, as stripMap reads a map's keys.
+// Fields are read without their omission rules, so no app IsZero runs.
+func structMedia(rv reflect.Value) bool {
+	for _, f := range cachedJSONFields(rv.Type()) {
+		if mediaKeys[f.name] {
+			return true
+		}
+		if f.name != "type" {
+			continue
+		}
+		fv := rv
+		for _, n := range f.index {
+			if fv.Kind() == reflect.Pointer {
+				if fv.IsNil() {
+					return false
+				}
+				fv = fv.Elem()
+			}
+			fv = fv.Field(n)
+		}
+		return mediaType(fv)
+	}
+	return false
 }

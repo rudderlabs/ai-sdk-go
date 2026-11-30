@@ -1,0 +1,697 @@
+package rudderstackai
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"reflect"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/rudderlabs/ai-sdk-go/internal/mcpbridge"
+)
+
+func nodeCount(v any) int {
+	switch x := v.(type) {
+	case map[string]any:
+		n := 1
+		for _, e := range x {
+			n += nodeCount(e)
+		}
+		return n
+	case []any:
+		n := 1
+		for _, e := range x {
+			n += nodeCount(e)
+		}
+		return n
+	}
+	return 1
+}
+
+// bounded fails when f takes long or allocates a lot; the caps are loose, only a runaway trips them.
+func bounded(t *testing.T, f func()) {
+	t.Helper()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	started := time.Now()
+	f()
+	runtime.ReadMemStats(&after)
+	if d := time.Since(started); d > 20*time.Second {
+		t.Fatalf("took %v", d)
+	}
+	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 1<<30 {
+		t.Fatalf("allocated %d MiB", alloc>>20)
+	}
+}
+
+func sharedMaps(depth int) any {
+	var v any = map[string]any{"leaf": "v"}
+	for range depth {
+		v = map[string]any{"a": v, "b": v}
+	}
+	return v
+}
+
+func sharedArrays(depth int) any {
+	var v any = []any{"v"}
+	for range depth {
+		v = []any{v, v}
+	}
+	return v
+}
+
+func filler(n int) []any {
+	out := make([]any, n)
+	for i := range out {
+		out[i] = "v"
+	}
+	return out
+}
+
+var budgetFixture = func() (f struct {
+	MaxNodes int `json:"max_nodes"`
+	Cases    []struct {
+		Name           string `json:"name"`
+		Input          any    `json:"input"`
+		Expected       any    `json:"expected"`
+		ExpectedNodes  int    `json:"expected_nodes"`
+		ExpectedSHA256 string `json:"expected_sha256"`
+	} `json:"cases"`
+	SizeCases []struct {
+		Name            string `json:"name"`
+		Input           any    `json:"input"`
+		ResultSizeBytes int    `json:"result_size_bytes"`
+	} `json:"result_size_cases"`
+}) {
+	b, err := os.ReadFile("spec/fixtures/capture-budget-v0.1.json")
+	if err == nil {
+		err = json.Unmarshal(b, &f)
+	}
+	if err != nil {
+		panic(err)
+	}
+	return f
+}()
+
+// buildBudget makes the fixture's descriptors: $repeat and $nest refer to one built value from many places.
+func buildBudget(v any) any {
+	count := func(n any) int { return int(n.(float64)) }
+	switch x := v.(type) {
+	case []any:
+		out := make([]any, len(x))
+		for n, e := range x {
+			out[n] = buildBudget(e)
+		}
+		return out
+	case map[string]any:
+		if r, ok := x["$repeat"]; ok {
+			one := buildBudget(r)
+			out := make([]any, count(x["times"]))
+			for n := range out {
+				out[n] = one
+			}
+			return out
+		}
+		if r, ok := x["$nest"]; ok {
+			cur := buildBudget(r)
+			for range count(x["depth"]) {
+				if keys, ok := x["keys"].([]any); ok {
+					m := map[string]any{}
+					for _, k := range keys {
+						m[k.(string)] = cur
+					}
+					cur = m
+				} else {
+					list := make([]any, count(x["width"]))
+					for n := range list {
+						list[n] = cur
+					}
+					cur = list
+				}
+			}
+			return cur
+		}
+		out := map[string]any{}
+		for k, e := range x {
+			out[k] = buildBudget(e)
+		}
+		return out
+	}
+	return v
+}
+
+func TestCaptureBudgetFixture(t *testing.T) {
+	if budgetFixture.MaxNodes != maxWalkNodes {
+		t.Fatalf("fixture max_nodes=%d, constant=%d", budgetFixture.MaxNodes, maxWalkNodes)
+	}
+	for _, spans := range []bool{false, true} {
+		setupAI(t, WithEmitSpans(spans))
+		for _, c := range budgetFixture.Cases {
+			t.Run(fmt.Sprintf("%s/spans=%t", c.Name, spans), func(t *testing.T) {
+				var got any
+				bounded(t, func() { got = captureContent(buildBudget(c.Input)) })
+				if c.Expected != nil {
+					if want := buildBudget(c.Expected); !reflect.DeepEqual(got, want) {
+						t.Fatalf("captured %d values, want %d", nodeCount(got), nodeCount(want))
+					}
+					return
+				}
+				if n := nodeCount(got); n != c.ExpectedNodes {
+					t.Fatalf("nodes=%d, want %d", n, c.ExpectedNodes)
+				}
+				b, err := json.Marshal(got) // encoding/json sorts object keys
+				if err != nil {
+					t.Fatal(err)
+				}
+				if sum := sha256.Sum256(b); hex.EncodeToString(sum[:]) != c.ExpectedSHA256 {
+					t.Fatalf("sha256=%x", sum)
+				}
+			})
+		}
+	}
+}
+
+// toolResultSize records result as a plain tool result and returns the emitted result_size_bytes.
+func toolResultSize(t *testing.T, capture bool, result any) any {
+	t.Helper()
+	rule := EventRules{Tools: map[string]ToolEventRule{"lookup": {Event: "looked_up", When: func(map[string]any, any) bool { return true }}}}
+	r := setupAI(t, WithCaptureContent(capture), WithEventRules(rule))
+	_, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+	i.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Result: result, Error: Ptr(false)})
+	i.End(EndOptions{})
+	return r.props(t, "looked_up")["result_size_bytes"]
+}
+
+func TestResultSizeFixture(t *testing.T) {
+	for _, c := range budgetFixture.SizeCases {
+		for _, capture := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/capture=%t", c.Name, capture), func(t *testing.T) {
+				if got := toolResultSize(t, capture, buildBudget(c.Input)); got != c.ResultSizeBytes {
+					t.Fatalf("result_size_bytes=%v, want %d", got, c.ResultSizeBytes)
+				}
+			})
+		}
+	}
+}
+
+// A 40-deep graph of shared references is 2^40 values as JSON: every path finishes within bounds.
+func TestSharedGraphsFinishWithinBounds(t *testing.T) {
+	for _, spans := range []bool{false, true} {
+		for name, graph := range map[string]any{"maps": sharedMaps(40), "arrays": sharedArrays(40)} {
+			t.Run(fmt.Sprintf("%s/spans=%t", name, spans), func(t *testing.T) {
+				rule := EventRules{Tools: map[string]ToolEventRule{"lookup": {Event: "looked_up",
+					Properties: func(args map[string]any, result any) map[string]any { return map[string]any{"result": result} }}}}
+				r := setupAI(t, WithEmitSpans(spans), WithLLMCallEvents(true), WithCaptureContent(true), WithEventRules(rule))
+				bounded(t, func() {
+					if n := nodeCount(captureContent(graph)); n != maxWalkNodes {
+						t.Errorf("captureContent kept %d values", n)
+					}
+					if n := nodeCount(captureAttributes(map[string]any{"a": graph})["a"]); n != maxWalkNodes {
+						t.Errorf("span attribute kept %d values", n)
+					}
+					if n := nodeCount(captureMessageContext(map[string]any{"a": graph})); n != maxWalkNodes {
+						t.Errorf("span context kept %d values", n)
+					}
+					// The app context itself reaches product events through jsonSafe, as before: not captured content.
+					_, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+					i.RecordCall(LLMCall{Provider: "openai", Model: "m", OutputToolCalls: []GenAIToolCall{{Name: "lookup", Arguments: graph}}})
+					i.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: map[string]any{"g": graph}, Result: graph, Error: Ptr(false)})
+					i.End(EndOptions{})
+				})
+				p := r.props(t, "looked_up")
+				// Exact sizes are compared with main's encoding in TestNonContentFieldsMatchMain.
+				if n, _ := p["result_size_bytes"].(int); n <= 0 {
+					t.Errorf("result_size_bytes=%v", p["result_size_bytes"])
+				}
+				if n := nodeCount(p["result"]); n > maxWalkNodes {
+					t.Errorf("rule property kept %d values", n)
+				}
+			})
+		}
+	}
+}
+
+func TestEachFieldHasItsOwnBudget(t *testing.T) {
+	setupAI(t, WithEmitSpans(true))
+	big := filler(70000)
+	got := captureFields(map[string]any{"a": big, "b": big})
+	for _, k := range []string{"a", "b"} {
+		if n := len(got[k].([]any)); n != 70000 {
+			t.Fatalf("%s kept %d", k, n)
+		}
+	}
+	r := captureValueFields(map[string]any{"args": big, "result": big})
+	for _, k := range []string{"args", "result"} {
+		if n := len(r.value.(map[string]any)[k].([]any)); n != 70000 {
+			t.Fatalf("%s kept %d", k, n)
+		}
+	}
+	if n := nodeCount(captureValue(map[string]any{"a": big, "b": big}).value); n != maxWalkNodes {
+		t.Fatalf("one captured value kept %d", n)
+	}
+	attrs := captureAttributes(map[string]any{"a": big, "b": big})
+	if len(attrs["a"].([]any))+len(attrs["b"].([]any)) != 140000 {
+		t.Fatal("span attributes share a budget")
+	}
+	props := captureProperties(map[string]any{"a": big, "b": big})
+	if n := nodeCount(props); n != maxWalkNodes {
+		t.Fatalf("custom properties kept %d values", n)
+	}
+}
+
+type countingMarshaler struct{ calls *int }
+
+func (c *countingMarshaler) MarshalJSON() ([]byte, error) {
+	*c.calls++
+	return []byte(`{"n":1}`), nil
+}
+
+// A value one captured value's budget cut is captured again by another, and its serializer is not run again.
+func TestCutValueIsCapturedAgainByTheNextField(t *testing.T) {
+	setupAI(t, WithEmitSpans(true))
+	calls := 0
+	shared := map[string]any{"a": &countingMarshaler{&calls}, "b": 7}
+	first := append(filler(maxWalkNodes-3), shared)
+	got := captureFields(map[string]any{"first": first, "second": shared})
+	want := map[string]any{"a": map[string]any{"n": json.Number("1")}, "b": 7}
+	if !reflect.DeepEqual(got["second"], want) {
+		t.Fatalf("second=%v", got["second"])
+	}
+	if calls != 1 {
+		t.Fatalf("serializer ran %d times", calls)
+	}
+	// The first field's budget ends inside the serializer's output.
+	if kept := got["first"].([]any); len(kept) != maxWalkNodes-2 || !reflect.DeepEqual(kept[len(kept)-1], map[string]any{"a": map[string]any{}}) {
+		t.Fatalf("first kept %d, last %v", len(kept), kept[len(kept)-1])
+	}
+}
+
+// A rule property reusing a tool result the result's own budget cut is captured within its own budget.
+func TestRulePropertyDoesNotReuseACutResult(t *testing.T) {
+	var seen any
+	rule := EventRules{Tools: map[string]ToolEventRule{"lookup": {Event: "looked_up",
+		Properties: func(_ map[string]any, result any) map[string]any {
+			seen = result.(map[string]any)["z"]
+			return map[string]any{"z": seen}
+		}}}}
+	r := setupAI(t, WithEmitSpans(true), WithCaptureContent(true), WithEventRules(rule))
+	z := map[string]any{"items": filler(10)}
+	_, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+	i.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Result: map[string]any{"a": filler(maxWalkNodes), "z": z}, Error: Ptr(false)})
+	i.End(EndOptions{})
+	if got := r.props(t, "looked_up")["z"]; !reflect.DeepEqual(got, map[string]any{"items": filler(10)}) {
+		t.Fatalf("z=%v", got)
+	}
+}
+
+func TestEntriesWithDroppedKeysCount(t *testing.T) {
+	setupAI(t, WithEmitSpans(true))
+	m := map[any]any{"keep": 1}
+	for n := range maxWalkNodes {
+		m[[1]int{n}] = n // an unsupported key: dropped, yet counted
+	}
+	if got := captureContent(m).(map[string]any); len(got) != 0 {
+		t.Fatalf("kept %v", got)
+	}
+}
+
+func TestCustomPropertiesCountEntriesTheCaptureLeavesOut(t *testing.T) {
+	setupAI(t, WithEmitSpans(true))
+	props := map[string]any{"z": 1}
+	for i := range maxWalkNodes - 1 {
+		props[fmt.Sprintf("a%06d", i)] = func() {}
+	}
+	if _, kept := captureProperties(props)["z"]; kept {
+		t.Fatal("a scalar survived after functions spent the whole budget")
+	}
+	exact := map[string]any{"v": filler(maxWalkNodes - 2)} // the map, its key and 99,998 strings
+	if got := captureProperties(exact); len(got["v"].([]any)) != maxWalkNodes-2 {
+		t.Fatalf("kept %d", len(got["v"].([]any)))
+	}
+}
+
+type orderedFields struct {
+	Zed   []any `json:"zed"`
+	Alpha string
+}
+
+// Struct fields count in declaration order, as encoding/json writes them; map keys in sorted order.
+func TestStructFieldsCountInDeclarationOrder(t *testing.T) {
+	setupAI(t, WithEmitSpans(true))
+	got := captureContent(orderedFields{Zed: filler(maxWalkNodes), Alpha: "a"}).(map[string]any)
+	if _, kept := got["Alpha"]; kept || len(got["zed"].([]any)) != maxWalkNodes-2 {
+		t.Fatalf("kept Alpha=%v, zed=%d", got["Alpha"], len(got["zed"].([]any)))
+	}
+	got = captureContent(map[string]any{"zed": filler(maxWalkNodes), "Alpha": "a"}).(map[string]any)
+	if got["Alpha"] != "a" {
+		t.Fatalf("map: %v", got["Alpha"])
+	}
+	got = captureValue(&orderedFields{Zed: filler(maxWalkNodes), Alpha: "a"}).value.(map[string]any)
+	if _, kept := got["Alpha"]; kept {
+		t.Fatal("a resolved struct lost its field order")
+	}
+}
+
+type mediaStruct struct {
+	Base64  string `json:"base64"`
+	Padding []any  `json:"padding"`
+	Type    any    `json:"type"`
+}
+
+type bufferShaped struct {
+	Data []int  `json:"data"`
+	Type string `json:"type"`
+}
+
+type marshaledType struct{}
+
+func (marshaledType) MarshalJSON() ([]byte, error) { return []byte(`"image"`), nil }
+
+// A media or Buffer value the budget cut loses its payload, as its marker may be left out.
+func TestCutMediaLosesItsPayload(t *testing.T) {
+	image := "image"
+	pad := make([]int, maxWalkNodes)
+	for _, spans := range []bool{false, true} {
+		setupAI(t, WithEmitSpans(spans))
+		for name, v := range map[string]any{
+			"map":            map[string]any{"base64": "SECRET", "padding": filler(maxWalkNodes), "type": "image"},
+			"map pointer":    map[string]any{"base64": "SECRET", "padding": filler(maxWalkNodes), "type": &image},
+			"map marshaled":  map[string]any{"base64": "SECRET", "padding": filler(maxWalkNodes), "type": marshaledType{}},
+			"struct":         mediaStruct{"SECRET", filler(maxWalkNodes), "image"},
+			"struct pointer": &mediaStruct{"SECRET", filler(maxWalkNodes), &image},
+			"buffer map":     map[string]any{"data": filler(maxWalkNodes), "type": "Buffer"},
+			"buffer struct":  bufferShaped{pad, "Buffer"},
+		} {
+			for capture, got := range map[string]any{
+				"content": captureContent(map[string]any{"c": v}).(map[string]any)["c"],
+				"value":   captureValue(map[string]any{"c": v}).value.(map[string]any)["c"],
+			} {
+				m, _ := got.(map[string]any)
+				if _, leaked := m["base64"]; leaked {
+					t.Errorf("spans=%t %s %s kept base64", spans, name, capture)
+				}
+				if _, leaked := m["data"]; leaked {
+					t.Errorf("spans=%t %s %s kept data", spans, name, capture)
+				}
+			}
+		}
+		// Within the budget a non-media map keeps its data.
+		got := captureContent(map[string]any{"data": "x", "padding": filler(maxWalkNodes), "type": "note"}).(map[string]any)
+		if got["data"] != "x" {
+			t.Errorf("spans=%t: a cut non-media map lost data", spans)
+		}
+	}
+}
+
+func TestSliceCaptureAllocatesWithinTheBudget(t *testing.T) {
+	setupAI(t, WithEmitSpans(true))
+	big := make([]int, 10_000_000)
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	captureContent(big)
+	runtime.ReadMemStats(&after)
+	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 64<<20 {
+		t.Fatalf("allocated %d MiB", alloc>>20)
+	}
+}
+
+func TestSessionIDSurvivesAnAppContextPastTheBudget(t *testing.T) {
+	setupAI(t, WithEmitSpans(true))
+	got := captureMessageContext(map[string]any{"a": filler(maxWalkNodes + 5), "sessionId": int64(7)})
+	if got["sessionId"] != int64(7) {
+		t.Fatalf("sessionId=%v", got["sessionId"])
+	}
+}
+
+func TestFlatFinishReasonsStayWhole(t *testing.T) {
+	setupAI(t, WithEmitSpans(true))
+	reasons := make([]string, maxWalkNodes+5)
+	for n := range reasons {
+		reasons[n] = "stop"
+	}
+	got := captureAttributes(map[string]any{finishReasons: reasons, "other": reasons})
+	if len(got[finishReasons].([]any)) != len(reasons) || len(got["other"].([]any)) != maxWalkNodes-1 {
+		t.Fatalf("finish reasons %d, other %d", len(got[finishReasons].([]any)), len(got["other"].([]any)))
+	}
+	// A nested one is content like any attribute.
+	if n := nodeCount(captureAttributes(map[string]any{finishReasons: sharedArrays(40)})[finishReasons]); n != maxWalkNodes {
+		t.Fatalf("nested finish reasons kept %d", n)
+	}
+}
+
+func TestSizeArithmeticSaturates(t *testing.T) {
+	setupAI(t, WithEmitSpans(true))
+	if n := (&wholeSizes{}).size(sharedMaps(100)); n != math.MaxInt {
+		t.Fatalf("size=%d", n)
+	}
+}
+
+// An MCP rule property reusing the app's structured content gets the whole value, not the result
+// copy the result's own budget cut.
+func TestMCPRulePropertyDoesNotReuseACutResult(t *testing.T) {
+	z := map[string]any{"ok": true, "items": filler(10)}
+	content := make([]mcp.Content, maxWalkNodes)
+	for n := range content {
+		content[n] = &mcp.TextContent{Text: "v"}
+	}
+	rule := EventRules{Tools: map[string]ToolEventRule{"t": {Event: "t_called",
+		Properties: func(map[string]any, any) map[string]any { return map[string]any{"z": z} }}}}
+	s := workspaceServer("rule-seed", nil)
+	r := wrap(t, s, Options{EventRules: rule})
+	w, _ := instances.get(s)
+	rc := w.begin(mcpbridge.Request{Ctx: context.Background(), RegisteredTools: []mcpbridge.Tool{{Name: "t", Schema: map[string]any{"type": "object"}}}})
+	rc.ToolCall("t", nil, false, nil, "")
+	rc.ToolDone(mcpbridge.Outcome{Result: &mcp.CallToolResult{Content: content, StructuredContent: z}})
+	if got := r.props(t, "t_called")["z"]; !reflect.DeepEqual(got, map[string]any{"ok": true, "items": filler(10)}) {
+		t.Fatalf("z=%v", got)
+	}
+}
+
+type budgetTextKey struct{ s string }
+
+func (k budgetTextKey) MarshalText() ([]byte, error) { return []byte("k-" + k.s), nil }
+
+type ptrMarshaler struct{ n int }
+
+func (p *ptrMarshaler) MarshalJSON() ([]byte, error) {
+	return []byte(fmt.Sprintf(`{"n":%d,"html":"<&>"}`, p.n)), nil
+}
+
+type valueMarshaler struct{ s string }
+
+func (v valueMarshaler) MarshalJSON() ([]byte, error) { return json.Marshal(map[string]any{"v": v.s}) }
+
+type zeroer struct{ N int }
+
+func (z zeroer) IsZero() bool { return z.N == 1 }
+
+type BudgetEmbedded struct {
+	Promoted string `json:"promoted"`
+	Hidden   int    `json:"hidden"`
+}
+
+type budgetTagged struct {
+	BudgetEmbedded
+	Hidden  string   `json:"hidden"` // hides the embedded one
+	Count   int      `json:"count,string"`
+	Ratio   *float64 `json:"ratio,string"`
+	Flag    bool     `json:",string"`
+	Empty   []any    `json:"empty,omitempty"`
+	Zero    zeroer   `json:"zero,omitzero"`
+	Skipped string   `json:"-"`
+	F32     float32
+	Shared  *BudgetEmbedded
+	Again   *BudgetEmbedded
+	Bytes   [4]byte
+	Raw     json.RawMessage
+	Number  json.Number
+	When    time.Time
+	Big     uint64
+	Small   int8
+}
+
+// TestNonContentFieldsMatchMain compares every field that isn't captured content (sizes, rule
+// seeds, the whole copy) with main's formulas: encoding each value and stripping each memo
+// entry on its own. Content within the budget must match main's copy too. The cap on whole-value
+// passes is also lowered to zero, so the linear sizes are compared with main's encoding.
+func TestNonContentFieldsMatchMain(t *testing.T) {
+	ratio := 0.5
+	shared := &BudgetEmbedded{Promoted: "p", Hidden: 1}
+	cycle := map[string]any{"a": 1}
+	cycle["self"] = cycle
+	var deep any = "bottom"
+	for range 80 {
+		deep = map[string]any{"d": deep}
+	}
+	pm := &ptrMarshaler{n: 7}
+	corpus := map[string]struct {
+		value any
+		lossy bool // the linear size reads the resolved copy, which encoding/json would encode differently
+	}{
+		"shared maps":     {value: sharedMaps(12)},
+		"shared arrays":   {value: sharedArrays(12)},
+		"shared pointers": {value: map[string]any{"a": shared, "b": []any{shared, shared}}},
+		"budgetTagged struct": {value: &budgetTagged{BudgetEmbedded: BudgetEmbedded{"p", 2}, Hidden: "h", Count: 3, Ratio: &ratio, Flag: true, Zero: zeroer{1},
+			F32: 0.1, Shared: shared, Again: shared, Number: "12.50", When: time.Date(2026, 1, 2, 3, 4, 5, 6, time.UTC), Big: math.MaxUint64, Small: -3,
+			Raw: json.RawMessage(`{"k":"v"}`)}},
+		"marshalers":      {value: map[string]any{"p1": pm, "p2": pm, "v": valueMarshaler{"x"}, "keys": map[budgetTextKey]int{{"a"}: 1, {"b"}: 2}}},
+		"time":            {value: []any{time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}},
+		"strings":         {value: map[string]any{"html": "<a href='x'>&</a>", "bad": "\xff\xfe", "uri": "data:image/png;base64,AAAA", "u": "é😀"}},
+		"numbers":         {value: []any{float32(0.1), 1e21, 1e-7, math.Copysign(0, -1), int64(math.MinInt64), uint64(math.MaxUint64), json.Number("1.50")}},
+		"media":           {value: map[string]any{"type": "image", "data": "AAAA", "mime_type": "image/png"}},
+		"buffer":          {value: map[string]any{"type": "Buffer", "data": []any{1, 2, 3}}},
+		"nils":            {value: map[string]any{"p": (*BudgetEmbedded)(nil), "m": map[string]any(nil), "s": []any(nil), "e": []any{}, "i": any(nil)}},
+		"cycle":           {value: cycle},
+		"deeper than cap": {value: deep},
+		"byte array":      {value: map[string]any{"b": [4]byte{1, 2, 3, 4}}, lossy: true},
+		"byte slice":      {value: map[string]any{"b": []byte{1, 2, 3}}},
+		"raw message":     {value: map[string]any{"r": json.RawMessage(`{"b": 1.0, "a": [1e2]}`)}, lossy: true},
+		"nan":             {value: map[string]any{"n": math.NaN()}, lossy: true},
+		"func":            {value: map[string]any{"f": func() {}, "ok": 1}, lossy: true},
+		"bool keys":       {value: map[bool]int{true: 1}, lossy: true},
+		"complex":         {value: []any{complex(1, 2)}, lossy: true},
+	}
+	defer func(saved int) { maxWholeValues = saved }(maxWholeValues)
+	for _, spans := range []bool{false, true} {
+		setupAI(t, WithEmitSpans(spans))
+		for name, c := range corpus {
+			for _, limit := range []int{64 * maxWalkNodes, 0} {
+				t.Run(fmt.Sprintf("%s/spans=%t/limit=%d", name, spans, limit), func(t *testing.T) {
+					maxWholeValues = limit
+					want := mainReport(c.value)
+					got := captureValue(c.value)
+					holder := map[string]any{"args": c.value, "result": c.value}
+					fields, wantFields := captureValueFields(holder), mainReport(holder)
+					if limit == 0 && c.lossy {
+						t.Logf("linear size %d, main's %d (documented limit past the cap)", got.size, want.size)
+					} else {
+						if got.size != want.size || !same(got.sizes, want.sizes) {
+							t.Errorf("size=%d sizes=%v, main %d %v", got.size, got.sizes, want.size, want.sizes)
+						}
+						if !same(fields.sizes, wantFields.sizes) {
+							t.Errorf("field sizes=%v, main %v", fields.sizes, wantFields.sizes)
+						}
+					}
+					if !sameMemo(got.memo, want.memo) || !sameMemo(fields.memo, wantFields.memo) {
+						t.Error("rule seeds differ from main's")
+					}
+					if !same(got.whole, want.value) || !same(got.value, want.value) {
+						t.Errorf("copy=%v whole=%v, main %v", got.value, got.whole, want.value)
+					}
+					if !same(fields.value, wantFields.value) {
+						t.Errorf("fields copy=%v, main %v", fields.value, wantFields.value)
+					}
+					if got := captureContent(c.value); !same(got, want.value) {
+						t.Errorf("content=%v, main %v", got, want.value)
+					}
+					props := map[string]any{"p": c.value, "s": "x"}
+					if got, want := captureProperties(props), mainProperties(props); !same(got, want) {
+						t.Errorf("properties=%v, main %v", got, want)
+					}
+					if got, want := captureAttributes(props), mainProperties(props); !same(got, want) {
+						t.Errorf("attributes=%v, main %v", got, want)
+					}
+				})
+			}
+		}
+	}
+}
+
+// same is reflect.DeepEqual, with NaN equal to itself.
+func same(a, b any) bool {
+	return reflect.DeepEqual(a, b) || fmt.Sprintf("%#v", a) == fmt.Sprintf("%#v", b)
+}
+
+// sameMemo compares rule seeds by the app objects they key. A serializer's decoded output is a
+// new object in each run, on main too, so only the number of those keys must match.
+func sameMemo(a, b map[visit]any) bool {
+	for k, v := range a {
+		if w, ok := b[k]; ok && !same(v, w) {
+			return false
+		}
+	}
+	return len(a) == len(b)
+}
+
+// mainReport is main's captureResolved, kept here as the differential's reference: the whole
+// walk, sizes by encoding, and each memo entry stripped on its own.
+func mainReport(v any) captureReport {
+	defer enterCapture()()
+	resolved, w := resolveCapture(v, nil, false, false)
+	encoded := func(v any) int {
+		if b, err := compactJSON(v); err == nil {
+			return len(b)
+		}
+		return -1
+	}
+	resolvedSize := func(original, resolved any) int {
+		if _, ok := original.(string); ok {
+			return captureSize(resolved)
+		}
+		return encoded(resolved)
+	}
+	sizes := map[string]int{}
+	var size int
+	if !w.usedSerializer && !w.incomplete {
+		size = captureSize(v)
+		if m, ok := v.(map[string]any); ok {
+			for k, value := range m {
+				sizes[k] = captureSize(value)
+			}
+		}
+	} else {
+		size = resolvedSize(v, resolved)
+		if m, ok := resolved.(map[string]any); ok {
+			original, _ := v.(map[string]any)
+			for k, value := range m {
+				sizes[k] = resolvedSize(original[k], value)
+			}
+		}
+	}
+	strip := func(v any) any {
+		out, _ := (&walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true}).strip(v)
+		return out
+	}
+	memo := make(map[visit]any, len(w.memo))
+	for key, value := range w.memo {
+		memo[key] = strip(value)
+	}
+	return captureReport{value: strip(resolved), size: size, sizes: sizes, memo: memo}
+}
+
+// mainProperties is main's captureProperties: plain values stripped as they are, the rest resolved
+// in one pass and each stripped on its own.
+func mainProperties(p map[string]any) map[string]any {
+	out := map[string]any{}
+	strip := func(m map[string]any) {
+		for k, value := range m {
+			if v, keep := (&walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true}).strip(value); keep {
+				out[k] = v
+			}
+		}
+	}
+	typed, plain := map[string]any{}, map[string]any{}
+	for k, value := range p {
+		switch value.(type) {
+		case nil, string, bool, int, int64, float64:
+			plain[k] = value
+		default:
+			typed[k] = value
+		}
+	}
+	strip(plain)
+	defer enterCapture()()
+	resolved, _ := resolveCapture(typed, nil, false, false)
+	m, _ := resolved.(map[string]any)
+	strip(m)
+	return out
+}

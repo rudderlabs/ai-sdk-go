@@ -948,7 +948,7 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 			if original != nil {
 				source = original
 			}
-			seedMCPResult(&walk{memo: resultContent.memo}, source, resultContent.value)
+			seedMCPResult(&walk{memo: resultContent.memo}, source, resultContent.whole)
 		} else {
 			// Nothing is stored: the base encoding gives the classification inputs and size.
 			b, _ := captureEncoded(o.Result)
