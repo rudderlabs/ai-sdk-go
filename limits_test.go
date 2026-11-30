@@ -243,9 +243,9 @@ func TestRedactionTimeoutSendsPlaceholder(t *testing.T) {
 	seen := &seenErrors{}
 	setupAI(t, WithOnError(seen.hook))
 	// Catastrophic backtracking: without the timeout this runs for minutes.
-	slow := regexp2.MustCompile(`(a+)+$`, regexp2.None)
+	slow := regexp2.MustCompile(`\G(?:(a+)+$)`, regexp2.None)
 	slow.MatchTimeout = time.Millisecond
-	rules := []redactRule{{name: "slow", token: "secret"}}
+	rules := []redactRule{{name: "slow", token: "secret", starts: anywhere}}
 	if got := maskWith(rules, []*regexp2.Regexp{slow}, strings.Repeat("a", 40)+"!"); got != redactionTimedOut {
 		t.Fatalf("masked = %q; want the placeholder, never the unmasked text", got)
 	}
@@ -262,9 +262,9 @@ func TestRedactionTimeoutSendsPlaceholder(t *testing.T) {
 func TestRedactionTimeoutInFoldedViewSendsPlaceholder(t *testing.T) {
 	seen := &seenErrors{}
 	setupAI(t, WithOnError(seen.hook))
-	slow := regexp2.MustCompile(`(a+)+$`, regexp2.None)
+	slow := regexp2.MustCompile(`\G(?:(a+)+$)`, regexp2.None)
 	slow.MatchTimeout = time.Millisecond
-	rules := []redactRule{{name: "slow", token: "secret"}}
+	rules := []redactRule{{name: "slow", token: "secret", starts: anywhere}}
 	// Short runs keep the text's own view fast; the folded view drops the zero-width spaces and backtracks.
 	if got := maskWith(rules, []*regexp2.Regexp{slow}, strings.Repeat("aaaa\u200b", 10)+"!"); got != redactionTimedOut {
 		t.Fatalf("masked = %q; want the placeholder, never the unmasked text", got)
@@ -496,13 +496,14 @@ func TestPausedSharedIDOwnersRemainWeakAndRestoreAfterGC(t *testing.T) {
 // A masking timeout gives the placeholder; agent-written MCP text withholds it (spec/fixtures/mcp-agent-text-v0.1.json).
 func TestAgentTextWithheldOnMaskingTimeout(t *testing.T) {
 	setupAI(t, WithOnError(func(error, ErrorInfo) {}))
-	slow := regexp2.MustCompile(`(a+)+$`, regexp2.None)
+	// Rule 0 runs only where "-----BEGIN" starts.
+	slow := regexp2.MustCompile(`\G(?:-----BEGIN(a+)+$)`, regexp2.None)
 	slow.MatchTimeout = time.Millisecond
 	saved := compiledRules[0]
 	compiledRules[0] = slow
 	t.Cleanup(func() { compiledRules[0] = saved })
 	o := &options{}
-	if got := o.maskedText(strings.Repeat("a", 40)+"!", maxTextLength); got != "" {
+	if got := o.maskedText("-----BEGIN"+strings.Repeat("a", 40)+"!", maxTextLength); got != "" {
 		t.Fatalf("maskedText = %q, want it withheld", got)
 	}
 }

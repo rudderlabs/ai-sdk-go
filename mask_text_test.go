@@ -150,8 +150,8 @@ func TestFoldedViewIsNFKCPerCodePoint(t *testing.T) {
 // accent composes) takes the plain path: one pass, so a rule's check runs once per match.
 func TestMaskPlainPathWhenFoldedViewEqualsText(t *testing.T) {
 	calls := 0
-	rules := []redactRule{{name: "email", pattern: `\S+@example\.com`, token: "email", check: func(string) bool { calls++; return true }}}
-	compiled := []*regexp2.Regexp{regexp2.MustCompile(rules[0].pattern, regexp2.None)}
+	rules := []redactRule{{name: "email", pattern: `\S+@example\.com`, token: "email", check: func(string) bool { calls++; return true }, starts: anywhere}}
+	compiled := []*regexp2.Regexp{regexp2.MustCompile(`\G(?:`+rules[0].pattern+`)`, regexp2.None)}
 	text := "Mail josé@example.com today"
 	if string(foldedView(text).chars) != text || norm.NFKC.IsNormalString(text) {
 		t.Fatal("fixture text must be non-NFKC as a whole yet fold to itself")
