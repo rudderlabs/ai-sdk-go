@@ -480,7 +480,7 @@ func TestFinishReasonsStayWhole(t *testing.T) {
 
 func TestSizeArithmeticSaturates(t *testing.T) {
 	setupAI(t, WithEmitSpans(true))
-	if n := (&wholeSizes{}).size(sharedMaps(100)); n != math.MaxInt {
+	if n := (&wholeSizes{}).size(sharedMaps(100), false); n != math.MaxInt {
 		t.Fatalf("size=%d", n)
 	}
 }
@@ -566,7 +566,6 @@ func TestNonContentFieldsMatchMain(t *testing.T) {
 	pm := &ptrMarshaler{n: 7}
 	corpus := map[string]struct {
 		value any
-		lossy bool // the linear size reads the resolved copy, which encoding/json would encode differently
 	}{
 		"shared maps":     {value: sharedMaps(12)},
 		"shared arrays":   {value: sharedArrays(12)},
@@ -583,13 +582,16 @@ func TestNonContentFieldsMatchMain(t *testing.T) {
 		"nils":                {value: map[string]any{"p": (*BudgetEmbedded)(nil), "m": map[string]any(nil), "s": []any(nil), "e": []any{}, "i": any(nil)}},
 		"cycle":               {value: cycle},
 		"deeper than cap":     {value: deep},
-		"byte array":          {value: map[string]any{"b": [4]byte{1, 2, 3, 4}}, lossy: true},
+		"byte array":          {value: map[string]any{"b": [4]byte{1, 2, 3, 4}}},
 		"byte slice":          {value: map[string]any{"b": []byte{1, 2, 3}}},
-		"raw message":         {value: map[string]any{"r": json.RawMessage(`{"b": 1.0, "a": [1e2]}`)}, lossy: true},
-		"nan":                 {value: map[string]any{"n": math.NaN()}, lossy: true},
-		"func":                {value: map[string]any{"f": func() {}, "ok": 1}, lossy: true},
-		"bool keys":           {value: map[bool]int{true: 1}, lossy: true},
-		"complex":             {value: []any{complex(1, 2)}, lossy: true},
+		"raw message":         {value: map[string]any{"r": json.RawMessage(`{"b": 1.0, "a": [1e2]}`)}},
+		"nan":                 {value: map[string]any{"n": math.NaN()}},
+		"func":                {value: map[string]any{"f": func() {}, "ok": 1}},
+		"bool keys":           {value: map[bool]int{true: 1}},
+		"complex":             {value: []any{complex(1, 2)}},
+		"nested rejects":      {value: map[string]any{"ok": []any{1, "a"}, "bad": map[string]any{"c": make(chan int)}}},
+		"byte array pointer":  {value: map[string]any{"a": &[3]byte{7, 8, 9}}},
+		"nil bool-key map":    {value: map[string]any{"m": map[bool]int(nil)}},
 		"number past float64": {value: map[string]any{"n": json.Number("1e400"), "ok": true, "list": []any{json.Number("-1e999"), 1}}},
 	}
 	defer func(saved int) { maxWholeValues = saved }(maxWholeValues)
@@ -606,15 +608,12 @@ func TestNonContentFieldsMatchMain(t *testing.T) {
 					// The SDK's own holder is no rule seed: a freed one could match a later map.
 					holderKey, _ := serializerIdentity(reflect.ValueOf(holder))
 					delete(wantFields.memo, holderKey)
-					if limit == 0 && c.lossy {
-						t.Logf("linear size %d, main's %d (documented limit past the cap)", got.size, want.size)
-					} else {
-						if got.size != want.size || !same(got.sizes, want.sizes) {
-							t.Errorf("size=%d sizes=%v, main %d %v", got.size, got.sizes, want.size, want.sizes)
-						}
-						if !same(fields.sizes, wantFields.sizes) {
-							t.Errorf("field sizes=%v, main %v", fields.sizes, wantFields.sizes)
-						}
+					// Past the cap (limit 0) the linear sizes must still be main's exact encodings.
+					if got.size != want.size {
+						t.Errorf("size=%d, main %d", got.size, want.size)
+					}
+					if fields.size != wantFields.size || !same(fields.sizes, wantFields.sizes) {
+						t.Errorf("field sizes=%d %v, main %d %v", fields.size, fields.sizes, wantFields.size, wantFields.sizes)
 					}
 					if !sameMemo(got.memo, want.memo) || !sameMemo(fields.memo, wantFields.memo) {
 						t.Error("rule seeds differ from main's")
@@ -845,8 +844,9 @@ func TestBytesCountTheirElementsForTheWholeValueCap(t *testing.T) {
 	}
 }
 
-// The root and each of its fields share one allowance of whole-value encoding per report.
-func TestReportSizesShareOneAllowance(t *testing.T) {
+// A report sizes its root, and only a tool call's holder sizes its fields, each within its own
+// allowance: many references to a large shared child cost one bounded pass.
+func TestReportSizesStayBounded(t *testing.T) {
 	smallBudget(t)
 	setupAI(t, WithEmitSpans(true))
 	shared := sharedMaps(12)
@@ -855,8 +855,8 @@ func TestReportSizesShareOneAllowance(t *testing.T) {
 		result[fmt.Sprint(n)] = shared
 	}
 	bounded(t, func() {
-		if r := captureValue(result); r.size <= 0 || r.sizes["0"] <= 0 || r.sizes["0"] != r.sizes["999"] {
-			t.Fatalf("size=%d sizes 0=%d 999=%d", r.size, r.sizes["0"], r.sizes["999"])
+		if r := captureValue(result); r.size <= 0 || len(r.sizes) != 0 {
+			t.Fatalf("size=%d sizes=%d", r.size, len(r.sizes))
 		}
 	})
 }
@@ -1188,4 +1188,40 @@ func TestSharedBytesAreReadOnce(t *testing.T) {
 			t.Error("view lost the list")
 		}
 	})
+}
+
+// Past the cap a report's sizes are main's on every run: each measured value has its own
+// allowance, so map order never decides which one is encoded, and the linear sizes match main's
+// encoding (here a byte array, which encodes as numbers).
+func TestOverCapSizesAreMainsEveryTime(t *testing.T) {
+	setupAI(t, WithEmitSpans(true))
+	var big [1_700_000]byte
+	for range 16 {
+		r := captureValueFields(map[string]any{"args": big, "result": big})
+		if r.sizes["args"] != 3_400_001 || r.sizes["result"] != 3_400_001 {
+			t.Fatalf("sizes=%v, main's are 3400001", r.sizes)
+		}
+	}
+	// Past the cap altogether, still main's size.
+	defer func(saved int) { maxWholeValues = saved }(maxWholeValues)
+	maxWholeValues = 0
+	if r := captureValueFields(map[string]any{"args": big, "result": &big}); r.sizes["result"] != 3_400_001 {
+		t.Fatalf("linear size=%d", r.sizes["result"])
+	}
+}
+
+type markedByte uint8
+
+func (markedByte) MarshalJSON() ([]byte, error) { return []byte(`"b"`), nil }
+
+// The one value the linear sizer cannot match: bytes whose element type has its own marshaler,
+// which main's encoding runs per element. It keeps main's encoding past the cap.
+func TestBytesWithAnElementMarshalerKeepMainsEncoding(t *testing.T) {
+	smallBudget(t)
+	setupAI(t, WithEmitSpans(true))
+	result := make([]markedByte, maxWholeValues+10)
+	r := captureValueFields(map[string]any{"args": map[string]any{}, "result": result})
+	if want := captureSize(result); r.sizes["result"] != want || want <= 0 {
+		t.Fatalf("size=%d, main %d", r.sizes["result"], want)
+	}
 }

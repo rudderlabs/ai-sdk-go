@@ -279,6 +279,11 @@ type walk struct {
 	// visits counts the values an unbudgeted walk reached and memoHits the shared ones it reused:
 	// with none reused, visits bound every count of the resolved tree.
 	visits, memoHits int
+	// rejected reports to the parent that a value was left out because encoding/json rejects it,
+	// so the original value's encoding fails. mainOnly marks a value only the original encoding can
+	// size: bytes whose elements have their own marshaler, or a value resolve left out that the
+	// running encoding/json still writes.
+	rejected, mainOnly bool
 	// decoded is > 0 inside JSON the SDK decoded (serializer output, raw JSON): fresh objects no
 	// app value is, so they are never memoised as seeds, where a freed one could match a later map.
 	decoded int
@@ -297,6 +302,8 @@ type layout struct {
 	skips     []int
 	orderOnly bool // a struct's static field order: names it lacks were never values
 	index     map[string]int
+	rejected  bool     // it held a value encoding/json rejects: the original encoding fails
+	refused   []string // the entries whose own value encoding/json rejects
 }
 
 // fieldOrder is a struct type's JSON field names in declaration order, shared by every value of
@@ -748,6 +755,7 @@ func captureResolvedWith(v any, fields bool, consume func(any), seeds []captureS
 	// Whole, as on main: sizes, status and rule seeds read all of it. The walk is memoised, so
 	// linear in distinct containers; only the content copy below is budgeted.
 	resolved, w := resolveCapture(v, seeds, false, false)
+	refused := w.rejected // the value itself is one encoding/json rejects
 	if consume != nil {
 		consume(resolved)
 	}
@@ -758,33 +766,34 @@ func captureResolvedWith(v any, fields bool, consume func(any), seeds []captureS
 			delete(w.memo, key)
 		}
 	}
-	z := wholeSizes{}
-	if w.memoHits == 0 {
-		// Nothing was shared, so the walk's visits bound every count: when the root and each of
-		// the fields sized below fit together, the sizes are main's encodings without counting.
-		parts := 1
-		if m, ok := v.(map[string]any); ok && !w.usedSerializer && !w.incomplete {
-			parts += len(m)
-		} else if m, ok := resolved.(map[string]any); ok && (w.usedSerializer || w.incomplete) {
-			parts += len(m)
-		}
-		z.fits = w.visits+1 <= maxWholeValues/parts
-	}
+	// Nothing was shared, so the walk's visits bound every count: when they fit, the sizes are
+	// main's encodings without counting.
+	z := wholeSizes{layouts: w.layouts, force: w.mainOnly, fits: w.memoHits == 0 && w.visits+1 <= maxWholeValues}
 	sizes := map[string]int{}
 	var size int
 	if !w.usedSerializer && !w.incomplete {
 		// The complete walk proved that no serializer can run. Measure the base JSON encoding,
 		// preserving float32 precision, struct tags and encoding failures without another app call.
 		size = z.original(v, resolved)
-		if m, ok := v.(map[string]any); ok {
+		if refused {
+			size = -1
+		}
+		if m, ok := v.(map[string]any); ok && fields {
 			r, _ := resolved.(map[string]any)
+			var lay *layout
+			if r != nil {
+				lay = w.layouts[reflect.ValueOf(r).UnsafePointer()]
+			}
 			for k, value := range m {
 				sizes[k] = z.original(value, r[k])
+				if lay != nil && slices.Contains(lay.refused, k) {
+					sizes[k] = -1
+				}
 			}
 		}
 	} else {
 		size = z.resolved(v, resolved)
-		if m, ok := resolved.(map[string]any); ok {
+		if m, ok := resolved.(map[string]any); ok && fields {
 			original, _ := v.(map[string]any)
 			for k, value := range m {
 				sizes[k] = z.resolved(original[k], value)
@@ -813,21 +822,24 @@ func captureResolvedWith(v any, fields bool, consume func(any), seeds []captureS
 	return captureReport{value: out, whole: whole, size: size, sizes: sizes, memo: memo, layouts: shared.copiedLayouts}
 }
 
-// wholeSizes measures sizes as main did, by encoding, while the values encoded for one report stay
-// within maxWholeValues; past that, from the resolved tree with each shared container sized once.
+// wholeSizes measures sizes as main did, by encoding, while the measured value's JSON holds at most
+// maxWholeValues values; past that, from the resolved tree with each shared container sized once,
+// to the same bytes main's encoding has. Each measured value has its own allowance, so a report
+// encodes at most its root and two fields' worth.
 type wholeSizes struct {
-	fits   bool // proven within the allowance without counting
-	counts map[visit]int
-	sized  map[visit]int
-	spent  int // values encoded so far, shared by the report's root and its fields
+	fits    bool // proven within the allowance without counting
+	force   bool // bytes encoded by an element's marshaler: only the original encoding sizes them
+	layouts map[unsafe.Pointer]*layout
+	counts  map[visit]int
+	sized   [2]map[visit]int // by path: resolved, original
 }
 
 // original is main's size of a value no serializer reached: its own encoding.
 func (z *wholeSizes) original(original, resolved any) int {
-	if _, text := original.(string); text || z.within(resolved) {
+	if _, text := original.(string); text || z.force || z.within(resolved) {
 		return captureSize(original)
 	}
-	return z.size(resolved)
+	return z.size(resolved, true)
 }
 
 // resolved is base's encoded size: serializer output counts as the bytes encoding/json wrote for
@@ -842,7 +854,7 @@ func (z *wholeSizes) resolved(original, resolved any) int {
 		}
 		return -1
 	}
-	return z.size(resolved)
+	return z.size(resolved, false)
 }
 
 func (z *wholeSizes) within(resolved any) bool {
@@ -852,11 +864,7 @@ func (z *wholeSizes) within(resolved any) bool {
 	if z.counts == nil {
 		z.counts = map[visit]int{}
 	}
-	if n := z.count(resolved); n <= maxWholeValues-z.spent {
-		z.spent += n
-		return true
-	}
-	return false
+	return z.count(resolved) <= maxWholeValues
 }
 
 // count is the values of a resolved tree's JSON, a shared container counted at each place,
@@ -865,7 +873,11 @@ func (z *wholeSizes) count(v any) int {
 	switch x := v.(type) {
 	case serialized:
 		return max(1, len(x.raw)) // encoding writes every raw byte, even past the depth its copy keeps
+	case rawJSON:
+		return max(1, x.size)
 	case []byte:
+		return max(1, len(x))
+	case byteArray:
 		return max(1, len(x)) // a [N]byte encodes as N numbers
 	case map[string]any:
 		key, ok := treeIdentity(x)
@@ -897,20 +909,38 @@ func (z *wholeSizes) count(v any) int {
 	return 1
 }
 
-// size is len(compactJSON(v)) of a resolved tree, -1 when encoding/json fails, sizing each
-// distinct container once. Leaves and keys are encoded by encoding/json itself.
-func (z *wholeSizes) size(v any) int {
-	if z.sized == nil {
-		z.sized = map[visit]int{}
-	}
-	n, ok := z.measure(v)
+// size is the encoded size of a resolved tree, -1 when encoding/json fails, sizing each distinct
+// container once: the resolved tree's own encoding, or with original the original value's, which
+// the tree keeps what it needs for (byte arrays, raw JSON, values encoding/json rejects). Leaves
+// and keys are encoded by encoding/json itself.
+func (z *wholeSizes) size(v any, original bool) int {
+	n, ok := z.measure(v, original)
 	if !ok {
 		return -1
 	}
 	return n
 }
 
-func (z *wholeSizes) measure(v any) (int, bool) {
+func (z *wholeSizes) measure(v any, original bool) (int, bool) {
+	path := 0
+	if original {
+		path = 1
+	}
+	if z.sized[path] == nil {
+		z.sized[path] = map[visit]int{}
+	}
+	sized := z.sized[path]
+	remember := func(key visit, shared bool, n int) (int, bool) {
+		if shared {
+			sized[key] = n
+		}
+		return n, n >= 0
+	}
+	// rejected is whether the original encoding fails at this container.
+	rejected := func(x any) bool {
+		lay := z.layouts[reflect.ValueOf(x).UnsafePointer()]
+		return original && lay != nil && lay.rejected
+	}
 	var key visit
 	var shared bool
 	switch x := v.(type) {
@@ -919,67 +949,89 @@ func (z *wholeSizes) measure(v any) (int, bool) {
 			return len("null"), true
 		}
 		if key, shared = treeIdentity(x); shared {
-			if n, seen := z.sized[key]; seen {
+			if n, seen := sized[key]; seen {
 				return n, n >= 0
 			}
+		}
+		if rejected(x) {
+			return remember(key, shared, -1)
 		}
 		n := len("{}")
 		for k, e := range x {
 			b, err := compactJSON(k)
-			m, ok := z.measure(e)
+			m, ok := z.measure(e, original)
 			if err != nil || !ok {
-				return z.remember(key, shared, -1)
+				return remember(key, shared, -1)
 			}
 			n = addSize(n, len(b)+len(":")+m)
 		}
 		if len(x) > 1 {
 			n = addSize(n, len(x)-1) // commas
 		}
-		return z.remember(key, shared, n)
+		return remember(key, shared, n)
 	case serialized:
 		return len(x.raw), true // encoding/json writes the compact bytes it produced, as they are
+	case rawJSON:
+		if original {
+			return x.size, true // encoding/json writes the raw message compacted
+		}
+		return z.measure(x.value, false)
+	case byteArray:
+		if key, shared = treeIdentity(x); shared {
+			if n, seen := sized[key]; seen {
+				return n, n >= 0
+			}
+		}
+		if !original {
+			b, err := compactJSON(x)
+			if err != nil {
+				return remember(key, shared, -1)
+			}
+			return remember(key, shared, len(b))
+		}
+		n := len("[]") + max(len(x)-1, 0) // an array of numbers
+		for _, c := range x {
+			n += len(strconv.Itoa(int(c)))
+		}
+		return remember(key, shared, n)
 	case []byte:
 		if key, shared = treeIdentity(x); shared {
-			if n, seen := z.sized[key]; seen {
+			if n, seen := sized[key]; seen {
 				return n, n >= 0
 			}
 		}
 		b, err := compactJSON(x)
 		if err != nil {
-			return z.remember(key, shared, -1)
+			return remember(key, shared, -1)
 		}
-		return z.remember(key, shared, len(b))
+		return remember(key, shared, len(b))
 	case []any:
 		if x == nil {
 			return len("null"), true
 		}
 		if key, shared = treeIdentity(x); shared {
-			if n, seen := z.sized[key]; seen {
+			if n, seen := sized[key]; seen {
 				return n, n >= 0
 			}
 		}
+		if cap(x) > 0 && rejected(x) {
+			return remember(key, shared, -1)
+		}
 		n := len("[]")
 		for _, e := range x {
-			m, ok := z.measure(e)
+			m, ok := z.measure(e, original)
 			if !ok {
-				return z.remember(key, shared, -1)
+				return remember(key, shared, -1)
 			}
 			n = addSize(n, m)
 		}
 		if len(x) > 1 {
 			n = addSize(n, len(x)-1)
 		}
-		return z.remember(key, shared, n)
+		return remember(key, shared, n)
 	}
 	b, err := compactJSON(v)
 	return len(b), err == nil
-}
-
-func (z *wholeSizes) remember(key visit, shared bool, n int) (int, bool) {
-	if shared {
-		z.sized[key] = n
-	}
-	return n, n >= 0
 }
 
 // resolvedObject is the resolved value as main read an MCP result, json.Unmarshal of its
@@ -1008,6 +1060,16 @@ func (j jsonViews) view(v any) (any, bool) {
 	switch x := v.(type) {
 	case serialized:
 		return j.container(x.raw, func() (any, bool) { return decodeJSON(x.raw) })
+	case rawJSON:
+		return j.view(x.value)
+	case byteArray:
+		return j.container(x, func() (any, bool) {
+			b, err := compactJSON(x)
+			if err != nil {
+				return nil, false
+			}
+			return decodeJSON(b)
+		})
 	case []byte:
 		return j.container(x, func() (any, bool) {
 			b, err := compactJSON(x)
@@ -1116,6 +1178,22 @@ type serialized struct {
 func (s serialized) MarshalJSON() ([]byte, error) { return s.raw, nil }
 
 var serializedType = reflect.TypeFor[serialized]()
+
+// byteArray is a [N]byte inside a resolved tree. It encodes as base64 like the []byte main's
+// resolved tree held, while the original value's encoding, a JSON array of numbers, is what sizes
+// read on the original path.
+type byteArray []byte
+
+// rawJSON is a json.RawMessage inside a resolved tree: its decoded value, which encodes as main's
+// resolved tree did, and the compact size the original value's encoding has.
+type rawJSON struct {
+	value any
+	size  int
+}
+
+func (r rawJSON) MarshalJSON() ([]byte, error) { return compactJSON(r.value) }
+
+var rawJSONType = reflect.TypeFor[rawJSON]()
 
 func captureSize(v any) int {
 	if text, ok := v.(string); ok {
@@ -1433,6 +1511,7 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		return nil, true
 	}
 	w.omitted = false
+	w.rejected = false
 	if w.serializers && w.decoded == 0 {
 		if key, stable := serializerIdentity(rv); stable {
 			if value, seen := w.memo[key]; seen {
@@ -1444,6 +1523,9 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 	t := rv.Type()
 	if t == serializedType {
 		return w.strip(rv.Interface().(serialized).value)
+	}
+	if t == rawJSONType {
+		return w.strip(rv.Interface().(rawJSON).value)
 	}
 	if w.serializers {
 		if t == reflect.TypeFor[time.Time]() || t == reflect.TypeFor[*time.Time]() {
@@ -1461,11 +1543,19 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 	if t == rawMessageType {
 		var decoded any
 		if json.Unmarshal(rv.Bytes(), &decoded) != nil {
+			w.rejected = true
 			return nil, false
 		}
 		w.decoded++
-		defer func() { w.decoded-- }()
-		return w.strip(decoded)
+		out, keep := w.strip(decoded)
+		w.decoded--
+		if !w.resolve {
+			return out, keep
+		}
+		var compact bytes.Buffer
+		_ = json.Compact(&compact, rv.Bytes())
+		w.visits += compact.Len()
+		return rawJSON{out, compact.Len()}, keep
 	}
 	if w.serializers {
 		if out, custom := w.custom(rv); custom {
@@ -1528,13 +1618,21 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		if (w.resolve || w.preserve) && !math.IsNaN(f) && !math.IsInf(f, 0) {
 			return rv.Interface(), true
 		}
-		return f, !w.legacy || (!math.IsNaN(f) && !math.IsInf(f, 0))
+		keep := !w.legacy || (!math.IsNaN(f) && !math.IsInf(f, 0))
+		w.rejected = !keep
+		return f, keep
 	case reflect.Slice, reflect.Array:
 		if t.Elem().Kind() == reflect.Uint8 {
 			if w.resolve {
 				w.visits += rv.Len() // a [N]byte encodes as N numbers
+				if p := reflect.PointerTo(t.Elem()); p.Implements(marshalerType) || p.Implements(textType) {
+					w.mainOnly = true // the original encoding runs each element's marshaler
+				}
 				b := make([]byte, rv.Len())
 				reflect.Copy(reflect.ValueOf(b), rv)
+				if rv.Kind() == reflect.Array {
+					return byteArray(b), true
+				}
 				return b, true
 			}
 			return nil, false
@@ -1542,9 +1640,10 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		if rv.Kind() == reflect.Slice && rv.IsNil() {
 			return nil, true
 		}
-		var skips []int // resolve, or a report's copy: where items were left out
-		var lay *layout // a copy: where resolve left items out, still counted here
-		var src *layout // a report's copy: where resolve left items out, carried to the copy
+		rejected := false // resolve: an item encoding/json rejects
+		var skips []int   // resolve, or a report's copy: where items were left out
+		var lay *layout   // a copy: where resolve left items out, still counted here
+		var src *layout   // a report's copy: where resolve left items out, carried to the copy
 		if !w.resolve && rv.Kind() == reflect.Slice && rv.Cap() > 0 {
 			if w.layoutsOn {
 				src = w.layouts[rv.UnsafePointer()]
@@ -1580,6 +1679,7 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 				continue
 			}
 			e, ok := w.typed(rv.Index(n))
+			rejected = rejected || w.rejected
 			if !ok && !w.omitted && !w.legacy {
 				list = append(list, nil)
 			} else if ok && !w.isBytes(e) {
@@ -1588,15 +1688,31 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 				skips = append(skips, len(list))
 			}
 		}
-		if len(skips) > 0 && cap(list) > 0 && w.layoutsOn {
-			w.keepLayout(list, &layout{skips: skips})
+		w.rejected = false
+		if (len(skips) > 0 || rejected && w.resolve) && cap(list) > 0 && w.layoutsOn {
+			w.keepLayout(list, &layout{skips: skips, rejected: rejected && w.resolve})
 		}
 		return list, true
 	case reflect.Map:
+		rejected := false
+		if !legacyValidMapKey(t.Key()) && w.resolve {
+			// A key type encoding/json may refuse: ask it, with the map's first key alone.
+			probe := reflect.Zero(t)
+			if !rv.IsNil() {
+				probe = reflect.MakeMapWithSize(t, 1)
+				if it := rv.MapRange(); it.Next() {
+					probe.SetMapIndex(it.Key(), reflect.Zero(t.Elem()))
+				}
+			}
+			w.refuse(probe)
+			rejected, w.rejected = w.rejected, false
+		}
 		if w.legacy && !legacyValidMapKey(t.Key()) {
+			w.rejected = rejected
 			return nil, false
 		}
 		if rv.IsNil() {
+			w.rejected = rejected
 			return nil, true
 		}
 		m := make(map[string]any, w.capacity(rv.Len()))
@@ -1667,6 +1783,7 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		cuts := w.cuts
 		visited := 0 // entries reached, a prefix of entries
 		omitted, lead := false, dropped
+		var refused []string
 		// Entries whose keys are left out still count; with no place in the order they count first.
 		for ; dropped > 0; dropped-- {
 			if !w.take() {
@@ -1692,13 +1809,18 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 			} else {
 				omitted = true
 			}
+			if w.rejected && w.resolve {
+				refused = append(refused, entry.name)
+			}
+			rejected = rejected || w.rejected
 		}
-		if w.resolve && w.layoutsOn && (omitted || lead > 0) {
+		w.rejected = false
+		if w.resolve && w.layoutsOn && (omitted || lead > 0 || rejected) {
 			names := make([]string, visited)
 			for n := range names {
 				names[n] = entries[n].name
 			}
-			w.setLayout(m, &layout{names: names, lead: lead})
+			w.setLayout(m, &layout{names: names, lead: lead, rejected: rejected, refused: refused})
 		}
 		if w.cuts != cuts && (!w.fields || w.depth != 1) { // the fields root only holds captured values
 			media, blob := false, false
@@ -1739,13 +1861,13 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 	case reflect.Struct:
 		m := map[string]any{}
 		cuts := w.cuts
-		names, omitted := w.structFields(rv, m)
+		names, omitted, rejected := w.structFields(rv, m)
 		if w.cuts != cuts {
 			media, blob := structMarkers(rv)
 			w.cutPayload(m, media, blob)
 		}
 		if w.resolve && w.layoutsOn && omitted {
-			w.setLayout(m, &layout{names: names})
+			w.setLayout(m, &layout{names: names, rejected: rejected})
 		} else if w.resolve && w.layoutsOn && len(m) > 1 {
 			w.setLayout(m, structOrder(rv.Type()))
 		}
@@ -1762,12 +1884,30 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		return stripMap(m), true
 	}
 	// Channels, funcs, complex numbers, unsafe pointers: json cannot encode them either.
+	w.refuse(rv)
 	return nil, false
+}
+
+// refuse records how the original encoding treats a value resolve leaves out, by asking the
+// running encoding/json: rejected when it fails there, else only that encoding can size it.
+func (w *walk) refuse(rv reflect.Value) {
+	if !w.resolve {
+		return
+	}
+	if !rv.CanInterface() {
+		w.rejected = true
+		return
+	}
+	if _, err := compactJSON(rv.Interface()); err != nil {
+		w.rejected = true
+	} else {
+		w.mainOnly = true
+	}
 }
 
 // structFields follows encoding/json selection, promotion, conflicts and omission rules. It
 // returns the names of the fields it visited, in field order, and whether it left any out.
-func (w *walk) structFields(rv reflect.Value, m map[string]any) (names []string, omitted bool) {
+func (w *walk) structFields(rv reflect.Value, m map[string]any) (names []string, omitted, rejected bool) {
 	fields := cachedJSONFields(rv.Type())
 	var at [16]int
 	visited := at[:0]
@@ -1789,6 +1929,8 @@ func (w *walk) structFields(rv reflect.Value, m map[string]any) (names []string,
 		}
 		visited = append(visited, i)
 		e, ok := w.typed(fv)
+		rejected = rejected || w.rejected
+		w.rejected = false
 		if !ok || w.isBytes(e) {
 			omitted = true
 			continue
@@ -1802,7 +1944,7 @@ func (w *walk) structFields(rv reflect.Value, m map[string]any) (names []string,
 		}
 		m[f.name] = e
 	}
-	return names, omitted
+	return names, omitted, rejected
 }
 
 // countLeftOut is the layout of a resolved container whose left-out values this copy still has to
@@ -2185,6 +2327,10 @@ func typeText(v reflect.Value) (text string, known bool) {
 		}
 		if v.Type() == serializedType {
 			v = reflect.ValueOf(v.Interface().(serialized).value)
+			continue
+		}
+		if v.Type() == rawJSONType {
+			v = reflect.ValueOf(v.Interface().(rawJSON).value)
 			continue
 		}
 		if _, custom := customTarget(v); custom {
