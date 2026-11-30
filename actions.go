@@ -83,6 +83,7 @@ func TrackAction(ctx context.Context, o TrackActionOptions) {
 					delete(details, k)
 				}
 			}
+			details = appValueMapFrom(details, o.ActionDetails)
 			if text, ok := details["feedback_text"].(string); ok {
 				if masked, ok := redactText(text); ok {
 					details["feedback_text"] = masked

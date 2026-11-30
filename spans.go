@@ -222,7 +222,7 @@ func newSDKSpan(ctx context.Context, i *Interaction, started time.Time, captured
 		s.userID, s.anonymousID = id.userID, id.anonymousID
 		if cv != nil {
 			s.conversationID = cv.conversationID
-			msgContext = withSessionID(cv.appContext(), id.sessionID)
+			msgContext = appValueMapRoots(withSessionID(cv.appContext(), id.sessionID), cv.appRoots())
 			if cv.analytics != nil {
 				s.client = cv.analytics
 			}

@@ -566,7 +566,7 @@ func restoredFill(saved map[string]any) map[string]any {
 	if len(saved) == 0 {
 		return nil
 	}
-	out, _ := deepCopyJSON(saved).(map[string]any)
+	out, _ := deepCopyJSON(appValueMap(saved)).(map[string]any)
 	for _, key := range sdkContextKeys {
 		delete(out, key)
 	}
@@ -581,8 +581,10 @@ func fillContext(own, fill map[string]any) map[string]any {
 	if len(fill) == 0 {
 		return own
 	}
-	out := make(map[string]any, len(own)+len(fill))
-	maps.Copy(out, fill)
+	out := maps.Clone(fill)
+	for k := range own {
+		delete(out, k)
+	}
 	maps.Copy(out, own)
 	return out
 }
@@ -591,17 +593,28 @@ func fillContext(own, fill map[string]any) map[string]any {
 // snapshot's, then the session. Without a snapshot context it is the one built at start.
 func (i *Interaction) messageContext() map[string]any {
 	if len(i.ctxFill) == 0 {
-		return i.msgContext
+		return appValueMapRoots(i.msgContext, i.ctxRoots)
 	}
-	return withSessionID(fillContext(i.ctxOwn, i.ctxFill), i.sessionID)
+	roots := contextRoots(i.ctxFill, i.ctxFill, nil)
+	for k, root := range contextRoots(i.ctxOwn, i.ctxOwn, i.ctxRoots) {
+		roots[k] = root
+	}
+	return appValueMapRoots(withSessionID(fillContext(i.ctxOwn, i.ctxFill), i.sessionID), roots)
 }
 
 // snapshotContext is the message context in the JSON form events send it, without the cookie
 // session and the keys the SDK sets itself. It can run app MarshalJSON: never call it under i.mu.
 func (i *Interaction) snapshotContext() (form map[string]any, sessionHidden bool) {
+	raw := i.msgContext
+	if len(i.ctxFill) > 0 {
+		raw = fillContext(i.ctxOwn, i.ctxFill)
+	}
+	_, sessionSet := raw["sessionId"]
 	msgContext := i.messageContext()
+	_, sessionKept := msgContext["sessionId"]
+	sessionHidden = sessionSet && !sessionKept
 	if len(msgContext) == 0 {
-		return nil, false
+		return nil, sessionHidden
 	}
 	leave := i.enterCallback(false) // a serializer that pauses is refused, as during delivery
 	defer leave()
@@ -772,6 +785,8 @@ type Interaction struct {
 	capture           capture.Resolved
 	explicitAnalytics analytics.Client
 	msgContext        map[string]any
+	// ctxRoots keeps each supplying app root until the event walk.
+	ctxRoots appRoots
 	// ctxOwn is the restoring call's context (or the enclosing one), live; ctxFill the snapshot's
 	// own copy, which fills only its gaps. Both nil unless the snapshot carried a context.
 	ctxOwn, ctxFill map[string]any
@@ -1012,13 +1027,22 @@ func newInteraction(ctx context.Context, o InteractionOptions) *Interaction {
 		started = now.Add(-now.Sub(o.startedAt))
 	}
 	msgContext := o.Context
+	roots := contextRoots(msgContext, msgContext, nil)
 	if msgContext == nil {
-		msgContext = cv.appContext()
+		msgContext, roots = cv.appContext(), cv.appRoots()
 	}
 	var ctxOwn, ctxFill map[string]any
 	if resumed {
 		id.sessionID = snapshot.SessionID
-		if ctxFill = restoredFill(snapshot.Context); ctxFill != nil {
+		ctxFill = restoredFill(snapshot.Context)
+		if _, set := snapshot.Context["sessionId"]; set {
+			if _, kept := ctxFill["sessionId"]; !kept {
+				// A cut stored override still hides the cookie session, including when
+				// nothing else remains to fill or a later JSON restore loses the key.
+				id.sessionID = 0
+			}
+		}
+		if ctxFill != nil {
 			ctxOwn = msgContext
 			msgContext = fillContext(ctxOwn, ctxFill)
 		}
@@ -1060,6 +1084,7 @@ func newInteraction(ctx context.Context, o InteractionOptions) *Interaction {
 		explicitAnalytics: analyticsClient,
 		adapterAnalytics:  o.adapterAnalytics,
 		msgContext:        withSessionID(msgContext, id.sessionID),
+		ctxRoots:          roots,
 		ctxOwn:            ctxOwn,
 		ctxFill:           ctxFill,
 		started:           started,
@@ -1206,7 +1231,7 @@ func RunInteraction(ctx context.Context, o InteractionOptions, fn func(context.C
 		cv.identityFromCookies = Ptr(false)
 		// What an in-process run's scope holds: the app context (the snapshot's filling its gaps at
 		// every send), never the cookie session, which only helpers' own events add.
-		cv.contextFill, cv.sessionID = i.ctxFill, i.sessionID
+		cv.contextFill, cv.contextRoots, cv.sessionID = i.ctxFill, i.ctxRoots, i.sessionID
 		ctx = context.WithValue(ctx, keyValues, &cv)
 	} else if cv := valuesFrom(ctx); cv != nil && cv.sessionID != 0 {
 		// An enclosing restored run's session is not this run's, for its helpers either.
@@ -2340,7 +2365,7 @@ func customProperties(extra map[string]any, capture capture.Resolved, owned map[
 			props[k] = v
 		}
 	}
-	return props
+	return appValueMapFrom(props, extra)
 }
 
 var toolEventReserved = func() map[string]bool {
@@ -2627,10 +2652,10 @@ func (i *Interaction) unlockSpan(sendSpan func()) {
 			leave := i.enterCallback(false)
 			defer leave()
 			if e.pinned {
-				emitAIRates(e.client, e.event, i.userID, i.anonymousID, e.props, i.messageContext(), e.integration, e.at, e.rates)
+				emitPreparedAIRates(e.client, e.event, i.userID, i.anonymousID, e.props, i.messageContext(), e.integration, e.at, e.rates)
 				return
 			}
-			emitAI(e.client, e.event, i.userID, i.anonymousID, e.props, i.messageContext(), e.integration, e.at)
+			emitPreparedAI(e.client, e.event, i.userID, i.anonymousID, e.props, i.messageContext(), e.integration, e.at)
 		}()
 	}
 	if capped {

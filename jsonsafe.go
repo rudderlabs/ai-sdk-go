@@ -3,8 +3,12 @@ package rudderstackai
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"math"
+	"reflect"
 	"slices"
+
+	"github.com/rudderlabs/ai-sdk-go/internal/hook"
 )
 
 // jsonSafeMap returns a deep copy of m that the RudderStack client encodes without running any
@@ -87,4 +91,171 @@ func encodeNow(v any) (out any, ok bool) {
 		return nil, false
 	}
 	return json.RawMessage(b), true
+}
+
+func init() {
+	hook.Tracing.AppValueMap = appValueMapFrom
+}
+
+// appValueMap keeps the source root on the path before callers merge or filter its keys.
+// Containers are copied only on the path to a cut edge; callers that mutate must copy first.
+func appValueMap(m map[string]any) map[string]any {
+	return appValueMapFrom(m, m)
+}
+
+func appValueMapFrom(m, root map[string]any) map[string]any {
+	if root == nil {
+		root = m
+	}
+	return appValueMapWalk(m, root, nil)
+}
+
+type appRoots map[string]map[string]any
+
+func contextRoots(m, root map[string]any, inherited appRoots) appRoots {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(appRoots, len(m))
+	for k := range m {
+		out[k] = root
+		if supplied := inherited[k]; supplied != nil {
+			out[k] = supplied
+		}
+	}
+	return out
+}
+
+func appValueMapRoots(m map[string]any, roots appRoots) map[string]any {
+	return appValueMapWalk(m, m, roots)
+}
+
+func appValueMapWalk(m, root map[string]any, roots appRoots) map[string]any {
+	if len(m) == 0 {
+		return m
+	}
+	var out map[string]any
+	var w *appWalk
+	for k, v := range m {
+		switch v.(type) {
+		case map[string]any, []any, []map[string]any, []string:
+		default:
+			continue
+		}
+		if w == nil {
+			w = &appWalk{walk: walk{path: map[visit]bool{}}, clean: map[appVisit]bool{}}
+		}
+		source := roots[k]
+		if source == nil {
+			source = root
+		}
+		key, _ := w.enter(reflect.ValueOf(source))
+		w.root = key
+		if c, keep, changed := w.appValue(v); changed {
+			if out == nil {
+				out = maps.Clone(m)
+			}
+			if keep {
+				out[k] = c
+			} else {
+				delete(out, k)
+			}
+		}
+		w.leave(key)
+	}
+	if out == nil {
+		return m
+	}
+	return out
+}
+
+// Only fully traversed, unchanged subtrees are memoized, within this invocation.
+// Root and depth keep supplying-root provenance and the depth limit in the cache key.
+// A clean subtree cannot reach another ancestor on its path without itself containing a cycle.
+type appVisit struct {
+	container visit
+	root      visit
+	depth     int
+}
+
+type appWalk struct {
+	walk
+	root  visit
+	clean map[appVisit]bool
+}
+
+// appValue reports whether an edge was cut in this subtree. Unchanged containers retain
+// their identity so the capture resolver can reuse a shared container's serializers.
+func (w *appWalk) appValue(v any) (value any, keep, changed bool) {
+	switch v.(type) {
+	case map[string]any, []any, []map[string]any, []string:
+	default:
+		return v, true, false
+	}
+	key, ok := w.enter(reflect.ValueOf(v))
+	if !ok {
+		return nil, false, true
+	}
+	defer w.leave(key)
+	memoKey := appVisit{key, w.root, w.depth}
+	if w.clean[memoKey] {
+		return v, true, false
+	}
+	defer func() {
+		if !changed && key.ptr != 0 {
+			w.clean[memoKey] = true
+		}
+	}()
+	switch x := v.(type) {
+	case map[string]any:
+		var out map[string]any
+		for k, e := range x {
+			c, keep, changed := w.appValue(e)
+			if !changed {
+				continue
+			}
+			if out == nil {
+				out = maps.Clone(x)
+			}
+			if keep {
+				out[k] = c
+			} else {
+				delete(out, k)
+			}
+		}
+		if out != nil {
+			return out, true, true
+		}
+	case []any:
+		var out []any
+		for n, e := range x {
+			c, keep, changed := w.appValue(e)
+			if changed && out == nil {
+				out = make([]any, n, len(x))
+				copy(out, x[:n])
+			}
+			if out != nil && keep {
+				out = append(out, c)
+			}
+		}
+		if out != nil {
+			return out, true, true
+		}
+	case []map[string]any:
+		var out []map[string]any
+		for n, e := range x {
+			c, keep, changed := w.appValue(e)
+			if changed && out == nil {
+				out = make([]map[string]any, n, len(x))
+				copy(out, x[:n])
+			}
+			if out != nil && keep {
+				out = append(out, c.(map[string]any))
+			}
+		}
+		if out != nil {
+			return out, true, true
+		}
+	}
+	return v, true, false
 }

@@ -48,6 +48,7 @@ type contextValues struct {
 	// only the keys context does not set (at every send), and its cookie session, which only
 	// events sent from this scope add.
 	contextFill         map[string]any
+	contextRoots        appRoots
 	sessionID           int64
 	cookies             map[string]string
 	identityFromCookies *bool
@@ -70,6 +71,20 @@ func (cv *contextValues) appContext() map[string]any {
 		return nil
 	}
 	return fillContext(cv.context, cv.contextFill)
+}
+
+func (cv *contextValues) appRoots() appRoots {
+	if cv == nil {
+		return nil
+	}
+	if len(cv.contextFill) == 0 {
+		return contextRoots(cv.context, cv.context, cv.contextRoots)
+	}
+	out := contextRoots(cv.contextFill, cv.contextFill, nil)
+	for k, root := range contextRoots(cv.context, cv.context, cv.contextRoots) {
+		out[k] = root
+	}
+	return out
 }
 
 func valuesFrom(ctx context.Context) *contextValues {
@@ -112,7 +127,7 @@ func WithValues(ctx context.Context, v ContextValues) context.Context {
 		merged.analytics = v.Analytics
 	}
 	if v.Context != nil {
-		merged.context, merged.contextFill = v.Context, nil // a new context replaces the enclosing one
+		merged.context, merged.contextFill, merged.contextRoots = v.Context, nil, nil // a new context replaces the enclosing one
 	}
 	if cookies != nil {
 		merged.cookies = cookies
