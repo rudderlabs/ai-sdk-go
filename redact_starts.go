@@ -64,7 +64,7 @@ func (s starter) possible(set asciiSet) bool {
 // for the next match, all the starts it tries together, as it bounded one scan. The error names
 // the limit only: regexp2's own quotes the whole text, and it goes to the app's onError.
 func eachMatch(r *redactRule, re *regexp2.Regexp, chars []rune, fn func(*regexp2.Match)) error {
-	searching, tried := time.Now(), 0
+	searching := time.Now()
 	for at := 0; ; {
 		p := r.starts.next(chars, at)
 		if p < 0 {
@@ -75,8 +75,7 @@ func eachMatch(r *redactRule, re *regexp2.Regexp, chars []rune, fn func(*regexp2
 			return fmt.Errorf("match timeout after %v", re.MatchTimeout)
 		}
 		if m == nil {
-			// Reading the clock costs about as much as a quick try, so check every 16th.
-			if tried++; tried%16 == 0 && time.Since(searching) > re.MatchTimeout {
+			if time.Since(searching) > re.MatchTimeout {
 				return fmt.Errorf("match timeout after %v", re.MatchTimeout)
 			}
 			at = p + 1
@@ -84,7 +83,7 @@ func eachMatch(r *redactRule, re *regexp2.Regexp, chars []rune, fn func(*regexp2
 		}
 		fn(m)
 		at = max(m.Index+m.Length, p+1)
-		searching, tried = time.Now(), 0
+		searching = time.Now()
 	}
 }
 
