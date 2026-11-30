@@ -217,7 +217,7 @@ func TestSharedGraphsFinishWithinBounds(t *testing.T) {
 					if n := nodeCount(captureAttributes(map[string]any{"a": graph})["a"]); n != maxWalkNodes {
 						t.Errorf("span attribute kept %d values", n)
 					}
-					if n := nodeCount(captureMessageContext(map[string]any{"a": graph})); n != maxWalkNodes {
+					if n := nodeCount(captureContent(map[string]any{"a": graph})); n != maxWalkNodes {
 						t.Errorf("span context kept %d values", n)
 					}
 					// The app context itself reaches product events through jsonSafe, as before: not captured content.
@@ -432,27 +432,15 @@ func TestSliceCaptureAllocatesWithinTheBudget(t *testing.T) {
 	}
 }
 
-func TestSessionIDSurvivesAnAppContextPastTheBudget(t *testing.T) {
+// Finish reasons, which the span summary reads, are captured whole, as on main and in the Node.js SDK.
+func TestFinishReasonsStayWhole(t *testing.T) {
 	setupAI(t, WithEmitSpans(true))
-	got := captureMessageContext(map[string]any{"a": filler(maxWalkNodes + 5), "sessionId": int64(7)})
-	if got["sessionId"] != int64(7) {
-		t.Fatalf("sessionId=%v", got["sessionId"])
-	}
-}
-
-func TestFlatFinishReasonsStayWhole(t *testing.T) {
-	setupAI(t, WithEmitSpans(true))
-	reasons := make([]string, maxWalkNodes+5)
-	for n := range reasons {
-		reasons[n] = "stop"
-	}
+	reasons := append([]any{"stop"}, filler(maxWalkNodes+5)...)
+	reasons = append(reasons, []byte("x"), map[string]any{"k": "v"}, "length")
 	got := captureAttributes(map[string]any{finishReasons: reasons, "other": reasons})
-	if len(got[finishReasons].([]any)) != len(reasons) || len(got["other"].([]any)) != maxWalkNodes-1 {
-		t.Fatalf("finish reasons %d, other %d", len(got[finishReasons].([]any)), len(got["other"].([]any)))
-	}
-	// A nested one is content like any attribute.
-	if n := nodeCount(captureAttributes(map[string]any{finishReasons: sharedArrays(40)})[finishReasons]); n != maxWalkNodes {
-		t.Fatalf("nested finish reasons kept %d", n)
+	kept := got[finishReasons].([]any)
+	if len(kept) != len(reasons)-1 || kept[len(kept)-1] != "length" || len(got["other"].([]any)) != maxWalkNodes-1 {
+		t.Fatalf("finish reasons %d, other %d", len(kept), len(got["other"].([]any)))
 	}
 }
 

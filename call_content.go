@@ -562,8 +562,8 @@ func captureProperties(p map[string]any, seeds ...captureSeed) map[string]any {
 	return out
 }
 
-// finishReasons is the span attribute the span summary reads: kept whole when it is a flat list,
-// as on main, since the summary is not content.
+// finishReasons is the span attribute the span summary reads. It is captured whole, as on main
+// and as the Node.js SDK's summary reads it, since the summary is not content.
 const finishReasons = "gen_ai.response.finish_reasons"
 
 // captureAttributes captures span attributes in one pass, each its own captured value with its
@@ -572,13 +572,6 @@ func captureAttributes(p map[string]any) map[string]any {
 	out := make(map[string]any, len(p))
 	var typed map[string]any
 	for k, value := range p {
-		if c := (&walk{}).contentWalk(); k == finishReasons && flatScalars(value) {
-			c.budget = false // no app code and no sharing: linear as it is
-			if v, keep := c.strip(value); keep {
-				out[k] = v
-			}
-			continue
-		}
 		switch value.(type) {
 		case nil, string, bool, int, int64, float64:
 			if v, keep := (&walk{}).contentWalk().strip(value); keep {
@@ -596,47 +589,14 @@ func captureAttributes(p map[string]any) map[string]any {
 		r, w := resolveCapture(typed, nil, true, true)
 		m, _ := r.(map[string]any)
 		for k, value := range m {
-			if v, keep := w.contentWalk().strip(value); keep {
+			c := w.contentWalk()
+			c.budget = k != finishReasons
+			if v, keep := c.strip(value); keep {
 				out[k] = v
 			}
 		}
 	}
 	return out
-}
-
-// flatScalars is whether v is a slice or array of scalars that no app code encodes.
-func flatScalars(v any) bool {
-	rv := reflect.ValueOf(v)
-	if !rv.IsValid() || (rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array) {
-		return false
-	}
-	if _, custom := customTarget(rv); custom || rv.Type().Elem().Kind() == reflect.Uint8 {
-		return false
-	}
-	for n := range rv.Len() {
-		item := rv.Index(n)
-		if _, custom := customTarget(item); custom {
-			return false
-		}
-		if item.Kind() == reflect.Interface {
-			if item.IsNil() {
-				continue
-			}
-			if item = item.Elem(); item.Type() == rawMessageType {
-				return false
-			}
-			if _, custom := customTarget(item); custom {
-				return false
-			}
-		}
-		switch item.Kind() {
-		case reflect.String, reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Float32, reflect.Float64:
-		default:
-			return false
-		}
-	}
-	return true
 }
 
 // captureContent is the detached snapshot of a report that needs no sizes and seeds no later
@@ -1484,6 +1444,7 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		for _, entry := range entries {
 			if w.fields && w.depth == 1 {
 				w.newRoot() // each value of the root is a captured value of its own
+				w.budget = entry.name != finishReasons
 			} else if !w.take() {
 				break
 			}
