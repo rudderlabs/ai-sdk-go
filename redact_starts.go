@@ -24,7 +24,7 @@ type starter struct {
 
 const anyDigit = "0123456789"
 
-func (s starter) withAny(any string) starter { s.any = any; return s }
+func (s starter) withAny(chars string) starter { s.any = chars; return s }
 
 // asciiSet records which ASCII characters a text has.
 type asciiSet [128]bool
@@ -156,7 +156,7 @@ func digitRunStarts(chars []rune, from int) int {
 // phoneStarts: a phone match begins with a digit, '+' or '(' after none of [A-Za-z0-9+].
 func phoneStarts(chars []rune, from int) int {
 	for p := from; p < len(chars); p++ {
-		if c := chars[p]; (isDigit(c) || c == '+' || c == '(') && (p == 0 || !(isAlnum(chars[p-1]) || chars[p-1] == '+')) {
+		if c := chars[p]; (isDigit(c) || c == '+' || c == '(') && (p == 0 || !isAlnum(chars[p-1]) && chars[p-1] != '+') {
 			return p
 		}
 	}
