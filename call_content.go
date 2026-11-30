@@ -276,6 +276,9 @@ type walk struct {
 	copies map[copyKey]copied
 	// The layouts of the copies a report keeps, for the captures its memo seeds.
 	copiedLayouts map[unsafe.Pointer]*layout
+	// visits counts the values an unbudgeted walk reached and memoHits the shared ones it reused:
+	// with none reused, visits bound every count of the resolved tree.
+	visits, memoHits int
 	// decoded is > 0 inside JSON the SDK decoded (serializer output, raw JSON): fresh objects no
 	// app value is, so they are never memoised as seeds, where a freed one could match a later map.
 	decoded int
@@ -360,6 +363,7 @@ type copyKey struct {
 // rest out like values past the depth cap.
 func (w *walk) take() bool {
 	if !w.budget {
+		w.visits++
 		return true
 	}
 	if w.nodes >= maxWalkNodes-1 {
@@ -448,6 +452,7 @@ func (w *walk) strip(v any) (out any, keep bool) {
 		return v, true
 	case []byte:
 		if w.resolve {
+			w.visits += len(x)
 			return append([]byte(nil), x...), true
 		}
 		return nil, false
@@ -754,6 +759,15 @@ func captureResolvedWith(v any, fields bool, consume func(any), seeds []captureS
 		}
 	}
 	z := wholeSizes{}
+	if w.memoHits == 0 {
+		// Nothing was shared, so the walk's visits bound every count: when the root and each of
+		// its fields fit together, the sizes are main's encodings without counting.
+		parts := 1
+		if m, ok := v.(map[string]any); ok {
+			parts += len(m)
+		}
+		z.fits = w.visits+1 <= maxWholeValues/parts
+	}
 	sizes := map[string]int{}
 	var size int
 	if !w.usedSerializer && !w.incomplete {
@@ -781,22 +795,28 @@ func captureResolvedWith(v any, fields bool, consume func(any), seeds []captureS
 	} else {
 		out, _ = w.contentWalk().strip(resolved)
 	}
-	// One pass copies each memoised container once per depth and reuses the copy where it appears,
-	// so the work is linear in distinct containers. The copies are whole: a later captured value
-	// that reuses one keeps its own budget.
-	shared := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true, copies: map[copyKey]copied{},
-		layouts: w.layouts, layoutsOn: true}
+	// The copies are whole: a later captured value that reuses one keeps its own budget. Where the
+	// value shares containers, one pass copies each once per depth and reuses the copy where it
+	// appears, so the work stays linear in distinct containers.
+	shared := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true, layouts: w.layouts, layoutsOn: true}
+	if w.memoHits > 0 {
+		shared.copies = map[copyKey]copied{}
+	}
 	memo := make(map[visit]any, len(w.memo))
 	for key, value := range w.memo {
 		memo[key], _ = shared.strip(value)
 	}
-	whole, _ := shared.strip(resolved)
+	var whole any
+	if consume != nil { // only an MCP result seeds rule properties from its whole copy
+		whole, _ = shared.strip(resolved)
+	}
 	return captureReport{value: out, whole: whole, size: size, sizes: sizes, memo: memo, layouts: shared.copiedLayouts}
 }
 
 // wholeSizes measures sizes as main did, by encoding, while the values encoded for one report stay
 // within maxWholeValues; past that, from the resolved tree with each shared container sized once.
 type wholeSizes struct {
+	fits   bool // proven within the allowance without counting
 	counts map[visit]int
 	sized  map[visit]int
 	spent  int // values encoded so far, shared by the report's root and its fields
@@ -826,6 +846,9 @@ func (z *wholeSizes) resolved(original, resolved any) int {
 }
 
 func (z *wholeSizes) within(resolved any) bool {
+	if z.fits {
+		return true
+	}
 	if z.counts == nil {
 		z.counts = map[visit]int{}
 	}
@@ -841,7 +864,7 @@ func (z *wholeSizes) within(resolved any) bool {
 func (z *wholeSizes) count(v any) int {
 	switch x := v.(type) {
 	case serialized:
-		return z.count(x.value)
+		return max(1, len(x.raw)) // encoding writes every raw byte, even past the depth its copy keeps
 	case []byte:
 		return max(1, len(x)) // a [N]byte encodes as N numbers
 	case map[string]any:
@@ -915,6 +938,17 @@ func (z *wholeSizes) measure(v any) (int, bool) {
 		return z.remember(key, shared, n)
 	case serialized:
 		return len(x.raw), true // encoding/json writes the compact bytes it produced, as they are
+	case []byte:
+		if key, shared = treeIdentity(x); shared {
+			if n, seen := z.sized[key]; seen {
+				return n, n >= 0
+			}
+		}
+		b, err := compactJSON(x)
+		if err != nil {
+			return z.remember(key, shared, -1)
+		}
+		return z.remember(key, shared, len(b))
 	case []any:
 		if x == nil {
 			return len("null"), true
@@ -974,6 +1008,14 @@ func (j jsonViews) view(v any) (any, bool) {
 	switch x := v.(type) {
 	case serialized:
 		return j.container(x.raw, func() (any, bool) { return decodeJSON(x.raw) })
+	case []byte:
+		return j.container(x, func() (any, bool) {
+			b, err := compactJSON(x)
+			if err != nil {
+				return nil, false
+			}
+			return decodeJSON(b)
+		})
 	case map[string]any:
 		if x == nil {
 			return nil, true
@@ -1263,6 +1305,7 @@ func (w *walk) custom(rv reflect.Value) (any, bool) {
 	key, stable := serializerMemoIdentity(rv, target)
 	if stable {
 		if value, seen := w.memo[key]; seen {
+			w.memoHits++
 			return value, true
 		}
 		if d, seen := w.dumped[key]; seen {
@@ -1303,6 +1346,7 @@ func (w *walk) custom(rv reflect.Value) (any, bool) {
 // captured value of the report reads it again, whole, without running the serializer again.
 func (w *walk) finishCustom(key visit, stable bool, decoded any, raw []byte) any {
 	cuts := w.cuts
+	w.visits += len(raw) // encoding writes every raw byte, even past the depth its copy keeps
 	w.decoded++
 	out, _ := w.strip(decoded)
 	w.decoded--
@@ -1392,6 +1436,7 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 	if w.serializers && w.decoded == 0 {
 		if key, stable := serializerIdentity(rv); stable {
 			if value, seen := w.memo[key]; seen {
+				w.memoHits++
 				return value, true
 			}
 		}
@@ -1487,6 +1532,7 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 	case reflect.Slice, reflect.Array:
 		if t.Elem().Kind() == reflect.Uint8 {
 			if w.resolve {
+				w.visits += rv.Len() // a [N]byte encodes as N numbers
 				b := make([]byte, rv.Len())
 				reflect.Copy(reflect.ValueOf(b), rv)
 				return b, true
@@ -1578,7 +1624,6 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 			}
 			entries = append(entries, entry{name, it.Value()})
 		}
-		slices.SortFunc(entries, func(a, b entry) int { return strings.Compare(a.name, b.name) })
 		var lay *layout
 		count := false // whether the entries resolve left out count here
 		if !w.resolve {
@@ -1588,8 +1633,16 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		}
 		if lay != nil && lay.orderOnly {
 			// A resolved struct: its fields in declaration order; keys a copy added follow, sorted.
-			slices.SortStableFunc(entries, func(a, b entry) int { return lay.position(a.name) - lay.position(b.name) })
-		} else if lay != nil {
+			slices.SortFunc(entries, func(a, b entry) int {
+				if d := lay.position(a.name) - lay.position(b.name); d != 0 {
+					return d
+				}
+				return strings.Compare(a.name, b.name)
+			})
+		} else {
+			slices.SortFunc(entries, func(a, b entry) int { return strings.Compare(a.name, b.name) })
+		}
+		if lay != nil && !lay.orderOnly {
 			// A resolved container: its entries in walk order, the ones it left out included,
 			// which count without being copied.
 			present := make(map[string]reflect.Value, len(entries))

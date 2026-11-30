@@ -619,8 +619,10 @@ func TestNonContentFieldsMatchMain(t *testing.T) {
 					if !sameMemo(got.memo, want.memo) || !sameMemo(fields.memo, wantFields.memo) {
 						t.Error("rule seeds differ from main's")
 					}
-					if !same(got.whole, want.value) || !same(got.value, want.value) {
-						t.Errorf("copy=%v whole=%v, main %v", got.value, got.whole, want.value)
+					// The whole copy is built for an MCP result, which reads the resolved value.
+					mcp := captureResolved(c.value, func(any) {})
+					if !same(mcp.whole, want.value) || !same(got.value, want.value) || !same(mcp.value, want.value) {
+						t.Errorf("copy=%v whole=%v, main %v", got.value, mcp.whole, want.value)
 					}
 					resolved, _ := resolveCapture(holder, nil, false, false)
 					var mainResult map[string]any
@@ -1158,4 +1160,32 @@ func TestFunctionTypeWithAMarshalerIsEncoded(t *testing.T) {
 	if !reflect.DeepEqual(got, map[string]any{"f": "encoded"}) {
 		t.Fatalf("captured %v", got)
 	}
+}
+
+// A serializer's output counts toward the whole-value cap as the raw bytes encoding writes,
+// which its copy may have cut by depth.
+func TestSerializerOutputCountsItsRawBytes(t *testing.T) {
+	if n := (&wholeSizes{}).count(serialized{value: "cut", raw: make([]byte, 5000)}); n < 5000 {
+		t.Fatalf("count=%d", n)
+	}
+}
+
+// One byte slice shared by many references is sized and decoded once past the cap.
+func TestSharedBytesAreReadOnce(t *testing.T) {
+	setupAI(t, WithEmitSpans(true))
+	payload := make([]byte, 256<<10)
+	refs := make([]any, 50000)
+	for n := range refs {
+		refs[n] = payload
+	}
+	one, _ := compactJSON(payload)
+	bounded(t, func() {
+		if r := captureValue(refs); r.size != 2+len(refs)*len(one)+len(refs)-1 {
+			t.Errorf("size=%d", r.size)
+		}
+		resolved, _ := resolveCapture(map[string]any{"r": refs}, nil, false, false)
+		if got := resolvedObject(resolved); len(got["r"].([]any)) != len(refs) {
+			t.Error("view lost the list")
+		}
+	})
 }
