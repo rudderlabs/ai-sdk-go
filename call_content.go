@@ -352,7 +352,7 @@ func (w *walk) leave(key visit) {
 // too deeply nested value is dropped (nil).
 func stripBinary(v any) any {
 	if !cfg().emitSpans {
-		out, _ := (&walk{path: map[visit]bool{}, legacy: true, budget: true}).strip(v)
+		out, _ := (&walk{path: map[visit]bool{}, legacy: true}).strip(v)
 		return out
 	}
 	out, _ := normalizeSpanValue(v)
@@ -360,7 +360,7 @@ func stripBinary(v any) any {
 }
 
 func normalizeSpanValue(v any) (any, bool) {
-	out, keep := (&walk{path: map[visit]bool{}, budget: true}).strip(v)
+	out, keep := (&walk{path: map[visit]bool{}}).strip(v)
 	return out, keep && !isBytes(out)
 }
 
@@ -694,11 +694,12 @@ func captureResolvedWith(v any, fields bool, consume func(any), seeds []captureS
 	return captureReport{value: out, whole: whole, size: size, sizes: sizes, memo: memo, order: shared.copiedOrder}
 }
 
-// wholeSizes measures sizes as main did, by encoding, while a value's JSON holds at most
-// maxWholeValues values; past that, from the resolved tree with each shared container sized once.
+// wholeSizes measures sizes as main did, by encoding, while the values encoded for one report stay
+// within maxWholeValues; past that, from the resolved tree with each shared container sized once.
 type wholeSizes struct {
 	counts map[visit]int
 	sized  map[visit]int
+	spent  int // values encoded so far, shared by the report's root and its fields
 }
 
 // original is main's size of a value no serializer reached: its own encoding.
@@ -728,7 +729,11 @@ func (z *wholeSizes) within(resolved any) bool {
 	if z.counts == nil {
 		z.counts = map[visit]int{}
 	}
-	return z.count(resolved) <= maxWholeValues
+	if n := z.count(resolved); n <= maxWholeValues-z.spent {
+		z.spent += n
+		return true
+	}
+	return false
 }
 
 // count is the values of a resolved tree's JSON, a shared container counted at each place,
@@ -737,6 +742,8 @@ func (z *wholeSizes) count(v any) int {
 	switch x := v.(type) {
 	case serialized:
 		return z.count(x.value)
+	case []byte:
+		return max(1, len(x)) // a [N]byte encodes as N numbers
 	case map[string]any:
 		key, ok := treeIdentity(x)
 		if n, seen := z.counts[key]; ok && seen {

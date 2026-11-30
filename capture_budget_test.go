@@ -793,3 +793,51 @@ func TestMCPRulePathFinishesWithinBounds(t *testing.T) {
 		}
 	}
 }
+
+// A byte slice counts as the array elements a [N]byte encodes as, so many references to one
+// array cannot slip past the cap on whole-value passes.
+func TestBytesCountTheirElementsForTheWholeValueCap(t *testing.T) {
+	if n := (&wholeSizes{}).count(make([]byte, 4096)); n != 4096 {
+		t.Fatalf("count=%d", n)
+	}
+}
+
+// The root and each of its fields share one allowance of whole-value encoding per report.
+func TestReportSizesShareOneAllowance(t *testing.T) {
+	setupAI(t, WithEmitSpans(true))
+	shared := sharedMaps(18)
+	result := map[string]any{}
+	for n := range 1000 {
+		result[fmt.Sprint(n)] = shared
+	}
+	bounded(t, func() {
+		if r := captureValue(result); r.size <= 0 || r.sizes["0"] <= 0 || r.sizes["0"] != r.sizes["999"] {
+			t.Fatalf("size=%d sizes 0=%d 999=%d", r.size, r.sizes["0"], r.sizes["999"])
+		}
+	})
+}
+
+// Wherever the budget cuts input messages, each kept message still has its role and parts.
+func TestCutMessagesKeepRoleAndParts(t *testing.T) {
+	for _, spans := range []bool{false, true} {
+		setupAI(t, WithEmitSpans(spans))
+		for extra := range 7 {
+			messages := make([]GenAIMessage, 40000)
+			for n := range messages {
+				messages[n] = GenAIMessage{Role: "user", Parts: []GenAIPart{{"type": "text", "content": "x"}}}
+			}
+			for k := range extra {
+				messages[0].Parts[0][fmt.Sprint("k", k)] = "v"
+			}
+			for n, m := range captureCallContent(messages, "", nil).inputMessages {
+				message := m.(map[string]any)
+				if role, _ := message["role"].(string); role == "" {
+					t.Fatalf("spans=%t extra=%d: message %d has no role: %v", spans, extra, n, message)
+				}
+				if _, ok := message["parts"].([]any); !ok {
+					t.Fatalf("spans=%t extra=%d: message %d has no parts: %v", spans, extra, n, message)
+				}
+			}
+		}
+	}
+}
