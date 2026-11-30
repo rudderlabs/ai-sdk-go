@@ -308,6 +308,19 @@ func structOrder(t reflect.Type) *layout {
 	return lay.(*layout)
 }
 
+// keepLayout records a layout where this walk keeps it: resolve in layouts, a report's copy in
+// copiedLayouts.
+func (w *walk) keepLayout(container any, lay *layout) {
+	if w.resolve {
+		w.setLayout(container, lay)
+		return
+	}
+	if w.copiedLayouts == nil {
+		w.copiedLayouts = map[unsafe.Pointer]*layout{}
+	}
+	w.copiedLayouts[reflect.ValueOf(container).UnsafePointer()] = lay
+}
+
 // setLayout records a resolved container's layout, allocating the table on first use.
 func (w *walk) setLayout(container any, lay *layout) {
 	if w.layouts == nil {
@@ -1455,16 +1468,28 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		if rv.Kind() == reflect.Slice && rv.IsNil() {
 			return nil, true
 		}
-		list := make([]any, 0, w.capacity(rv.Len()))
-		var skips []int // resolve: where items were left out
-		var lay *layout // copy: where resolve left items out, still counted here
+		var skips []int // resolve, or a report's copy: where items were left out
+		var lay *layout // a copy: where resolve left items out, still counted here
+		var src *layout // a report's copy: where resolve left items out, carried to the copy
 		if !w.resolve && rv.Kind() == reflect.Slice && rv.Cap() > 0 {
-			lay = w.countLeftOut(rv.UnsafePointer())
+			if w.layoutsOn {
+				src = w.layouts[rv.UnsafePointer()]
+			} else {
+				lay = w.countLeftOut(rv.UnsafePointer())
+			}
 		}
-		at := 0
+		size := w.capacity(rv.Len())
+		if size == 0 && src != nil {
+			size = 1 // an empty list keyed by its own array
+		}
+		list := make([]any, 0, size)
+		at, carried := 0, 0
 		for n := 0; n <= rv.Len(); n++ {
 			if lay != nil && !w.takeSkips(lay, &at, n) {
 				break
+			}
+			for ; src != nil && carried < len(src.skips) && src.skips[carried] == n; carried++ {
+				skips = append(skips, len(list))
 			}
 			if n == rv.Len() || !w.take() {
 				break
@@ -1475,6 +1500,9 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 				item = item.Elem()
 			}
 			if !w.resolve && (item.Kind() == reflect.Slice || item.Kind() == reflect.Array) && item.Type().Elem().Kind() == reflect.Uint8 {
+				if w.layoutsOn {
+					skips = append(skips, len(list))
+				}
 				continue
 			}
 			e, ok := w.typed(rv.Index(n))
@@ -1482,12 +1510,12 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 				list = append(list, nil)
 			} else if ok && !w.isBytes(e) {
 				list = append(list, e)
-			} else if w.resolve {
+			} else if w.layoutsOn {
 				skips = append(skips, len(list))
 			}
 		}
-		if len(skips) > 0 && cap(list) > 0 && w.resolve && w.layoutsOn {
-			w.setLayout(list, &layout{skips: skips})
+		if len(skips) > 0 && cap(list) > 0 && w.layoutsOn {
+			w.keepLayout(list, &layout{skips: skips})
 		}
 		return list, true
 	case reflect.Map:
@@ -1606,11 +1634,22 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		if w.resolve {
 			return m, true
 		}
-		if lay != nil && w.layoutsOn {
-			if w.copiedLayouts == nil {
-				w.copiedLayouts = map[unsafe.Pointer]*layout{}
+		if w.layoutsOn { // a report's copy keeps what it and resolve left out for the captures it seeds
+			switch {
+			case omitted:
+				kept := &layout{}
+				for _, e := range entries {
+					if e.value.IsValid() || (lay != nil && !lay.orderOnly) {
+						kept.names = append(kept.names, e.name)
+					}
+				}
+				if lay != nil {
+					kept.lead = lay.lead
+				}
+				w.keepLayout(m, kept)
+			case lay != nil:
+				w.keepLayout(m, lay)
 			}
-			w.copiedLayouts[reflect.ValueOf(m).UnsafePointer()] = lay
 		}
 		return stripMap(m), true
 	case reflect.Struct:
