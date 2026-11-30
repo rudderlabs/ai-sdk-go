@@ -939,10 +939,7 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 		size := 0
 		if _, declared := rc.declaredRule(); declared && !failed {
 			// Rule properties reuse this report's content instead of serializing again.
-			resultContent = captureResolved(o.Result, func(resolved any) {
-				b, _ := compactJSON(resolved)
-				_ = json.Unmarshal(b, &result)
-			})
+			resultContent = captureResolved(o.Result, func(resolved any) { result = resolvedObject(resolved) })
 			size = resultContent.size
 			source := o.Result
 			if original != nil {

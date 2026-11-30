@@ -879,6 +879,93 @@ func (z *wholeSizes) remember(key visit, shared bool, n int) (int, bool) {
 	return n, n >= 0
 }
 
+// resolvedObject is the resolved value as main read an MCP result, json.Unmarshal of its
+// compactJSON into a map: by encoding while its JSON holds at most maxWholeValues values; past
+// that, by decoding each shared container once, with leaves and keys round-tripped through
+// encoding/json. Nil when it is not an object or cannot be encoded.
+func resolvedObject(resolved any) map[string]any {
+	var out map[string]any
+	if (&wholeSizes{}).within(resolved) {
+		b, _ := compactJSON(resolved)
+		_ = json.Unmarshal(b, &out)
+		return out
+	}
+	if v, ok := (jsonViews{}).view(resolved); ok {
+		out, _ = v.(map[string]any)
+	}
+	return out
+}
+
+// jsonViews memoises the decoded form of each shared resolved container; a nil entry failed.
+type jsonViews map[visit]*decodedView
+
+type decodedView struct{ value any }
+
+func (j jsonViews) view(v any) (any, bool) {
+	switch x := v.(type) {
+	case serialized:
+		var out any
+		return out, json.Unmarshal(x.raw, &out) == nil
+	case map[string]any:
+		if x == nil {
+			return nil, true
+		}
+		return j.container(x, func() (any, bool) {
+			out := make(map[string]any, len(x))
+			for _, k := range slices.Sorted(maps.Keys(x)) { // encoding/json's order: a repeated name keeps the last
+				name, ok := j.view(k)
+				value, valid := j.view(x[k])
+				if !ok || !valid {
+					return nil, false
+				}
+				out[name.(string)] = value
+			}
+			return out, true
+		})
+	case []any:
+		if x == nil {
+			return nil, true
+		}
+		return j.container(x, func() (any, bool) {
+			out := make([]any, len(x))
+			for n, e := range x {
+				value, ok := j.view(e)
+				if !ok {
+					return nil, false
+				}
+				out[n] = value
+			}
+			return out, true
+		})
+	}
+	b, err := compactJSON(v)
+	if err != nil {
+		return nil, false
+	}
+	var out any
+	return out, json.Unmarshal(b, &out) == nil
+}
+
+func (j jsonViews) container(x any, decode func() (any, bool)) (any, bool) {
+	key, shared := treeIdentity(x)
+	if shared {
+		if d, seen := j[key]; seen {
+			if d == nil {
+				return nil, false
+			}
+			return d.value, true
+		}
+	}
+	out, ok := decode()
+	if shared {
+		j[key] = nil
+		if ok {
+			j[key] = &decodedView{out}
+		}
+	}
+	return out, ok
+}
+
 // addSize adds without overflowing: a shared graph can describe more bytes than an int holds.
 func addSize(a, b int) int {
 	if a > math.MaxInt-b {

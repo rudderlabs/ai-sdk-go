@@ -595,6 +595,13 @@ func TestNonContentFieldsMatchMain(t *testing.T) {
 					if !same(got.whole, want.value) || !same(got.value, want.value) {
 						t.Errorf("copy=%v whole=%v, main %v", got.value, got.whole, want.value)
 					}
+					resolved, _ := resolveCapture(holder, nil, false, false)
+					var mainResult map[string]any
+					b, _ := compactJSON(resolved)
+					_ = json.Unmarshal(b, &mainResult)
+					if got := resolvedObject(resolved); !same(got, mainResult) {
+						t.Errorf("MCP result view=%v, main %v", got, mainResult)
+					}
 					if !same(fields.value, wantFields.value) {
 						t.Errorf("fields copy=%v, main %v", fields.value, wantFields.value)
 					}
@@ -769,4 +776,32 @@ func mainContent(v any) any {
 	resolved, _ := resolveCapture(v, nil, false, false)
 	out, _ := (&walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true}).strip(resolved)
 	return out
+}
+
+// An MCP tool result with a rule finishes within bounds, with main's status and a size.
+func TestMCPRulePathFinishesWithinBounds(t *testing.T) {
+	for name, graph := range map[string]any{"maps": sharedMaps(40), "arrays": sharedArrays(40)} {
+		var seen any
+		rule := EventRules{Tools: map[string]ToolEventRule{"t": {Event: "t_called",
+			When:       func(_ map[string]any, result any) bool { seen = result; return true },
+			Properties: func(_ map[string]any, result any) map[string]any { return map[string]any{"r": result} }}}}
+		s := workspaceServer("rule-bounds-"+name, nil)
+		r := wrap(t, s, Options{EventRules: rule})
+		w, _ := instances.get(s)
+		rc := w.begin(mcpbridge.Request{Ctx: context.Background(), RegisteredTools: []mcpbridge.Tool{{Name: "t", Schema: map[string]any{"type": "object"}}}})
+		rc.ToolCall("t", nil, false, nil, "")
+		result := map[string]any{"isError": true, "structuredContent": map[string]any{"g": graph, "statusCode": 429},
+			"content": []any{map[string]any{"type": "text", "text": "x"}}}
+		bounded(t, func() { rc.ToolDone(mcpbridge.Outcome{Result: result}) })
+		p := r.props(t, "mcp_tool_called")
+		if p["is_error_result"] != true || p["error_type"] != "rate_limit" || !reflect.DeepEqual(p["result_content_types"], []string{"text", "structured"}) {
+			t.Errorf("%s: %v", name, p)
+		}
+		if n, _ := p["result_size_bytes"].(int); n <= 0 {
+			t.Errorf("%s: result_size_bytes=%v", name, p["result_size_bytes"])
+		}
+		if m, _ := seen.(map[string]any); m["statusCode"] != float64(429) { // rules see structuredContent, decoded
+			t.Errorf("%s: the rule saw %T", name, seen)
+		}
+	}
 }
