@@ -29,6 +29,7 @@ var pendingToolKinds = map[string]string{
 	"tool_name": "s", "raw_name": "s", "tool_call_id": "s", "agent_name": "s", "agent_key": "s", "mcp_server": "s", "parent_tool": "s",
 	"call_count": "i", "error": "b", "error_type": "s", "duration_ms": "f", "settled": "b", "fired": "b",
 	"structured_candidate": "b", "result_seen": "b", "tool_event_emitted": "b", "overflow": "b",
+	"error_count": "i", "measured_count": "i", "total_duration_ms": "f", "max_duration_ms": "f",
 }
 
 func pendingSnapshotNumber(v any) (float64, bool) {
@@ -108,6 +109,9 @@ func validPendingRecords(records []map[string]any, kinds map[string]string, call
 		if v, exists := p["span_source"]; exists && restoredSpanSource(v) == nil {
 			return false
 		}
+		if v, exists := p["error_types"]; exists && !calls && !validCounts(v) {
+			return false
+		}
 		if calls {
 			if v, exists := p["input_messages"]; exists && !validInputMessages(v) {
 				return false
@@ -136,6 +140,36 @@ func validPendingRecords(records []map[string]any, kinds map[string]string, call
 		}
 	}
 	return true
+}
+
+// validCounts: an object of nonnegative integer counts, as error_types is written.
+func validCounts(v any) bool {
+	m, ok := v.(map[string]any)
+	if !ok || m == nil {
+		return false
+	}
+	for _, n := range m {
+		if !validSnapshotInteger(n) {
+			return false
+		}
+	}
+	return true
+}
+
+// restoreErrorTypes reads valid error_types with keys normalized to the known categories; nil
+// when none counts.
+func restoreErrorTypes(v any) map[string]int {
+	m, _ := v.(map[string]any)
+	var types map[string]int
+	for errorType := range m {
+		if n := int(pendingNumber(m, errorType)); n > 0 {
+			if types == nil {
+				types = map[string]int{}
+			}
+			types[normalizeToolErrorType(errorType)] += n
+		}
+	}
+	return types
 }
 
 // objectList: a JSON array whose elements are all objects, each passing check.

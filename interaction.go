@@ -251,16 +251,123 @@ func foldCallInto(r *recordedCall, calls *[]*recordedCall) {
 	}
 }
 
-// foldToolLocked counts a tool call past MaxCallsPerInteraction in its tool_breakdown identity.
-func (i *Interaction) foldToolLocked(t *recordedTool) {
-	i.capLocked()
-	for _, o := range i.toolOverflow {
-		if o.name == t.name && o.mcpServer == t.mcpServer && o.parentTool == t.parentTool && o.agentName == t.agentName {
-			o.calls += t.calls
-			return
+// foldToolLocked counts a tool call past MaxCallsPerInteraction in its tool_breakdown identity,
+// with its outcome, and returns that identity's group.
+func (i *Interaction) foldToolLocked(t *recordedTool) *recordedTool {
+	for _, g := range i.toolOverflow {
+		if g.name == t.name && g.mcpServer == t.mcpServer && g.parentTool == t.parentTool && g.agentName == t.agentName {
+			g.calls += t.calls
+			foldRecord(g, t)
+			return g
 		}
 	}
-	i.toolOverflow = append(i.toolOverflow, t)
+	g := asFoldedTotals(t)
+	i.toolOverflow = append(i.toolOverflow, g)
+	return g
+}
+
+// asFoldedTotals is a copy of t with its outcome moved into folded group totals. A settled call kept
+// past the cap restores into its group, so it is written this way: released readers ignore those
+// keys, as they ignored that outcome.
+func asFoldedTotals(t *recordedTool) *recordedTool {
+	g := new(recordedTool)
+	*g = *t
+	g.err, g.errorType, g.duration = nil, "", nil
+	g.foldErrors, g.foldErrorTypes, g.foldMeasured, g.foldMS, g.foldMaxMS = nil, nil, 0, 0, 0
+	foldRecord(g, t)
+	return g
+}
+
+// foldedCall is a tool call folded past the cap whose ID routes a later outcome to its group.
+type foldedCall struct {
+	group            *recordedTool
+	failed, measured bool
+}
+
+// fold adds the call's outcome to its group once, by mergeToolResult's rule: a failure sticks
+// (its first category counts) and the first measured duration wins.
+func (f *foldedCall) fold(failed *bool, errorType string, d *time.Duration) {
+	g := f.group
+	if failed != nil {
+		if g.foldErrors == nil {
+			g.foldErrors = new(int)
+		}
+		if *failed && !f.failed {
+			*g.foldErrors++
+			addFoldErrorType(g, normalizeToolErrorType(errorType), 1)
+		}
+		f.failed = f.failed || *failed
+	}
+	if d != nil && *d >= 0 && !f.measured {
+		f.measured = true
+		ms := float64(*d) / float64(time.Millisecond)
+		g.foldMeasured++
+		g.foldMS += ms
+		g.foldMaxMS = max(g.foldMaxMS, ms)
+	}
+}
+
+// foldRecord adds a record's outcome to a folded group's totals, as toolBreakdown counts it.
+func foldRecord(g, t *recordedTool) {
+	failures := 0
+	if t.err != nil && *t.err {
+		failures += t.calls
+		addFoldErrorType(g, cmp.Or(t.errorType, "api_error"), t.calls)
+	}
+	if t.foldErrors != nil {
+		failures += *t.foldErrors
+	}
+	for errorType, n := range t.foldErrorTypes {
+		addFoldErrorType(g, errorType, n)
+	}
+	if t.err != nil || t.foldErrors != nil {
+		if g.foldErrors == nil {
+			g.foldErrors = new(int)
+		}
+		*g.foldErrors += failures
+	}
+	measured, ms, maxMS := 0, 0.0, 0.0
+	if t.duration != nil {
+		ms = float64(*t.duration) / float64(time.Millisecond)
+		measured, maxMS = t.calls, ms
+	}
+	if t.foldMeasured > 0 {
+		measured += t.foldMeasured
+		ms += t.foldMS
+		maxMS = max(maxMS, t.foldMaxMS)
+	}
+	if measured > 0 {
+		g.foldMeasured += measured
+		g.foldMS += ms
+		g.foldMaxMS = max(g.foldMaxMS, maxMS)
+	}
+}
+
+func addFoldErrorType(g *recordedTool, errorType string, n int) {
+	if g.foldErrorTypes == nil {
+		g.foldErrorTypes = map[string]int{}
+	}
+	g.foldErrorTypes[errorType] += n
+}
+
+// routeFoldedLocked remembers a folded call's ID so a later report adds its outcome to its group.
+// Insertion order, oldest evicted first, as countToolIDLocked.
+func (i *Interaction) routeFoldedLocked(id string, f foldedCall) {
+	limit := cfg().limits.MaxCallsPerInteraction
+	if id == "" || limit < 1 {
+		return
+	}
+	if i.foldedByID == nil {
+		i.foldedByID = map[string]foldedCall{}
+	}
+	if _, known := i.foldedByID[id]; !known {
+		i.foldedIDs = append(i.foldedIDs, id)
+	}
+	i.foldedByID[id] = f
+	for len(i.foldedIDs) > limit {
+		delete(i.foldedByID, i.foldedIDs[0])
+		i.foldedIDs = i.foldedIDs[1:]
+	}
 }
 
 // countToolIDLocked remembers an ID an earlier segment counted, so a later report of it cannot
@@ -603,8 +710,15 @@ type recordedTool struct {
 	// merge that names that agent re-keys it.
 	keyCall int
 	// capped: recorded past the cap but possibly waiting on an approval, so kept for a pause to carry.
-	// Until then it counts by identity only, with no outcome or event, as folded tools do.
+	// Until then it counts by identity only, with its outcome but no event, as folded tools do.
 	capped bool
+	// A folded group's totals: failures among its calls with a known outcome (nil when none was
+	// known) by category, and its measured calls' count, summed and longest milliseconds. The
+	// group's own err, errorType and duration stay unset.
+	foldErrors        *int
+	foldErrorTypes    map[string]int
+	foldMeasured      int
+	foldMS, foldMaxMS float64
 	// unkeyed: restored from a snapshot written before agent_key, so keyed by its own agent.
 	unkeyed bool
 	// outputFailure: the vendor output convention failed the call (api_error).
@@ -727,8 +841,10 @@ type Interaction struct {
 	capPending             bool
 	buildErrors            []error
 	toolsByID              map[string]*recordedTool
-	countedToolIDs         []string            // IDs earlier segments counted, oldest first, at most MaxCallsPerInteraction
-	countedToolSet         map[string]struct{} // same IDs, for lookup
+	countedToolIDs         []string              // IDs earlier segments counted, oldest first, at most MaxCallsPerInteraction
+	countedToolSet         map[string]struct{}   // same IDs, for lookup
+	foldedByID             map[string]foldedCall // this segment's tool calls folded with an ID, for later outcomes
+	foldedIDs              []string              // same IDs, oldest first, at most MaxCallsPerInteraction
 	primary                *primarySelection
 	hint                   *outcomeHint
 	clientDisconnected     bool
@@ -2012,8 +2128,15 @@ func (i *Interaction) recordToolCalls(fromSpan, outputFailure bool, calls ...Too
 			}
 			ran := fromSpan || call.Error != nil || call.Result != nil
 			if tool != nil && tool.capped {
-				// Counted when it was recorded; past the cap its outcome and event are dropped.
+				// Counted when it was recorded; past the cap it keeps its outcome but sends no event.
+				mergeToolOutcome(tool, ToolResult{Error: call.Error, ErrorType: call.ErrorType, Duration: call.Duration})
 				tool.settled = tool.settled || ran
+				continue
+			}
+			if f, folded := i.foldedByID[call.ID]; tool == nil && folded {
+				// Folded when first recorded: not counted again, its outcome joins its identity.
+				f.fold(call.Error, call.ErrorType, call.Duration)
+				i.foldedByID[call.ID] = f
 				continue
 			}
 			if tool == nil {
@@ -2022,8 +2145,11 @@ func (i *Interaction) recordToolCalls(fromSpan, outputFailure bool, calls ...Too
 				// One that may wait on an approval is still stored past the cap, as many again at
 				// most, so that a pause can carry it instead of counting it twice.
 				if capped && (call.ID == "" || ran || call.StructuredCandidate || len(i.tools) >= 2*limit) {
-					// Counted in its tool_breakdown identity only: no declared event.
-					i.foldToolLocked(&recordedTool{name: name, mcpServer: server, parentTool: call.ParentTool, agentName: call.AgentName, calls: 1})
+					// Counted in its tool_breakdown identity with its outcome: no declared event.
+					i.capLocked()
+					f := foldedCall{group: i.foldToolLocked(&recordedTool{name: name, mcpServer: server, parentTool: call.ParentTool, agentName: call.AgentName, calls: 1})}
+					f.fold(call.Error, call.ErrorType, call.Duration)
+					i.routeFoldedLocked(call.ID, f)
 					continue
 				}
 				if capped {
@@ -2077,6 +2203,7 @@ func (i *Interaction) RecordToolCallCount(n int) {
 	if len(i.tools) < cfg().limits.MaxCallsPerInteraction {
 		i.tools = append(i.tools, &recordedTool{calls: n})
 	} else {
+		i.capLocked()
 		i.foldToolLocked(&recordedTool{calls: n})
 	}
 	i.unlock()
@@ -2109,6 +2236,11 @@ func (i *Interaction) recordToolResult(id string, result ToolResult, hasResult, 
 				}
 			}
 		}
+		if f, folded := i.foldedByID[id]; tool == nil && folded {
+			// Folded past the cap when recorded: its outcome joins its identity.
+			f.fold(result.Error, result.ErrorType, result.Duration)
+			i.foldedByID[id] = f
+		}
 		needed := false
 		if tool != nil && !i.ended && !tool.capped {
 			_, rule := cfg().toolRules[first(tool.rawName, tool.name)]
@@ -2121,7 +2253,8 @@ func (i *Interaction) recordToolResult(id string, result ToolResult, hasResult, 
 		}
 		i.mu.Lock()
 		if tool != nil && tool.capped {
-			// It ran: counted when it was recorded, its outcome and event dropped past the cap.
+			// It ran: counted when it was recorded, with its outcome; no event past the cap.
+			mergeToolOutcome(tool, result)
 			tool.settled = true
 		} else if tool != nil {
 			tool.resultSeen = true
@@ -2160,15 +2293,22 @@ func normalizeTool(name, server string) (string, string) {
 func mergeToolResult(tool *recordedTool, r ToolResult, hasResult, outputFailure bool) {
 	tool.outputFailure = tool.outputFailure || outputFailure
 	if r.Error != nil {
-		failed := (tool.err != nil && *tool.err) || *r.Error
-		tool.err = &failed
 		tool.settled = true
-		if *r.Error && tool.errorType == "" {
-			tool.errorType = normalizeToolErrorType(r.ErrorType)
-		}
 	}
 	if hasResult && !tool.hasResult {
 		tool.result, tool.hasResult, tool.settled = r.Result, true, true
+	}
+	mergeToolOutcome(tool, r)
+}
+
+// mergeToolOutcome merges a report's failure and measured duration only, as a call past the cap keeps them.
+func mergeToolOutcome(tool *recordedTool, r ToolResult) {
+	if r.Error != nil {
+		failed := (tool.err != nil && *tool.err) || *r.Error
+		tool.err = &failed
+		if *r.Error && tool.errorType == "" {
+			tool.errorType = normalizeToolErrorType(r.ErrorType)
+		}
 	}
 	if tool.duration == nil && r.Duration != nil && *r.Duration >= 0 {
 		d := *r.Duration
@@ -2765,6 +2905,7 @@ func (i *Interaction) pause(o PauseOptions) (snapshot PausedInteraction, ok bool
 		}
 	}
 	i.tools, i.toolOverflow, i.toolsByID = carried, nil, map[string]*recordedTool{}
+	i.foldedByID, i.foldedIDs = nil, nil // a later outcome for a call folded here no longer counts
 	for _, tool := range carried {
 		// Carried into a new segment, it is an ordinary tool there, as after a JSON restore.
 		tool.capped = false
@@ -2935,7 +3076,11 @@ func (i *Interaction) snapshotLocked() (PausedInteraction, bool) {
 		snapshot.PendingCalls = append(snapshot.PendingCalls, p)
 	}
 	for _, t := range i.tools {
-		p := pendingTool(t)
+		w := t
+		if t.capped && t.settled {
+			w = asFoldedTotals(t)
+		}
+		p := pendingTool(w)
 		if t.capped {
 			p["overflow"] = true
 		}
@@ -3163,6 +3308,20 @@ func pendingTool(c *recordedTool) map[string]any {
 	put(p, "error_type", c.errorType)
 	if c.duration != nil {
 		p["duration_ms"] = float64(*c.duration) / float64(time.Millisecond)
+	}
+	// A folded group's totals; its own error, error_type and duration_ms stay absent.
+	if c.foldErrors != nil {
+		p["error_count"] = *c.foldErrors
+	}
+	if len(c.foldErrorTypes) > 0 {
+		types := make(map[string]any, len(c.foldErrorTypes))
+		for errorType, n := range c.foldErrorTypes {
+			types[errorType] = n
+		}
+		p["error_types"] = types
+	}
+	if c.foldMeasured > 0 {
+		p["measured_count"], p["total_duration_ms"], p["max_duration_ms"] = c.foldMeasured, c.foldMS, c.foldMaxMS
 	}
 	if c.ruleOutcome != nil {
 		outcome := map[string]any{"suppressed": c.ruleOutcome.suppressed, "properties": maps.Clone(c.ruleOutcome.properties)}
@@ -3393,6 +3552,12 @@ func (i *Interaction) restorePending(snapshot *PausedInteraction) {
 		if p["duration_ms"] != nil {
 			c.duration = Ptr(time.Duration(pendingNumber(p, "duration_ms") * float64(time.Millisecond)))
 		}
+		if p["error_count"] != nil {
+			c.foldErrors = Ptr(int(pendingNumber(p, "error_count")))
+		}
+		c.foldErrorTypes = restoreErrorTypes(p["error_types"])
+		c.foldMeasured = int(pendingNumber(p, "measured_count"))
+		c.foldMS, c.foldMaxMS = pendingNumber(p, "total_duration_ms"), pendingNumber(p, "max_duration_ms")
 		c.settled = pendingBool(p, "settled")
 		c.fired = pendingBool(p, "fired")
 		c.structuredCandidate = pendingBool(p, "structured_candidate")
@@ -3410,7 +3575,7 @@ func (i *Interaction) restorePending(snapshot *PausedInteraction) {
 			// An overflow record with an ID that never ran was kept past the cap, in case a pause waits on it.
 			c.capped = c.id != "" && !c.settled
 			if !c.capped {
-				i.toolOverflow = append(i.toolOverflow, c)
+				i.foldToolLocked(c)
 				continue
 			}
 		}
@@ -4010,6 +4175,19 @@ func toolBreakdown(tools []*recordedTool) []map[string]any {
 			g.ms += ms
 			g.measured += t.calls
 			g.maxMS = max(g.maxMS, ms)
+		}
+		// A folded group's totals.
+		if t.foldErrors != nil {
+			g.known = true
+			g.errors += *t.foldErrors
+		}
+		for errorType, n := range t.foldErrorTypes {
+			g.errorTypes[errorType] += n
+		}
+		if t.foldMeasured > 0 {
+			g.ms += t.foldMS
+			g.measured += t.foldMeasured
+			g.maxMS = max(g.maxMS, t.foldMaxMS)
 		}
 	}
 	keys := make([][4]string, 0, len(groups))
