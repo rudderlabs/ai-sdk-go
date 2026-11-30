@@ -77,6 +77,9 @@ func (cv *contextValues) appRoots() appRoots {
 	if cv == nil {
 		return nil
 	}
+	if len(cv.contextFill) == 0 {
+		return contextRoots(cv.context, cv.context, cv.contextRoots)
+	}
 	out := contextRoots(cv.contextFill, cv.contextFill, nil)
 	for k, root := range contextRoots(cv.context, cv.context, cv.contextRoots) {
 		out[k] = root

@@ -3,6 +3,7 @@ package rudderstackai
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"math"
 	"reflect"
 	"slices"
@@ -97,23 +98,24 @@ func init() {
 }
 
 // appValueMap keeps the source root on the path before callers merge or filter its keys.
+// Maps without containers are returned unchanged; callers that mutate them must copy first.
 func appValueMap(m map[string]any) map[string]any {
 	return appValueMapFrom(m, m)
 }
 
 func appValueMapFrom(m, root map[string]any) map[string]any {
-	if m == nil {
-		return nil
-	}
 	if root == nil {
 		root = m
 	}
-	return appValueMapRoots(m, contextRoots(m, root, nil))
+	return appValueMapWalk(m, root, nil)
 }
 
 type appRoots map[string]map[string]any
 
 func contextRoots(m, root map[string]any, inherited appRoots) appRoots {
+	if len(m) == 0 {
+		return nil
+	}
 	out := make(appRoots, len(m))
 	for k := range m {
 		out[k] = root
@@ -125,21 +127,39 @@ func contextRoots(m, root map[string]any, inherited appRoots) appRoots {
 }
 
 func appValueMapRoots(m map[string]any, roots appRoots) map[string]any {
-	if m == nil {
-		return nil
+	return appValueMapWalk(m, m, roots)
+}
+
+func appValueMapWalk(m, root map[string]any, roots appRoots) map[string]any {
+	if len(m) == 0 {
+		return m
 	}
-	out := make(map[string]any, len(m))
-	w := &walk{path: map[visit]bool{}}
+	var out map[string]any
+	var w *walk
 	for k, v := range m {
-		root := roots[k]
-		if root == nil {
-			root = m
+		switch v.(type) {
+		case map[string]any, []any, []map[string]any, []string:
+		default:
+			continue
 		}
-		key, _ := w.enter(reflect.ValueOf(root))
+		if w == nil {
+			out = maps.Clone(m)
+			w = &walk{path: map[visit]bool{}}
+		}
+		source := roots[k]
+		if source == nil {
+			source = root
+		}
+		key, _ := w.enter(reflect.ValueOf(source))
 		if c, keep := w.appValue(v); keep {
 			out[k] = c
+		} else {
+			delete(out, k)
 		}
 		w.leave(key)
+	}
+	if out == nil {
+		return m
 	}
 	return out
 }
