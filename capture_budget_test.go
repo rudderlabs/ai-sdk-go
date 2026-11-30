@@ -574,6 +574,9 @@ func TestNonContentFieldsMatchMain(t *testing.T) {
 		"shared raw messages":     {value: rawRefs},
 		"empty named bytes":       {value: []any{[]markedByte{}}},
 		"budgeted byte leaves":    {value: map[string]any{"bytes": []countedBudgetByte{1}}},
+		"marshaled bytes per key": {value: map[string]any{"a": []countedBudgetByte{1}, "b": map[string]any{"c": []countedBudgetByte{2}}}},
+		"byte list items":         {value: []any{[2]byte{1, 2}, &[2]byte{3, 4}, []byte(nil), []byte{}, []byte{5}, 1}},
+		"byte items in a map":     {value: map[string]any{"l": []any{[2]byte{1, 2}, []byte(nil), "x"}, "a": [2]byte{1, 2}}},
 		"shared maps":             {value: sharedMaps(12)},
 		"shared arrays":           {value: sharedArrays(12)},
 		"shared pointers":         {value: map[string]any{"a": shared, "b": []any{shared, shared}}},
@@ -610,6 +613,7 @@ func TestNonContentFieldsMatchMain(t *testing.T) {
 				t.Run(fmt.Sprintf("%s/spans=%t/limit=%d", name, spans, limit), func(t *testing.T) {
 					maxWholeValues = limit
 					fresh := func() any { statefulByteCalls, budgetByteCalls = 0, 0; return c.value }
+					calls := func() int { return statefulByteCalls + budgetByteCalls }
 					reference := func(value any) captureReport {
 						if name == "stateful byte marshaler" && limit == 0 {
 							// The bounded fallback measures each distinct leaf once. Compare each
@@ -620,10 +624,10 @@ func TestNonContentFieldsMatchMain(t *testing.T) {
 						return mainReport(value)
 					}
 					want := reference(fresh())
-					wantCalls := statefulByteCalls
+					wantCalls := calls()
 					got := captureValue(fresh())
-					if limit > 0 && statefulByteCalls != wantCalls {
-						t.Errorf("calls=%d, main=%d", statefulByteCalls, wantCalls)
+					if limit > 0 && calls() != wantCalls {
+						t.Errorf("calls=%d, main=%d", calls(), wantCalls)
 					}
 					holder := map[string]any{"args": c.value, "result": c.value}
 					if name == "stateful byte marshaler" {
@@ -631,11 +635,11 @@ func TestNonContentFieldsMatchMain(t *testing.T) {
 					}
 					fresh()
 					wantFields := reference(holder)
-					wantCalls = statefulByteCalls
+					wantCalls = calls()
 					fresh()
 					fields := captureValueFields(holder)
-					if limit > 0 && statefulByteCalls != wantCalls {
-						t.Errorf("field calls=%d, main=%d", statefulByteCalls, wantCalls)
+					if limit > 0 && calls() != wantCalls {
+						t.Errorf("field calls=%d, main=%d", calls(), wantCalls)
 					}
 					// The SDK's own holder is no rule seed: a freed one could match a later map.
 					holderKey, _ := serializerIdentity(reflect.ValueOf(holder))
@@ -898,8 +902,8 @@ func TestBytesCountTheirElementsForTheWholeValueCap(t *testing.T) {
 	}
 }
 
-// A report sizes its root, and only a tool call's holder sizes its fields, each within its own
-// allowance: many references to a large shared child cost one bounded pass.
+// Past its allowance a report sizes only its root, and only a tool call's holder sizes its fields,
+// each within its own allowance: many references to a large shared child cost one bounded pass.
 func TestReportSizesStayBounded(t *testing.T) {
 	smallBudget(t)
 	setupAI(t, WithEmitSpans(true))
@@ -1533,5 +1537,90 @@ func TestBudgetedContentResolveNeverEncodesDroppedLeaves(t *testing.T) {
 				t.Fatalf("content-only resolve encoded a dropped leaf: calls=%d sizes=%v", budgetByteCalls, w.leafSizes)
 			}
 		})
+	}
+}
+
+// Bytes in a list are left out of every copy, as main left them out, whether the list is captured
+// fresh or reused by a rule property from a report's copies, in both span modes and on both sides
+// of the whole-value allowance.
+func TestSeededByteItemsMatchMain(t *testing.T) {
+	defer func(saved int) { maxWholeValues = saved }(maxWholeValues)
+	cases := map[string]struct{ value, want any }{
+		"array":         {[]any{[2]byte{1, 2}}, []any{}},
+		"array pointer": {[]any{&[2]byte{3, 4}}, []any{}},
+		"nil slice":     {[]any{[]byte(nil)}, []any{}},
+		"empty slice":   {[]any{[]byte{}}, []any{}},
+		"mixed":         {[]any{[]byte(nil), [2]byte{1, 2}, []byte{5}, 1, [0]byte{}}, []any{1}},
+		"map values": {map[string]any{"a": [2]byte{1, 2}, "n": []byte(nil), "k": "v", "l": []any{[2]byte{1, 2}, []byte(nil), "x"}},
+			map[string]any{"k": "v", "l": []any{"x"}}},
+	}
+	for _, spans := range []bool{false, true} {
+		for _, limit := range []int{64 * maxWalkNodes, 0} {
+			for name, c := range cases {
+				t.Run(fmt.Sprintf("%s/spans=%t/limit=%d", name, spans, limit), func(t *testing.T) {
+					maxWholeValues = limit
+					r := setupAI(t, WithEmitSpans(spans), WithCaptureContent(true), WithEventRules(EventRules{Tools: map[string]ToolEventRule{
+						"t": {Event: "bytes_reused", Properties: func(_ map[string]any, result any) map[string]any { return map[string]any{"reused": result} }},
+					}}))
+					_, in := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+					in.RecordToolCalls(ToolCall{ID: "t", Name: "t", Result: c.value, Error: Ptr(false)})
+					in.End(EndOptions{})
+					mcp := captureResolved(c.value, func(any) {})
+					want := mustJSON(c.want)
+					for site, got := range map[string]any{
+						"rule property": r.props(t, "bytes_reused")["reused"],
+						"tool result":   captureValueFields(map[string]any{"args": map[string]any{}, "result": c.value}).value.(map[string]any)["result"],
+						"value":         captureValue(c.value).value,
+						"content":       captureContent(c.value),
+						"property":      captureProperties(map[string]any{"p": c.value})["p"],
+						"MCP whole":     mcp.whole,
+						"MCP seed":      captureProperties(map[string]any{"p": c.value}, captureSeed{original: c.value, captured: mcp.whole, memo: mcp.memo, layouts: mcp.layouts})["p"],
+					} {
+						if got := mustJSON(got); got != want {
+							t.Errorf("%s=%s, main %s", site, got, want)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+// A tool result recorded on its own runs an app marshaler as often as main did within the
+// allowance: main encoded the result, then each value of a map result again for its size.
+func TestToolResultMarshalerCallsMatchMain(t *testing.T) {
+	defer func(saved int) { maxWholeValues = saved }(maxWholeValues)
+	cases := map[string]struct {
+		result      any
+		calls, size int
+	}{
+		"map":        {map[string]any{"a": []countedBudgetByte{1}}, 2, 11},
+		"nested map": {map[string]any{"a": map[string]any{"b": []countedBudgetByte{1}}}, 2, 17},
+		"two values": {map[string]any{"a": []countedBudgetByte{1}, "c": []countedBudgetByte{1, 2}}, 6, 25},
+		"list":       {[]any{[]countedBudgetByte{1}}, 1, 7},
+	}
+	for _, spans := range []bool{false, true} {
+		for _, limit := range []int{64 * maxWalkNodes, 0} {
+			for name, c := range cases {
+				t.Run(fmt.Sprintf("%s/spans=%t/limit=%d", name, spans, limit), func(t *testing.T) {
+					maxWholeValues = limit
+					r := setupAI(t, WithEmitSpans(spans), WithCaptureContent(true), WithEventRules(EventRules{
+						Tools: map[string]ToolEventRule{"t": {Event: "counted_result"}},
+					}))
+					_, in := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+					in.RecordToolCalls(ToolCall{ID: "t", Name: "t"})
+					budgetByteCalls = 0
+					in.RecordToolResult("t", ToolResult{Result: c.result, Error: Ptr(false)})
+					in.End(EndOptions{})
+					if got := r.props(t, "counted_result")["result_size_bytes"]; got != c.size {
+						t.Errorf("size=%v, main %d", got, c.size)
+					}
+					// Past the allowance the bounded fallback encodes each distinct leaf once instead.
+					if limit > 0 && budgetByteCalls != c.calls {
+						t.Errorf("marshaler calls=%d, main %d", budgetByteCalls, c.calls)
+					}
+				})
+			}
+		}
 	}
 }

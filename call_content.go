@@ -795,7 +795,9 @@ func captureResolvedWith(v any, fields bool, consume func(any), seeds []captureS
 		// The complete walk proved that no serializer can run. Measure the base JSON encoding,
 		// preserving float32 precision, struct tags and encoding failures without another app call.
 		size = z.original(v, resolved)
-		if m, ok := v.(map[string]any); ok && fields {
+		// Main also encoded each value of a map root. A holder's fields are sized as their own values;
+		// another map's only within the root's allowance, so app code its encodes reach runs as on main.
+		if m, ok := v.(map[string]any); ok && (fields || z.within(resolved)) {
 			r, _ := resolved.(map[string]any)
 			for k, value := range m {
 				sizes[k] = z.original(value, r[k])
@@ -835,7 +837,7 @@ func captureResolvedWith(v any, fields bool, consume func(any), seeds []captureS
 // wholeSizes measures sizes as main did, by encoding, while the measured value's JSON holds at most
 // maxWholeValues values; past that, from the resolved tree with each shared container sized once,
 // to the same bytes main's encoding has. Each measured value has its own allowance, so a report
-// encodes at most its root and two fields' worth.
+// encodes at most its root and two fields' worth, or a map root and, within its allowance, its values.
 type wholeSizes struct {
 	leaves  *walk // lazy original leaf measurements shared by all sizes of this report
 	fits    bool  // proven within the allowance without counting
@@ -1300,6 +1302,15 @@ type rawJSON struct {
 func (r rawJSON) MarshalJSON() ([]byte, error) { return compactJSON(r.value) }
 
 var rawJSONType = reflect.TypeFor[rawJSON]()
+
+// binaryItem is whether a list item is bytes, which a copy leaves out as main's did: a byte slice
+// or array, or one resolve wrapped with its original ([N]byte, nil []byte), which main held as []byte.
+func binaryItem(item reflect.Value) bool {
+	if item.Type() == rawJSONType {
+		item = reflect.ValueOf(item.Interface().(rawJSON).value)
+	}
+	return (item.Kind() == reflect.Slice || item.Kind() == reflect.Array) && item.Type().Elem().Kind() == reflect.Uint8
+}
 
 func captureSize(v any) int {
 	if text, ok := v.(string); ok {
@@ -1808,7 +1819,7 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 			if item.Kind() == reflect.Interface && !item.IsNil() {
 				item = item.Elem()
 			}
-			if !w.resolve && (item.Kind() == reflect.Slice || item.Kind() == reflect.Array) && item.Type().Elem().Kind() == reflect.Uint8 {
+			if !w.resolve && binaryItem(item) {
 				if w.layoutsOn {
 					skips = append(skips, len(list))
 				}
