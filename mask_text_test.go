@@ -63,13 +63,14 @@ func TestMaskingGuaranteeOverVariants(t *testing.T) {
 		}
 		return m
 	}
+	compiled := compileRules()
 	check := func(v string) string {
-		own, ok := ownView(v).spans(redactRules, compiledRules)
-		folded, ok2 := foldedView(v).spans(redactRules, compiledRules)
+		own, ok := ownView(v).spans(redactRules, compiled)
+		folded, ok2 := foldedView(v).spans(redactRules, compiled)
 		if !ok || !ok2 {
 			return "timed out"
 		}
-		if got, want := applySpans(v, own), maskPlain(redactRules, compiledRules, v); got != want {
+		if got, want := applySpans(v, own), maskPlain(redactRules, compiled, v); got != want {
 			return fmt.Sprintf("own spans give %q, the plain engine %q", got, want)
 		}
 		merged := covered(mergeSpans(own, folded))
@@ -161,5 +162,26 @@ func TestMaskPlainPathWhenFoldedViewEqualsText(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("check ran %d times, want 1 (plain path)", calls)
+	}
+}
+
+// Masking 4 KB of prose or of digit-dense text, alone and from every CPU at once.
+func BenchmarkMaskBuiltIn(b *testing.B) {
+	for _, tc := range []struct{ name, text string }{
+		{"prose", strings.Repeat("Where is my order? Reach me at jane.doe@example.com or +1 415 555 0100. ", 57)},
+		{"digits", strings.Repeat("1 22 333 4444 55555 +1 (2) 3-4 5.6 7:8 ", 105)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			for b.Loop() {
+				maskBuiltIn(tc.text)
+			}
+		})
+		b.Run(tc.name+"/parallel", func(b *testing.B) {
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					maskBuiltIn(tc.text)
+				}
+			})
+		})
 	}
 }

@@ -60,9 +60,13 @@ func (s starter) possible(set asciiSet) bool {
 
 // eachMatch passes rule r's matches in chars to fn in order: the matches a scan of the whole text
 // with the rule's pattern finds, those its check rejects included. re is the pattern anchored
-// with \G, tried only where r.starts says a match can begin. re.MatchTimeout bounds each search
-// for the next match, all the starts it tries together, as it bounded one scan. The error names
-// the limit only: regexp2's own quotes the whole text, and it goes to the app's onError.
+// with \G, tried only where r.starts says a match can begin.
+//
+// Each search for the next match, all the starts it tries together, gets the time one regexp2 scan
+// got: re.MatchTimeout plus up to regexp2.DefaultClockPeriod, as regexp2 reads a clock that ticks
+// that often. That clock can also end a try that ran for microseconds, so a timeout before the
+// search has used re.MatchTimeout gets one more try. The error names the limit only: regexp2's own
+// quotes the whole text, and it goes to the app's onError.
 func eachMatch(r *redactRule, re *regexp2.Regexp, chars []rune, fn func(*regexp2.Match)) error {
 	searching := time.Now()
 	for at := 0; ; {
@@ -71,11 +75,14 @@ func eachMatch(r *redactRule, re *regexp2.Regexp, chars []rune, fn func(*regexp2
 			return nil
 		}
 		m, err := re.FindRunesMatchStartingAt(chars, p)
+		if err != nil && time.Since(searching) < re.MatchTimeout {
+			m, err = re.FindRunesMatchStartingAt(chars, p)
+		}
 		if err != nil {
 			return fmt.Errorf("match timeout after %v", re.MatchTimeout)
 		}
 		if m == nil {
-			if time.Since(searching) > re.MatchTimeout {
+			if time.Since(searching)-regexp2.DefaultClockPeriod > re.MatchTimeout {
 				return fmt.Errorf("match timeout after %v", re.MatchTimeout)
 			}
 			at = p + 1

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"weak"
@@ -252,7 +253,7 @@ func TestRedactionTimeoutSendsPlaceholder(t *testing.T) {
 	if got := seen.all(); len(got) != 1 || got[0] != (ErrorInfo{Kind: KindRedactionTimeout, Where: "redaction pattern slow"}) {
 		t.Fatalf("hook saw %+v", got)
 	}
-	for _, re := range compiledRules {
+	for _, re := range compileRules() {
 		if re.MatchTimeout != redactMatchTimeout*raceSlowdown {
 			t.Fatal("a built-in pattern has no timeout")
 		}
@@ -566,9 +567,9 @@ func TestAgentTextWithheldOnMaskingTimeout(t *testing.T) {
 	// Rule 0 runs only where "-----BEGIN" starts.
 	slow := regexp2.MustCompile(`\G(?:-----BEGIN(a+)+$)`, regexp2.None)
 	slow.MatchTimeout = time.Millisecond
-	saved := compiledRules[0]
-	compiledRules[0] = slow
-	t.Cleanup(func() { compiledRules[0] = saved })
+	saved := ruleSets
+	ruleSets = &sync.Pool{New: func() any { rules := compileRules(); rules[0] = slow; return &rules }}
+	t.Cleanup(func() { ruleSets = saved })
 	o := &options{}
 	if got := o.maskedText("-----BEGIN"+strings.Repeat("a", 40)+"!", maxTextLength); got != "" {
 		t.Fatalf("maskedText = %q, want it withheld", got)

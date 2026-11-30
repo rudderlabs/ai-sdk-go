@@ -2,6 +2,7 @@ package rudderstackai
 
 import (
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -63,14 +64,18 @@ var redactRules = []redactRule{
 	{name: "card_trailing_group", pattern: `(?<![0-9])[0-9](?:[ -]?[0-9]){12,18}(?![0-9])`, token: "card", check: checkCardTrailingGroup, starts: starter{any: anyDigit, next: digitRunStarts}},
 }
 
-var compiledRules = func() []*regexp2.Regexp {
+func compileRules() []*regexp2.Regexp {
 	out := make([]*regexp2.Regexp, len(redactRules))
 	for i, r := range redactRules {
 		out[i] = regexp2.MustCompile(`\G(?:`+r.pattern+`)`, regexp2.None)
 		out[i].MatchTimeout = redactMatchTimeout * raceSlowdown
 	}
 	return out
-}()
+}
+
+// ruleSets gives each goroutine that is masking its own compiled rules: regexp2 takes a lock on
+// the Regexp for every match call, and goroutines sharing one queue on it.
+var ruleSets = &sync.Pool{New: func() any { rules := compileRules(); return &rules }}
 
 func digits(s string) string {
 	var b strings.Builder
@@ -179,7 +184,11 @@ func checkIBAN(m string) bool {
 
 // maskBuiltIn replaces emails, phone numbers, cards, IPs, IDs and keys/tokens with tokens. When a
 // pattern runs out of time the whole text becomes redactionTimedOut (reported).
-func maskBuiltIn(text string) string { return maskWith(redactRules, compiledRules, text) }
+func maskBuiltIn(text string) string {
+	rules := ruleSets.Get().(*[]*regexp2.Regexp)
+	defer ruleSets.Put(rules)
+	return maskWith(redactRules, *rules, text)
+}
 
 func maskWith(rules []redactRule, compiled []*regexp2.Regexp, text string) string {
 	if isFolded(text) {
