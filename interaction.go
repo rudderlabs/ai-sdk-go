@@ -261,12 +261,20 @@ func (i *Interaction) foldToolLocked(t *recordedTool) *recordedTool {
 			return g
 		}
 	}
+	g := asFoldedTotals(t)
+	i.toolOverflow = append(i.toolOverflow, g)
+	return g
+}
+
+// asFoldedTotals is a copy of t with its outcome moved into folded group totals. A settled call kept
+// past the cap restores into its group, so it is written this way: released readers ignore those
+// keys, as they ignored that outcome.
+func asFoldedTotals(t *recordedTool) *recordedTool {
 	g := new(recordedTool)
 	*g = *t
 	g.err, g.errorType, g.duration = nil, "", nil
 	g.foldErrors, g.foldErrorTypes, g.foldMeasured, g.foldMS, g.foldMaxMS = nil, nil, 0, 0, 0
 	foldRecord(g, t)
-	i.toolOverflow = append(i.toolOverflow, g)
 	return g
 }
 
@@ -3068,7 +3076,11 @@ func (i *Interaction) snapshotLocked() (PausedInteraction, bool) {
 		snapshot.PendingCalls = append(snapshot.PendingCalls, p)
 	}
 	for _, t := range i.tools {
-		p := pendingTool(t)
+		w := t
+		if t.capped && t.settled {
+			w = asFoldedTotals(t)
+		}
+		p := pendingTool(w)
 		if t.capped {
 			p["overflow"] = true
 		}

@@ -183,6 +183,54 @@ func TestSDK6951SnapshotStaysReadableByMain(t *testing.T) {
 	}
 }
 
+// A settled call kept past the cap restores into its group, so its outcome is written as group
+// totals: main ignores them, as it ignored that outcome, instead of multiplying it by later calls.
+func TestSDK6951WritesSettledPastCapOutcomeAsGroupTotals(t *testing.T) {
+	r := sdk6951Setup(t)
+	client := &sdk6111ReenterClient{recorder: r, event: "ai_response_received"}
+	_, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Analytics: client})
+	i.RecordCall(LLMCall{Provider: "openai", Model: "m", InputTokens: 10})
+	client.reenter = func() {
+		i.RecordToolCalls(ToolCall{ID: "x", Name: "lookup"})
+		// Kept past the cap, as a pause may wait on it; its failure arrives in the same delivery.
+		i.RecordToolCalls(ToolCall{ID: "y", Name: "lookup"})
+		i.RecordToolResult("y", ToolResult{Error: Ptr(true), Duration: Ptr(100 * time.Millisecond)})
+	}
+	paused, ok := i.Pause(PauseOptions{})
+	if !ok {
+		t.Fatal("pause")
+	}
+	var s PausedInteraction
+	if err := json.Unmarshal([]byte(mustJSON(paused)), &s); err != nil {
+		t.Fatal(err)
+	}
+	var kept map[string]any
+	for _, p := range s.PendingTools {
+		if p["tool_call_id"] == "y" {
+			kept = p
+		}
+	}
+	want := map[string]any{"overflow": true, "settled": true, "error_count": 1.0, "error_types": map[string]any{"api_error": 1.0},
+		"measured_count": 1.0, "total_duration_ms": 100.0, "max_duration_ms": 100.0}
+	for key, v := range want {
+		if !reflect.DeepEqual(kept[key], v) {
+			t.Errorf("y[%s] = %v, want %v", key, kept[key], v)
+		}
+	}
+	for _, key := range []string{"error", "error_type", "duration_ms"} {
+		if _, has := kept[key]; has {
+			t.Errorf("y has %s, which main reads as the outcome of its whole group", key)
+		}
+	}
+	r = sdk6951Setup(t)
+	_, restored := StartInteraction(context.Background(), InteractionOptions{Resume: &s})
+	restored.RecordToolCalls(ToolCall{ID: "z", Name: "lookup", Error: Ptr(false)})
+	restored.RecordToolCalls(ToolCall{ID: "w", Name: "lookup", Error: Ptr(false)})
+	restored.End(EndOptions{})
+	sdk6951Breakdown(t, r, map[string]any{"tool_name": "lookup", "call_count": 4, "error_count": 1, "error_types": map[string]any{"api_error": 1},
+		"duration_ms": 100, "measured_count": 1, "max_duration_ms": 100})
+}
+
 // Released readers ignore an error_types key on a pending call record; so does this one.
 func TestSDK6951IgnoresErrorTypesOnPendingCalls(t *testing.T) {
 	r := sdk6951Setup(t)
