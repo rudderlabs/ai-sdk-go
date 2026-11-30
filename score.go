@@ -178,7 +178,7 @@ func sendStandalone(cv *contextValues, event, userID, anonymousID string, client
 	if msgContext == nil {
 		msgContext, roots = cv.appContext(), cv.appRoots()
 	}
-	emitAI(client, event, id.userID, id.anonymousID, props, withSessionID(appValueMapRoots(msgContext, roots), id.sessionID), IntegrationManual, time.Now())
+	emitAI(client, event, id.userID, id.anonymousID, props, appValueMapRoots(withSessionID(msgContext, id.sessionID), roots), IntegrationManual, time.Now())
 }
 
 // Classifier kinds for [TrackClassificationOptions.Classifier].

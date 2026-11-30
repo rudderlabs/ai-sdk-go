@@ -599,15 +599,22 @@ func (i *Interaction) messageContext() map[string]any {
 	for k, root := range contextRoots(i.ctxOwn, i.ctxOwn, i.ctxRoots) {
 		roots[k] = root
 	}
-	return withSessionID(appValueMapRoots(fillContext(i.ctxOwn, i.ctxFill), roots), i.sessionID)
+	return appValueMapRoots(withSessionID(fillContext(i.ctxOwn, i.ctxFill), i.sessionID), roots)
 }
 
 // snapshotContext is the message context in the JSON form events send it, without the cookie
 // session and the keys the SDK sets itself. It can run app MarshalJSON: never call it under i.mu.
 func (i *Interaction) snapshotContext() (form map[string]any, sessionHidden bool) {
+	raw := i.msgContext
+	if len(i.ctxFill) > 0 {
+		raw = fillContext(i.ctxOwn, i.ctxFill)
+	}
+	_, sessionSet := raw["sessionId"]
 	msgContext := i.messageContext()
+	_, sessionKept := msgContext["sessionId"]
+	sessionHidden = sessionSet && !sessionKept
 	if len(msgContext) == 0 {
-		return nil, false
+		return nil, sessionHidden
 	}
 	leave := i.enterCallback(false) // a serializer that pauses is refused, as during delivery
 	defer leave()
