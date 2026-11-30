@@ -212,13 +212,15 @@ func TestSharedGraphsFinishWithinBounds(t *testing.T) {
 					Properties: func(args map[string]any, result any) map[string]any { return map[string]any{"result": result} }}}}
 				r := setupAI(t, WithEmitSpans(spans), WithLLMCallEvents(true), WithCaptureContent(true), WithEventRules(rule))
 				bounded(t, func() {
-					if n := nodeCount(captureContent(graph)); n != maxWalkNodes {
+					// Within the budget, less the few values the depth cap leaves out, counted once.
+					near := func(n int) bool { return n <= maxWalkNodes && n > maxWalkNodes-10 }
+					if n := nodeCount(captureContent(graph)); !near(n) {
 						t.Errorf("captureContent kept %d values", n)
 					}
-					if n := nodeCount(captureAttributes(map[string]any{"a": graph})["a"]); n != maxWalkNodes {
+					if n := nodeCount(captureAttributes(map[string]any{"a": graph})["a"]); !near(n) {
 						t.Errorf("span attribute kept %d values", n)
 					}
-					if n := nodeCount(captureContent(map[string]any{"a": graph})); n != maxWalkNodes {
+					if n := nodeCount(captureContent(map[string]any{"a": graph})); !near(n) {
 						t.Errorf("span context kept %d values", n)
 					}
 					// The app context itself reaches product events through jsonSafe, as before: not captured content.
@@ -963,5 +965,38 @@ func TestToolCallHolderIsNoRuleSeed(t *testing.T) {
 	key, _ := serializerIdentity(reflect.ValueOf(holder))
 	if _, seeded := captureValueFields(holder).memo[key]; seeded {
 		t.Fatal("the holder is a rule seed")
+	}
+}
+
+// Every copy counts what its resolution left out once: custom properties whose plain values
+// follow left-out ones, a list whose every item was left out, and keys that cannot be named.
+func TestCopiesCountLeftOutValues(t *testing.T) {
+	for _, spans := range []bool{false, true} {
+		setupAI(t, WithEmitSpans(spans))
+		funcs := make([]any, maxWalkNodes)
+		for n := range funcs {
+			funcs[n] = func() {}
+		}
+		if _, kept := captureProperties(map[string]any{"a": map[string]any{"f": funcs}, "b": "plain"})["b"]; kept && !spans {
+			// In legacy mode functions in a list are left out; with spans they are null placeholders.
+			t.Errorf("spans=%t: a plain property kept after left-out values spent the budget", spans)
+		}
+		self := make([]any, maxWalkNodes)
+		for n := range self {
+			self[n] = self
+		}
+		result := map[string]any{"a": self, "z": 1}
+		if _, kept := captureValue(result).value.(map[string]any)["z"]; kept {
+			t.Errorf("spans=%t: z kept after a list of left-out items", spans)
+		}
+		keys := map[any]any{"z": 1}
+		for n := range maxWalkNodes {
+			keys[[1]int{n}] = n
+		}
+		if spans { // legacy mode drops a map with an unsupported key type whole
+			if got, _ := captureValue(map[string]any{"m": keys}).value.(map[string]any)["m"].(map[string]any); got["z"] != nil {
+				t.Errorf("spans=%t: z kept after unnamed keys spent the budget", spans)
+			}
+		}
 	}
 }
