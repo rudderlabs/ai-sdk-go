@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.0](https://github.com/rudderlabs/ai-sdk-go/compare/cmd/aicheck/v0.8.1...cmd/aicheck/v0.9.0) (2026-12-07)
+
+
+### Features
+
+* **check:** accept the .NET SDK's events [SDK-7490] ([#141](https://github.com/rudderlabs/ai-sdk-go/issues/141)) ([f06d3cf](https://github.com/rudderlabs/ai-sdk-go/commit/f06d3cf01074903d5e6bb0203f3b8fa96d4f9e8f))
+
 ## [0.8.1](https://github.com/rudderlabs/ai-sdk-go/compare/cmd/aicheck/v0.8.0...cmd/aicheck/v0.8.1) (2026-11-27)
 
 
