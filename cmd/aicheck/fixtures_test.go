@@ -37,8 +37,8 @@ type fixtureCase struct {
 	Stdout   *string  `json:"stdout"`
 }
 
-// TestFixtures runs every case of spec/fixtures/migration-check-v0.1.json (shared with the Node.js
-// and Python checkers) and compares the exit code and stdout.
+// TestFixtures runs every case of spec/fixtures/migration-check-v0.1.json (shared with the Node.js,
+// Python and .NET checkers) and compares the exit code and stdout.
 func TestFixtures(t *testing.T) {
 	fixtures := filepath.Join(repoRoot(t), "spec", "fixtures")
 	b, err := os.ReadFile(filepath.Join(fixtures, "migration-check-v0.1.json"))
