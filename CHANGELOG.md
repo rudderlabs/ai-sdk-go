@@ -18,6 +18,13 @@
 - SDK-5989: add `OneShot: true` on interactions and tasks, using the interaction ID as conversation ID when no thread exists. Existing chat defaults retain a separate generated ID.
 - SDK-5989: extend the shared client schemas, documentation and checker fixtures for web/mobile prompts, actionable suggestions, scoped feedback, exports, conversation/agent controls, limits and declared client tool events.
 
+## [0.18.1](https://github.com/rudderlabs/ai-sdk-go/compare/v0.18.0...v0.18.1) (2026-12-07)
+
+
+### Documentation
+
+* **spec:** correct the .NET checker invocation and changelog wording [SDK-7490] ([#142](https://github.com/rudderlabs/ai-sdk-go/issues/142)) ([74afb50](https://github.com/rudderlabs/ai-sdk-go/commit/74afb5043cd3afdb0b45d8e72c665305afe7dc06))
+
 ## [0.18.0](https://github.com/rudderlabs/ai-sdk-go/compare/v0.17.0...v0.18.0) (2026-12-07)
 
 
