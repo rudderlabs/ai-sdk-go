@@ -19,7 +19,7 @@ import (
 const specVersion = "0.4.0"
 
 var (
-	sdkNames   = []string{"@rudderstack/ai", "ai-sdk-go", "rudderstack-ai"} // context.wrapperLibrary.name: Node.js, Go, Python
+	sdkNames   = []string{"@rudderstack/ai", "ai-sdk-dotnet", "ai-sdk-go", "rudderstack-ai"} // context.wrapperLibrary.name: Node.js, .NET, Go, Python
 	specEvents = set("ai_user_prompt_created", "ai_response_received", "ai_task_started", "ai_user_action",
 		"ai_interaction_classified", "ai_interaction_scored", "ai_llm_response_received", "ai_limit_reached")
 	clientCopies    = set("ai_user_prompt_created", "ai_response_received", "ai_user_action")
