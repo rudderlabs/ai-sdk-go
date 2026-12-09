@@ -78,7 +78,6 @@ func TestLateResultAfterToolRuleRetention(t *testing.T) {
 				child := &fixtureSerializer{Fields: make([]byte, 1<<20), Output: "visible"}
 				result := map[string]any{"child": child}
 				i.RecordToolResult("t", ToolResult{Result: result, Error: Ptr(false)})
-				clear(result) // the result root itself is retained apart from seeds
 				return weak.Make(child)
 			}()
 			fixtureGC()
@@ -111,7 +110,6 @@ func TestLateResultAfterFrozenToolRuleRetention(t *testing.T) {
 		child := &fixtureSerializer{Fields: make([]byte, 1<<20), Output: "visible"}
 		result := map[string]any{"child": child}
 		i.RecordToolResult("t", ToolResult{Result: result, Error: Ptr(false)})
-		clear(result) // the result root itself is retained apart from seeds
 		return weak.Make(child)
 	}()
 	fixtureGC()

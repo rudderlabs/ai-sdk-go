@@ -2201,20 +2201,19 @@ func (i *Interaction) recordToolCalls(fromSpan, outputFailure bool, calls ...Too
 			fillString(&tool.mcpServer, server)
 			fillString(&tool.parentTool, call.ParentTool)
 			fillString(&tool.agentName, call.AgentName)
-			seeds := captured[n].memo
-			if tool.fired || tool.ruleOutcome != nil {
-				seeds = nil // its rule ran: seeds would only hold this report's objects
-			}
 			if tool.args == nil {
 				tool.args = call.Args
 				m, _ := captured[n].value.(map[string]any)
-				tool.argsContent = captureReport{value: m["args"], size: captured[n].sizes["args"], memo: seeds, layouts: captured[n].layouts}
+				tool.argsContent = captureReport{value: m["args"], size: captured[n].sizes["args"], memo: captured[n].memo, layouts: captured[n].layouts}
 			}
 			if call.Result != nil && !tool.hasResult {
 				m, _ := captured[n].value.(map[string]any)
-				tool.resultContent = captureReport{value: m["result"], size: captured[n].sizes["result"], memo: seeds, layouts: captured[n].layouts}
+				tool.resultContent = captureReport{value: m["result"], size: captured[n].sizes["result"], memo: captured[n].memo, layouts: captured[n].layouts}
 			}
 			mergeToolResult(tool, ToolResult{Error: call.Error, ErrorType: call.ErrorType, Duration: call.Duration, Result: call.Result}, call.Result != nil, outputFailure)
+			if tool.fired || tool.ruleOutcome != nil {
+				tool.releaseRuleInputs() // its rule ran: nothing reads its inputs again
+			}
 			fire = append(fire, tool)
 		}
 		i.unlock()
@@ -2288,12 +2287,12 @@ func (i *Interaction) recordToolResult(id string, result ToolResult, hasResult, 
 		} else if tool != nil {
 			tool.resultSeen = true
 			if hasResult && !tool.hasResult {
-				if tool.fired || tool.ruleOutcome != nil {
-					content.memo = nil // its rule ran: seeds would only hold this report's objects
-				}
 				tool.resultContent = content
 			}
 			mergeToolResult(tool, result, hasResult, outputFailure)
+			if tool.fired || tool.ruleOutcome != nil {
+				tool.releaseRuleInputs() // its rule ran: nothing reads its inputs again
+			}
 		}
 		i.mu.Unlock()
 		if tool != nil {
