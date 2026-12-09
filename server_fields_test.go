@@ -130,6 +130,53 @@ func TestCallTimingPreservesZeroAndFalse(t *testing.T) {
 	}
 }
 
+func TestRecordCallMarksAnswerFirstToken(t *testing.T) {
+	ms := time.Millisecond
+	// Each call: start, first token and end, from the interaction start.
+	timed := func(start, first, end time.Duration, errorType string) func(*Interaction) LLMCall {
+		return func(i *Interaction) LLMCall {
+			return LLMCall{Model: "m", ErrorType: errorType, StartedAt: i.started.Add(start), FirstTokenAt: i.started.Add(first), EndedAt: i.started.Add(end)}
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		calls []func(*Interaction) LLMCall
+		want  any
+	}{
+		{"one call", []func(*Interaction) LLMCall{timed(10*ms, 30*ms, 50*ms, "")}, int64(30)},
+		{"earliest wins", []func(*Interaction) LLMCall{timed(10*ms, 40*ms, 50*ms, ""), timed(10*ms, 20*ms, 60*ms, "")}, int64(20)},
+		{"before the interaction", []func(*Interaction) LLMCall{timed(-time.Second, -500*ms, 10*ms, "")}, nil},
+		{"failed call", []func(*Interaction) LLMCall{timed(10*ms, 30*ms, 50*ms, "rate_limit")}, nil},
+		{"cancelled call", []func(*Interaction) LLMCall{timed(10*ms, 30*ms, 50*ms, "cancelled")}, nil},
+		{"timeout call", []func(*Interaction) LLMCall{timed(10*ms, 30*ms, 50*ms, "timeout")}, nil},
+		{"before the call", []func(*Interaction) LLMCall{timed(20*ms, 10*ms, 50*ms, "")}, nil},
+		{"after the call", []func(*Interaction) LLMCall{timed(10*ms, 60*ms, 50*ms, "")}, nil},
+		{"at call start", []func(*Interaction) LLMCall{timed(10*ms, 10*ms, 50*ms, "")}, int64(10)},
+		{"at call end", []func(*Interaction) LLMCall{timed(10*ms, 50*ms, 50*ms, "")}, int64(50)},
+		{"missing call start", []func(*Interaction) LLMCall{func(i *Interaction) LLMCall {
+			return LLMCall{Model: "m", FirstTokenAt: i.started.Add(30 * ms), EndedAt: i.started.Add(50 * ms)}
+		}}, nil},
+		{"missing first token", []func(*Interaction) LLMCall{func(i *Interaction) LLMCall {
+			return LLMCall{Model: "m", StartedAt: i.started.Add(10 * ms), EndedAt: i.started.Add(50 * ms)}
+		}}, nil},
+		{"default call end with empty output", []func(*Interaction) LLMCall{func(i *Interaction) LLMCall {
+			return LLMCall{Model: "m", StartedAt: i.started, FirstTokenAt: i.started}
+		}}, int64(0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := setupAI(t)
+			_, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+			for _, call := range tc.calls {
+				i.RecordCall(call(i))
+			}
+			i.End(EndOptions{})
+			if got := r.response(t)["time_to_first_token_ms"]; got != tc.want {
+				t.Fatalf("time_to_first_token_ms=%v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestCreditHookCanInspectAndUpdateInteraction(t *testing.T) {
 	var i *Interaction
 	blocked := false

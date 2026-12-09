@@ -28,7 +28,7 @@ func TestCallContentMaskedAndGated(t *testing.T) {
 		Provider: "openai", Model: "gpt-4.1-mini", InputTokens: 1, ResponseID: "a",
 		InputMessages:   []GenAIMessage{textMessage("user", "mail ann@example.com")},
 		OutputText:      "to bob@example.com",
-		OutputToolCalls: []GenAIToolCall{{Name: "look", Arguments: `{"e":"cy@example.com"}`}, {Name: "noop"}, {}},
+		OutputToolCalls: []GenAIToolCall{{Name: "look", ID: "call_1", Arguments: `{"e":"cy@example.com"}`}, {Name: "noop", ID: "dan@example.com"}, {ID: "unnamed"}},
 	})
 	i.End(EndOptions{})
 	got := callEvents(t, r)
@@ -46,6 +46,9 @@ func TestCallContentMaskedAndGated(t *testing.T) {
 	calls := p["output_tool_calls"].([]any)
 	if len(calls) != 2 || calls[0].(map[string]any)["arguments"].(map[string]any)["e"] != "[email]" || calls[1].(map[string]any)["arguments"] != nil {
 		t.Fatalf("%v", calls)
+	}
+	if calls[0].(map[string]any)["id"] != "call_1" || calls[1].(map[string]any)["id"] != "[email]" {
+		t.Fatalf("tool-call ids not kept and masked: %v", calls)
 	}
 }
 

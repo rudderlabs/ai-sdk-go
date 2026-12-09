@@ -210,7 +210,7 @@ func TestStreamUnknownUsageAndCapturedTools(t *testing.T) {
 			if len(calls) != 1 {
 				t.Fatalf("calls=%d, want one", len(calls))
 			}
-			wantTools := []rudderstackai.GenAIToolCall{{Name: "lookup", Arguments: map[string]any{"q": "value"}}}
+			wantTools := []rudderstackai.GenAIToolCall{{Name: "lookup", ID: "id", Arguments: map[string]any{"q": "value"}}}
 			if got := observer.toolCalls(); !reflect.DeepEqual(got, wantTools) {
 				t.Fatalf("captured tool arguments=%v", got)
 			}

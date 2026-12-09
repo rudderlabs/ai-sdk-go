@@ -546,6 +546,9 @@ func finishWrapperSpan(s *Span, call LLMCall, content *callContent) {
 		for _, raw := range content.outputToolCalls {
 			t := raw.(map[string]any)
 			p := map[string]any{"type": "tool_call", "name": t["name"]}
+			if v, ok := t["id"]; ok {
+				p["id"] = v
+			}
 			if v, ok := t["arguments"]; ok {
 				p["arguments"] = v
 			}

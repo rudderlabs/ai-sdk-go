@@ -35,10 +35,12 @@ type GenAIMessage struct {
 	Parts []GenAIPart `json:"parts"`
 }
 
-// GenAIToolCall is a tool call the model requested. Arguments is any JSON value; a string that
-// is valid JSON is parsed. Nil sends no arguments.
+// GenAIToolCall is a tool call the model requested. ID is the provider's tool-call ID, the
+// call's tool_call_id; "" sends none. Arguments is any JSON value; a string that is valid JSON
+// is parsed. Nil sends no arguments.
 type GenAIToolCall struct {
 	Name      string `json:"name"`
+	ID        string `json:"id,omitempty"`
 	Arguments any    `json:"arguments,omitempty"`
 }
 
@@ -2279,11 +2281,12 @@ func captureCallContent(inputMessages []GenAIMessage, outputText string, outputT
 		for _, value := range calls {
 			m, _ := value.(map[string]any)
 			name, _ := m["name"].(string)
+			id, _ := m["id"].(string)
 			args, present := m["arguments"]
 			if present && args == nil {
 				args = json.RawMessage("null")
 			}
-			outputToolCalls = append(outputToolCalls, GenAIToolCall{Name: name, Arguments: args})
+			outputToolCalls = append(outputToolCalls, GenAIToolCall{Name: name, ID: id, Arguments: args})
 		}
 	}
 	content := &callContent{}
@@ -2308,6 +2311,9 @@ func captureCallContent(inputMessages []GenAIMessage, outputText string, outputT
 			continue
 		}
 		call := map[string]any{"name": t.Name}
+		if t.ID != "" {
+			call["id"] = t.ID
+		}
 		if t.Arguments != nil {
 			call["arguments"] = stripBinary(t.Arguments)
 		}
@@ -2318,16 +2324,19 @@ func captureCallContent(inputMessages []GenAIMessage, outputText string, outputT
 		keep := true
 		for _, value := range calls {
 			call := value.(map[string]any)
-			// Tool-call fields follow GenAIToolCall's order: name, then arguments.
-			masked, ok := maskValue(capStrings([]any{call["name"], call["arguments"]}, &hit))
+			// Tool-call fields follow GenAIToolCall's order: name, id, then arguments.
+			masked, ok := maskValue(capStrings([]any{call["name"], call["id"], call["arguments"]}, &hit))
 			if !ok {
 				keep = false
 				break
 			}
 			fields := masked.([]any)
 			call["name"] = fields[0]
+			if _, present := call["id"]; present {
+				call["id"] = fields[1]
+			}
 			if _, present := call["arguments"]; present {
-				call["arguments"] = fields[1]
+				call["arguments"] = fields[2]
 			}
 		}
 		if keep {

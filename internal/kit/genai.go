@@ -175,7 +175,7 @@ func ToolCalls(calls []rudderstackai.ToolCall) []rudderstackai.GenAIToolCall {
 	var out []rudderstackai.GenAIToolCall
 	for _, t := range calls {
 		if t.Name != "" {
-			out = append(out, rudderstackai.GenAIToolCall{Name: t.Name, Arguments: t.Args})
+			out = append(out, rudderstackai.GenAIToolCall{Name: t.Name, ID: t.ID, Arguments: t.Args})
 		}
 	}
 	return out

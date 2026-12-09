@@ -57,7 +57,14 @@ func TestSpansOffOriginMainDifferential(t *testing.T) {
 				t.Fatal(err)
 			}
 			rudderstackai.Flush(context.Background())
-			got, err := json.Marshal(normalise(rec.all(), false, true))
+			events := normalise(rec.all(), false, true, false)
+			// The recording predates tool-call ids in output_tool_calls (SDK-7547).
+			for _, e := range events {
+				for _, call := range objs0(obj0(e["properties"])["output_tool_calls"]) {
+					delete(call, "id")
+				}
+			}
+			got, err := json.Marshal(events)
 			if err != nil {
 				t.Fatal(err)
 			}

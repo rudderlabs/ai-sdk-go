@@ -108,7 +108,7 @@ func num(v any) float64 { f, _ := v.(float64); return f }
 const chatBody = `{"model":"gpt-4.1-mini","messages":[{"role":"user","content":"hi"}]}`
 
 func TestChatResponse(t *testing.T) {
-	rec, llm := setup(t)
+	rec, llm := setup(t, rudderstackai.WithCaptureContent(true))
 	client := newClient(llm, rudderopenai.WithProvider("litellm"))
 	llm.Script("openai.chat", reply(t, `{"headers":{"x-litellm-response-cost":"0.5","x-litellm-model-name":"openai/gpt-4.1-mini-2025"},"json":{
 		"id":"c1","model":"alias","service_tier":"priority",
@@ -131,6 +131,13 @@ func TestChatResponse(t *testing.T) {
 	}
 	if got := one(t, events, "ai_response_received")["tool_call_count"]; num(got) != 2 {
 		t.Errorf("tool_call_count %v", got)
+	}
+	var ids []any
+	for _, tc := range call["output_tool_calls"].([]any) {
+		ids = append(ids, tc.(obj)["id"])
+	}
+	if fmt.Sprint(ids) != "[t1 t2]" {
+		t.Errorf("output_tool_calls ids %v", ids)
 	}
 }
 

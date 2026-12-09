@@ -168,6 +168,23 @@ func TestSpanContentMaskOnceAndOverflow(t *testing.T) {
 	}
 }
 
+func TestWrapperSpanToolCallID(t *testing.T) {
+	r := setupAI(t, WithEmitSpans(true), WithCaptureContent(true))
+	ctx, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+	_, s := beginWrapperSpan(ctx, i, time.Now())
+	i.recordWrapperCall(LLMCall{Provider: "openai", Model: "m", OutputToolCalls: []GenAIToolCall{{Name: "lookup", ID: "call_1", Arguments: `{"q":"x"}`}, {Name: "noop"}}}, s, 200)
+	i.End(EndOptions{})
+	spans := r.named("ai_otel_span")
+	if len(spans) != 1 {
+		t.Fatalf("spans=%d", len(spans))
+	}
+	got := mustJSON(spanAttributes(spans[0].Properties)["gen_ai.output.messages"])
+	want := `[{"parts":[{"arguments":{"q":"x"},"id":"call_1","name":"lookup","type":"tool_call"},{"name":"noop","type":"tool_call"}],"role":"assistant"}]`
+	if got != want {
+		t.Fatalf("output messages %s, want %s", got, want)
+	}
+}
+
 func TestPrimitiveMapKeyStringParity(t *testing.T) {
 	setupAI(t, WithEmitSpans(true))
 	got := stripBinary(map[any]any{1e21: "large", 1e-7: "small", math.Inf(1): "infinite", math.Copysign(0, -1): "zero", true: "bool"})

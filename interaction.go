@@ -1702,6 +1702,10 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 		latency = Ptr(max(ended.Sub(call.StartedAt), 0))
 		if !call.FirstTokenAt.IsZero() && !call.FirstTokenAt.Before(call.StartedAt) && !call.FirstTokenAt.After(ended) {
 			ttft = Ptr(call.FirstTokenAt.Sub(call.StartedAt))
+			// The answer's first token, as a wrapper marks it; a failed attempt's is not the answer's.
+			if call.ErrorType == "" {
+				i.firstTokenAtLocked(call.FirstTokenAt)
+			}
 		}
 	}
 	r := &recordedCall{
@@ -4403,6 +4407,10 @@ func (i *Interaction) keepsText() bool {
 func (i *Interaction) firstTokenAt(at time.Time) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	i.firstTokenAtLocked(at)
+}
+
+func (i *Interaction) firstTokenAtLocked(at time.Time) {
 	if i.ended || i.pausing || !i.pausedAt.IsZero() {
 		return
 	}
