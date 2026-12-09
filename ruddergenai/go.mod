@@ -5,7 +5,7 @@ go 1.26.11
 require (
 	github.com/rudderlabs/ai-sdk-go v0.18.1 // x-release-please-version
 	github.com/rudderlabs/analytics-go/v4 v4.5.1
-	google.golang.org/genai v1.72.0
+	google.golang.org/genai v1.67.0
 )
 
 require (
