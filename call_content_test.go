@@ -161,6 +161,21 @@ func TestTrimInputMessagesDropsOldestAfterSystem(t *testing.T) {
 	}
 }
 
+func TestTrimInputMessagesKeepsNoDroppedMessageAlive(t *testing.T) {
+	msg := func(role string) any { return map[string]any{"role": role, "content": strings.Repeat("x", 100)} }
+	in := []any{msg("system"), msg("user"), msg("assistant"), msg("user"), msg("assistant"), msg("user")}
+	out, ok := trimInputMessages(in, 4*byteSize(in[1]))
+	if !ok || len(out) != 2 {
+		t.Fatalf("ok=%v len=%d", ok, len(out))
+	}
+	// The fitted properties hold out for the event's life: past its length, nothing may stay.
+	for n, m := range out[len(out):cap(out)] {
+		if m != nil {
+			t.Fatalf("backing array keeps a dropped message at %d", len(out)+n)
+		}
+	}
+}
+
 func TestTrimInputMessagesShortensSystemLast(t *testing.T) {
 	msg := func(role, text string) any {
 		return map[string]any{"role": role, "parts": []any{map[string]any{"type": "text", "content": text}}}

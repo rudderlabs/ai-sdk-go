@@ -2421,13 +2421,14 @@ func trimInputMessages(messages []any, over int) ([]any, bool) {
 			break
 		}
 	}
-	// Count the drops, then splice once: a splice per drop is quadratic in messages.
+	// Count the drops, then splice once: a splice per drop is quadratic in messages. Delete zeroes
+	// the vacated tail, so the result keeps no dropped message alive.
 	dropped := 0
 	for over > 0 && len(kept)-dropped > first+1 {
 		over -= byteSize(kept[first+dropped]) + 1
 		dropped++
 	}
-	kept = append(kept[:first], kept[first+dropped:]...)
+	kept = slices.Delete(kept, first, first+dropped)
 	if over <= 0 {
 		return kept, true
 	}
