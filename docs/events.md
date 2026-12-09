@@ -131,7 +131,7 @@ Publication and segment totals: [Pauses](#pauses) and [Interaction lifecycle](co
 | `client_disconnected`    | `true` when `EndOptions.ClientDisconnected` was set or `Middleware` sees cancellation before the handler returns                                                     |
 | `primary_model`, `primary_provider` | The last successful call's, else the last call's                                                  |
 | `latency_ms`             | From `StartInteraction` (or the latest resume) to `End` or `Pause`, rounded                                   |
-| `time_to_first_token_ms` | From the same start to the first streamed token any integration saw; absent without a stream                |
+| `time_to_first_token_ms` | From the same start to the first streamed token any integration saw, or the earliest `FirstTokenAt` of a successful timed `RecordCall`; absent without either |
 | `llm_call_count`         | Sum of `CallCount` (1 per call) over recorded calls, failed ones included                                    |
 | `tool_call_count`        | Tool calls the model made, de-duplicated by tool call ID, including provider-hosted tools                   |
 | `total_*_tokens`, `total_cost_usd` | See [Totals](#totals-and-usage_breakdown) and [Cost](#cost)                                         |

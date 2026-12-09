@@ -815,7 +815,7 @@ func normalise(msgs []analytics.Track, exactCallTiming, perCallContent, exactToo
 		if !perCallContent && m.Event == "ai_llm_response_received" {
 			delete(props, "call_index")
 		}
-		// Mock providers mint random tool-call IDs.
+		// Some SDKs' mock providers mint random tool-call IDs.
 		for _, call := range objs0(props["output_tool_calls"]) {
 			if id, ok := call["id"].(string); ok && id != "" && !exactToolCallIDs {
 				call["id"] = "<id>"

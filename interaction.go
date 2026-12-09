@@ -126,6 +126,7 @@ type LLMCall struct {
 	CallPurpose        string
 	FallbackUsed, BYOK *bool
 	// StartedAt, EndedAt and FirstTokenAt describe observed call boundaries. EndedAt defaults to now.
+	// With StartedAt set, a successful call's FirstTokenAt within the call also marks the answer's first token.
 	StartedAt, EndedAt, FirstTokenAt time.Time
 	// Provider as an OpenTelemetry gen_ai.provider.name value (openai, anthropic, aws.bedrock).
 	Provider string
