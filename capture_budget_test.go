@@ -1869,8 +1869,9 @@ func TestSharedByteArrayIsEncodedOncePastCap(t *testing.T) {
 					t.Errorf("%d references: size=%d, main %d", len(value), got, want)
 				}
 			}
+			// Exactly once: none would mean the whole list was encoded, which the observer can't see into.
 			few, lots := encodes(two), encodes(many)
-			if lots != few || lots > 2 {
+			if few != 1 || lots != 1 {
 				t.Errorf("array encoded %d times for 32 references, %d for 2: the array is encoded at each", lots, few)
 			}
 		})
