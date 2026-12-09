@@ -1137,6 +1137,36 @@ func TestSDKObjectsAreNeverSeeds(t *testing.T) {
 	}
 }
 
+// A report's seeds keep the objects they are keyed by alive: a map a rule's Properties returns
+// can never land at a freed seed's address and take that seed's captured content.
+func TestFreedSeedNeverMatchesALaterMap(t *testing.T) {
+	setupAI(t, WithEmitSpans(true))
+	args := map[string]any{}
+	for k := range 512 {
+		args[fmt.Sprint(k)] = map[string]any{"secret": "ARGUMENT CONTENT"}
+	}
+	report := captureValueFields(map[string]any{"args": args, "result": nil})
+	clear(args) // the app drops its temporary maps
+	runtime.GC()
+	runtime.GC()
+	// Allocate until a map lands on a seed's address; a seed that holds its object leaves none.
+	fresh := make([]map[string]any, 0, 50_000)
+	prop := map[string]any{"v": "fresh"}
+	for range cap(fresh) {
+		m := map[string]any{"v": "fresh"}
+		fresh = append(fresh, m)
+		if key, _ := serializerIdentity(reflect.ValueOf(m)); report.memo[key] != nil {
+			prop = m
+			break
+		}
+	}
+	got := captureProperties(map[string]any{"p": prop}, captureSeed{memo: report.memo, layouts: report.layouts})
+	if want := map[string]any{"v": "fresh"}; !reflect.DeepEqual(got["p"], want) {
+		t.Fatalf("p=%v", got["p"])
+	}
+	runtime.KeepAlive(fresh)
+}
+
 // Many references to an empty list that left all its items out are copied once.
 func TestSharedEmptyListWithLeftOutItemsIsCopiedOnce(t *testing.T) {
 	setupAI(t, WithEmitSpans(true))

@@ -202,7 +202,7 @@ func (w *appWalk) appValue(v any) (value any, keep, changed bool) {
 		return v, true, false
 	}
 	defer func() {
-		if !changed && key.ptr != 0 {
+		if !changed && key.ptr != nil {
 			w.clean[memoKey] = true
 		}
 	}()
