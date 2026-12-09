@@ -1,0 +1,110 @@
+package rudderstackai
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rudderlabs/ai-sdk-go/internal/hook"
+)
+
+func TestSpanContextMediaSurvivesAppWalkBudget(t *testing.T) {
+	nodes, whole := maxWalkNodes, maxWholeValues
+	maxWalkNodes, maxWholeValues = 1000, 64*1000
+	t.Cleanup(func() { maxWalkNodes, maxWholeValues = nodes, whole })
+	type mediaMarker struct{ key, value string }
+	var markers []mediaMarker
+	for _, kind := range []string{"image", "audio", "video", "document", "file", "media", "blob", "image-data", "file-data", "input_audio", "input_image", "input_file", "Buffer"} {
+		markers = append(markers, mediaMarker{"type", kind})
+	}
+	markers = append(markers, mediaMarker{"type", "uri"})
+	for _, key := range []string{"mime_type", "mimeType", "media_type", "mediaType", "source_type"} {
+		markers = append(markers, mediaMarker{key, "application/octet-stream"})
+	}
+	for _, capture := range []bool{false, true} {
+		for _, path := range []string{"context", "root", "interaction", "wrapper", "replacement", "fallback"} {
+			t.Run(fmt.Sprintf("capture=%t/%s", capture, path), func(t *testing.T) {
+				r := setupAI(t, WithEmitSpans(true), WithCaptureContent(capture))
+				old := hook.Tracing.AdoptOTelCall
+				t.Cleanup(func() { hook.Tracing.AdoptOTelCall = old })
+				hook.Tracing.AdoptOTelCall = nil
+				if path == "replacement" || path == "fallback" {
+					hook.Tracing.AdoptOTelCall = func(_ context.Context, _ any, _ uint64, admit func(hook.OTelCall) bool) (hook.OTelCall, bool) {
+						o := hook.OTelCall{TraceID: "11111111111111111111111111111111", SpanID: "2222222222222222", Adopted: true}
+						ok := admit(o)
+						return o, ok && path == "replacement"
+					}
+				}
+				for _, marker := range markers {
+					t.Run(marker.key+"="+marker.value, func(t *testing.T) {
+						const secret = "PRIVATE_MEDIA_BUDGET_SENTINEL"
+						media := map[string]any{marker.key: marker.value}
+						if marker.value == "uri" {
+							media["uri"] = "data:image/png;base64," + secret
+							media["content"] = secret
+						} else {
+							for _, key := range []string{"data", "bytes", "base64", "b64_json"} {
+								media[key] = secret
+							}
+						}
+						if marker.value == "blob" || marker.value == "image-data" || marker.value == "file-data" {
+							media["content"] = secret
+						}
+						for n := range 20 {
+							media[fmt.Sprintf("scalar%02d", n)] = n
+						}
+						padding := make([]any, maxWalkNodes+10)
+						for n := range padding {
+							padding[n] = media
+						}
+						media["padding"] = padding
+						keys := len(media)
+						app := map[string]any{"media": media}
+						if path == "root" {
+							app = media
+						}
+						ctx := WithValues(context.Background(), ContextValues{UserID: "u", Context: app})
+						var owner *Interaction
+						if path != "context" && path != "root" {
+							ctx, owner = StartInteraction(ctx, InteractionOptions{Classify: Ptr(false)})
+							defer owner.End(EndOptions{})
+						}
+						outcomes := []error{nil, errors.New("failed"), context.Canceled, context.DeadlineExceeded}
+						// Map iteration can put the payload before padding and its marker after it.
+						for n := range 20 {
+							r.reset()
+							var s *Span
+							if path == "context" || path == "root" || path == "interaction" {
+								_, s = StartSpan(ctx, SpanOptions{Name: "media", Operation: "execute_tool"})
+							} else {
+								_, s = beginWrapperSpan(ctx, owner, time.Now())
+							}
+							if path == "replacement" && !s.replaced {
+								t.Fatal("OTel span was not replaced")
+							}
+							s.End(outcomes[n%len(outcomes)])
+							events := r.named("ai_otel_span")
+							if len(events) != 1 {
+								t.Fatalf("got %d spans", len(events))
+							}
+							b, err := json.Marshal(events[0])
+							if err != nil {
+								t.Fatal(err)
+							}
+							if strings.Contains(string(b), secret) {
+								t.Fatalf("span leaked media with %s=%s on iteration %d", marker.key, marker.value, n)
+							}
+						}
+						if len(media) != keys || len(media["padding"].([]any)) != len(padding) {
+							t.Fatal("caller media was mutated")
+						}
+					})
+				}
+			})
+		}
+	}
+}

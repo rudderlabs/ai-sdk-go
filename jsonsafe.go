@@ -7,6 +7,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/rudderlabs/ai-sdk-go/internal/hook"
 )
@@ -107,7 +108,7 @@ func appValueMapFrom(m, root map[string]any) map[string]any {
 	if root == nil {
 		root = m
 	}
-	return appValueMapWalk(m, root, nil)
+	return appValueMapWalk(m, root, nil, false)
 }
 
 type appRoots map[string]map[string]any
@@ -127,17 +128,17 @@ func contextRoots(m, root map[string]any, inherited appRoots) appRoots {
 }
 
 func appValueMapRoots(m map[string]any, roots appRoots) map[string]any {
-	return appValueMapWalk(m, m, roots)
+	return appValueMapWalk(m, m, roots, false)
 }
 
 // appValueMapWalk reaches at most maxWalkNodes values of m, counted at each place, so a graph of
 // shared references costs what its JSON would; values past that are left out like a cut edge.
-func appValueMapWalk(m, root map[string]any, roots appRoots) map[string]any {
+func appValueMapWalk(m, root map[string]any, roots appRoots, spanContent bool) map[string]any {
 	if len(m) == 0 {
 		return m
 	}
 	var out map[string]any
-	w := appWalk{left: maxWalkNodes}
+	w := appWalk{left: maxWalkNodes, spanContent: spanContent}
 	for k, v := range m {
 		var c any
 		var keep, changed bool
@@ -175,6 +176,7 @@ func appValueMapWalk(m, root map[string]any, roots appRoots) map[string]any {
 	if out == nil {
 		return m
 	}
+	w.cutAppPayload(out, m)
 	return out
 }
 
@@ -189,9 +191,31 @@ type appVisit struct {
 
 type appWalk struct {
 	walk
-	root  visit
-	clean map[appVisit]int
-	left  int // values the walk may still reach
+	root        visit
+	clean       map[appVisit]int
+	left        int // values the walk may still reach
+	spanContent bool
+}
+
+func (w *appWalk) cutAppPayload(out, original map[string]any) {
+	if !w.spanContent {
+		return
+	}
+	// Capture cannot see markers that this walk cut from the original map.
+	media, blob := false, false
+	for k, e := range original {
+		m, b := markers(k, reflect.ValueOf(e))
+		media, blob = media || m, blob || b
+	}
+	w.cutPayload(out, media, blob)
+	// A data: URI part loses its URI and content, as inlineFree does with the markers intact.
+	if kind, _ := typeText(reflect.ValueOf(original["type"])); kind == "uri" {
+		uri, known := typeText(reflect.ValueOf(original["uri"]))
+		if !known || len(uri) >= 5 && strings.EqualFold(uri[:5], "data:") {
+			delete(out, "uri")
+			delete(out, "content")
+		}
+	}
 }
 
 // appValue reports whether an edge was cut in this subtree. Unchanged containers retain
@@ -241,6 +265,7 @@ func (w *appWalk) appValue(v any) (value any, keep, changed bool) {
 			}
 		}
 		if out != nil {
+			w.cutAppPayload(out, x)
 			return out, true, true
 		}
 	case []any:
