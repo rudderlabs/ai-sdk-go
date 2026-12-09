@@ -49,7 +49,7 @@ Sent by default: IDs, models, token counts, latency, cost, status, tool names. N
 
 Custom response extras, declared tool properties and action details drop content-named keys when their kind of capture is off: `prompt_text`, `response_text`, `feedback_text`, `intent_summary`, `explanation`, `call_reason`, `capability_detail`, `error_message`, and `input_messages`, `output_text` and `output_tool_calls` (`LLMCalls`). The check recognizes camelCase, PascalCase, uppercase, hyphens and spaces, and warns once per original key. Unrelated names such as `promptLength` and `cardKinds` are kept. SDK-owned property names are reserved under those same spellings even with capture on. Use the dedicated prompt/response fields for those properties.
 
-App message context and custom properties silently omit cyclic edges and containers past 64 levels (the supplied map is level 1); shared references and scalars in kept containers stay, and the event is sent.
+App message context and custom properties silently omit cyclic edges, containers past 64 levels (the supplied map is level 1) and values past 100,000 per map, counting a shared value at each place it appears; shared references and scalars in kept containers stay, and the event is sent.
 
 Captured text and the classifier's `intent_summary` are masked first:
 

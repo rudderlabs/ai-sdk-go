@@ -130,28 +130,34 @@ func appValueMapRoots(m map[string]any, roots appRoots) map[string]any {
 	return appValueMapWalk(m, m, roots)
 }
 
+// appValueMapWalk reaches at most maxWalkNodes values of m, counted at each place, so a graph of
+// shared references costs what its JSON would; values past that are left out like a cut edge.
 func appValueMapWalk(m, root map[string]any, roots appRoots) map[string]any {
 	if len(m) == 0 {
 		return m
 	}
 	var out map[string]any
-	var w *appWalk
+	w := appWalk{left: maxWalkNodes}
 	for k, v := range m {
+		var c any
+		var keep, changed bool
 		switch v.(type) {
 		case map[string]any, []any, []map[string]any, []string:
+			if w.path == nil {
+				w.path, w.clean = map[visit]bool{}, map[appVisit]int{}
+			}
+			source := roots[k]
+			if source == nil {
+				source = root
+			}
+			key, _ := w.enter(reflect.ValueOf(source))
+			w.root = key
+			c, keep, changed = w.appValue(v)
+			w.leave(key)
 		default:
-			continue
+			c, keep, changed = w.appValue(v)
 		}
-		if w == nil {
-			w = &appWalk{walk: walk{path: map[visit]bool{}}, clean: map[appVisit]bool{}}
-		}
-		source := roots[k]
-		if source == nil {
-			source = root
-		}
-		key, _ := w.enter(reflect.ValueOf(source))
-		w.root = key
-		if c, keep, changed := w.appValue(v); changed {
+		if changed {
 			if out == nil {
 				out = maps.Clone(m)
 			}
@@ -161,7 +167,6 @@ func appValueMapWalk(m, root map[string]any, roots appRoots) map[string]any {
 				delete(out, k)
 			}
 		}
-		w.leave(key)
 	}
 	if out == nil {
 		return m
@@ -169,8 +174,8 @@ func appValueMapWalk(m, root map[string]any, roots appRoots) map[string]any {
 	return out
 }
 
-// Only fully traversed, unchanged subtrees are memoized, within this invocation.
-// Root and depth keep supplying-root provenance and the depth limit in the cache key.
+// Only fully traversed, unchanged subtrees are memoized, within this invocation, with the values
+// they counted. Root and depth keep supplying-root provenance and the depth limit in the cache key.
 // A clean subtree cannot reach another ancestor on its path without itself containing a cycle.
 type appVisit struct {
 	container visit
@@ -181,12 +186,17 @@ type appVisit struct {
 type appWalk struct {
 	walk
 	root  visit
-	clean map[appVisit]bool
+	clean map[appVisit]int
+	left  int // values the walk may still reach
 }
 
 // appValue reports whether an edge was cut in this subtree. Unchanged containers retain
 // their identity so the capture resolver can reuse a shared container's serializers.
 func (w *appWalk) appValue(v any) (value any, keep, changed bool) {
+	if w.left == 0 {
+		return nil, false, true
+	}
+	w.left--
 	switch v.(type) {
 	case map[string]any, []any, []map[string]any, []string:
 	default:
@@ -198,12 +208,15 @@ func (w *appWalk) appValue(v any) (value any, keep, changed bool) {
 	}
 	defer w.leave(key)
 	memoKey := appVisit{key, w.root, w.depth}
-	if w.clean[memoKey] {
+	// A reuse costs what the first walk counted; one that does not fit is walked again, to cut.
+	if n, ok := w.clean[memoKey]; ok && n <= w.left {
+		w.left -= n
 		return v, true, false
 	}
+	left := w.left
 	defer func() {
 		if !changed && key.ptr != nil {
-			w.clean[memoKey] = true
+			w.clean[memoKey] = left - w.left
 		}
 	}()
 	switch x := v.(type) {
