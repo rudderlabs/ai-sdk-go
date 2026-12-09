@@ -16,13 +16,13 @@ AI client ─ MCP ─ your MCP server (go-sdk or mcp-go) ─ wrapped ─ analyti
 It puts AI usage next to the rest of your customer data and complements your tracing tool.
 Content capture is off by default; see [privacy](docs/privacy.md).
 
-Other language SDKs: [Node.js](https://github.com/rudderlabs/ai-sdk-node) and [Python](https://github.com/rudderlabs/ai-sdk-python).
+Other language SDKs: [Node.js](https://github.com/rudderlabs/ai-sdk-node), [Python](https://github.com/rudderlabs/ai-sdk-python) and [.NET](https://github.com/rudderlabs/ai-sdk-dotnet).
 
 ## Install
 
 ```sh
-go get github.com/rudderlabs/ai-sdk-go@v0.15.0 github.com/rudderlabs/analytics-go/v4@v4.5.1
-go get github.com/rudderlabs/ai-sdk-go/rudderopenai@v0.6.0 # plus the integration module for each provider SDK you use
+go get github.com/rudderlabs/ai-sdk-go github.com/rudderlabs/analytics-go/v4
+go get github.com/rudderlabs/ai-sdk-go/rudderopenai # plus the integration module for each provider SDK you use
 ```
 
 See [module dependencies and tested versions](docs/integrations.md#compatibility).

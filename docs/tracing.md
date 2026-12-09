@@ -12,7 +12,7 @@ The core has no OpenTelemetry dependency.
 To use the active OpenTelemetry span's trace ID, install `rudderotel` and register it:
 
 ```sh
-go get github.com/rudderlabs/ai-sdk-go/rudderotel@v0.5.0
+go get github.com/rudderlabs/ai-sdk-go/rudderotel
 ```
 
 ```go

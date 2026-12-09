@@ -11,7 +11,7 @@ client, err := ruddertest.NewRecorder("events.jsonl") // github.com/rudderlabs/a
 The recorder writes to the current folder. Record outside the repo, such as a temp folder, or add the capture file to `.gitignore` to avoid committing it.
 
 ```bash
-go install github.com/rudderlabs/ai-sdk-go/cmd/aicheck@v0.8.0
+go install github.com/rudderlabs/ai-sdk-go/cmd/aicheck@latest
 aicheck events.jsonl --expect-legacy chatTurnCompleted \
   --feature support_bot --surface web --user-id demo_user_1 --expect-joins
 aicheck legacy-off.jsonl --absent chatTurnCompleted
