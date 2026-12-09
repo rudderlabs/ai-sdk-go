@@ -17,6 +17,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/google/uuid"
@@ -154,8 +155,15 @@ func joinIDs(meta map[string]any) (interactionID, traceID string) {
 
 func mintID() string { return uuid.NewString() }
 
+// encodeObserver, set only by tests, sees each compactJSON input: encode counts are exact where
+// allocations vary with encoding/json's buffer pool. Atomic since other goroutines encode too.
+var encodeObserver atomic.Pointer[func(any)]
+
 // compactJSON is the JSON encoding of v without HTML escaping or a trailing newline.
 func compactJSON(v any) ([]byte, error) {
+	if observe := encodeObserver.Load(); observe != nil {
+		(*observe)(v)
+	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)

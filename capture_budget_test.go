@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1841,17 +1842,23 @@ func TestSharedByteArrayIsEncodedOncePastCap(t *testing.T) {
 		}
 		return out
 	}
-	allocated := func(f func()) uint64 { // the least of a few runs: encoding/json's buffer pool varies
-		f()
-		least := uint64(math.MaxUint64)
-		for range 3 {
-			var before, after runtime.MemStats
-			runtime.ReadMemStats(&before)
-			f()
-			runtime.ReadMemStats(&after)
-			least = min(least, after.TotalAlloc-before.TotalAlloc)
+	// Counts encodes, not bytes: a miss in encoding/json's buffer pool adds tens of KB to a run.
+	encodes := func(value []any) int64 {
+		var n atomic.Int64
+		observe := func(v any) {
+			switch x := v.(type) {
+			case [4096]byte, *[4096]byte:
+				n.Add(1)
+			case byteArray:
+				if len(x) == len(array) {
+					n.Add(1)
+				}
+			}
 		}
-		return least
+		encodeObserver.Store(&observe)
+		defer encodeObserver.Store(nil)
+		captureValue(value)
+		return n.Load()
 	}
 	for _, spans := range []bool{false, true} {
 		setupAI(t, WithEmitSpans(spans))
@@ -1862,10 +1869,10 @@ func TestSharedByteArrayIsEncodedOncePastCap(t *testing.T) {
 					t.Errorf("%d references: size=%d, main %d", len(value), got, want)
 				}
 			}
-			few, lots := allocated(func() { captureValue(two) }), allocated(func() { captureValue(many) })
-			t.Logf("2 references: %d bytes, 32 references: %d bytes", few, lots)
-			if lots > few+30*1024 { // one encode of the array allocates about 11 KB
-				t.Errorf("%d bytes for 32 references, %d for 2: the array is encoded at each", lots, few)
+			// Exactly once: none would mean the whole list was encoded, which the observer can't see into.
+			few, lots := encodes(two), encodes(many)
+			if few != 1 || lots != 1 {
+				t.Errorf("array encoded %d times for 32 references, %d for 2: the array is encoded at each", lots, few)
 			}
 		})
 	}
