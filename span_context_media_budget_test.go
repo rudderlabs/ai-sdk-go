@@ -21,7 +21,7 @@ func TestSpanContextMediaSurvivesAppWalkBudget(t *testing.T) {
 	for _, kind := range []string{"image", "audio", "video", "document", "file", "media", "blob", "image-data", "file-data", "input_audio", "input_image", "input_file", "Buffer"} {
 		markers = append(markers, mediaMarker{"type", kind})
 	}
-	markers = append(markers, mediaMarker{"type", "uri"})
+	markers = append(markers, mediaMarker{"type", "uri"}, mediaMarker{"type", "raw-uri"})
 	for _, key := range []string{"mime_type", "mimeType", "media_type", "mediaType", "source_type"} {
 		markers = append(markers, mediaMarker{key, "application/octet-stream"})
 	}
@@ -45,6 +45,10 @@ func TestSpanContextMediaSurvivesAppWalkBudget(t *testing.T) {
 						media := map[string]any{marker.key: marker.value}
 						if marker.value == "uri" {
 							media["uri"] = "data:image/png;base64," + secret
+							media["content"] = secret
+						} else if marker.value == "raw-uri" {
+							media["type"] = json.RawMessage(`"uri"`)
+							media["uri"] = "data:application/x-custom~variant;base64," + secret
 							media["content"] = secret
 						} else {
 							for _, key := range []string{"data", "bytes", "base64", "b64_json"} {
@@ -99,12 +103,58 @@ func TestSpanContextMediaSurvivesAppWalkBudget(t *testing.T) {
 								t.Fatalf("span leaked media with %s=%s on iteration %d", marker.key, marker.value, n)
 							}
 						}
-						if len(media) != keys || len(media["padding"].([]any)) != len(padding) {
+						if len(media) != keys || media["content"] != nil && media["content"] != secret || len(media["padding"].([]any)) != len(padding) {
 							t.Fatal("caller media was mutated")
 						}
 					})
 				}
 			})
+		}
+	}
+}
+
+// A cut that leaves a data: URI part's type and uri in place still sends it as a blob.
+func TestSpanContextDataURIKeepsBlobMetadataAfterACut(t *testing.T) {
+	for _, root := range []bool{false, true} {
+		for _, cut := range []string{"cycle", "depth"} {
+			for _, capture := range []bool{false, true} {
+				t.Run(fmt.Sprintf("root=%t/%s/capture=%t", root, cut, capture), func(t *testing.T) {
+					r := setupAI(t, WithEmitSpans(true), WithCaptureContent(capture))
+					media := map[string]any{"type": "uri", "uri": "data:image/png;base64,PRIVATE", "content": "PRIVATE"}
+					if cut == "cycle" {
+						media["cut"] = media
+					} else {
+						var deep any = "leaf"
+						for range 70 {
+							deep = map[string]any{"next": deep}
+						}
+						media["cut"] = deep
+					}
+					app := map[string]any{"part": media}
+					if root {
+						app = media
+					}
+					ctx := WithValues(context.Background(), ContextValues{UserID: "u", Context: app})
+					_, s := StartSpan(ctx, SpanOptions{Name: "uri", Operation: "execute_tool"})
+					s.End(nil)
+					events := r.named("ai_otel_span")
+					if len(events) != 1 {
+						t.Fatalf("got %d spans", len(events))
+					}
+					got := cyclicAppContext(events[0])
+					if !root {
+						got, _ = got["part"].(map[string]any)
+					}
+					_, uri := got["uri"]
+					_, content := got["content"]
+					if got["type"] != "blob" || got["mime_type"] != "image/png" || uri || content {
+						t.Fatalf("got %v", got)
+					}
+					if len(media) != 4 || media["type"] != "uri" {
+						t.Fatal("caller media was mutated")
+					}
+				})
+			}
 		}
 	}
 }

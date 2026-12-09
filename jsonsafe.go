@@ -208,8 +208,11 @@ func (w *appWalk) cutAppPayload(out, original map[string]any) {
 		media, blob = media || m, blob || b
 	}
 	w.cutPayload(out, media, blob)
-	// A data: URI part loses its URI and content, as inlineFree does with the markers intact.
-	if kind, _ := typeText(reflect.ValueOf(original["type"])); kind == "uri" {
+	// A data: URI part whose type or uri was cut loses its URI and content; with both kept,
+	// inlineFree turns it into a blob as before. An unknown type may encode as "uri".
+	_, hasType := out["type"]
+	_, hasURI := out["uri"]
+	if kind, known := typeText(reflect.ValueOf(original["type"])); (kind == "uri" || !known) && !(hasType && hasURI) {
 		uri, known := typeText(reflect.ValueOf(original["uri"]))
 		if !known || len(uri) >= 5 && strings.EqualFold(uri[:5], "data:") {
 			delete(out, "uri")
