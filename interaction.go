@@ -1709,8 +1709,9 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 		latency = Ptr(max(ended.Sub(call.StartedAt), 0))
 		if !call.FirstTokenAt.IsZero() && !call.FirstTokenAt.Before(call.StartedAt) && !call.FirstTokenAt.After(ended) {
 			ttft = Ptr(call.FirstTokenAt.Sub(call.StartedAt))
-			// The answer's first token, as a wrapper marks it; a failed attempt's is not the answer's.
-			if call.ErrorType == "" && !recordedWhilePaused && !i.pausing {
+			// The answer's first token, as a wrapper marks it; a failed attempt's is not the answer's, nor is
+			// one before the segment start, which would hide a twin's valid one.
+			if call.ErrorType == "" && !recordedWhilePaused && !i.pausing && !call.FirstTokenAt.Before(i.started) {
 				firstTokenAt = call.FirstTokenAt
 			}
 		}

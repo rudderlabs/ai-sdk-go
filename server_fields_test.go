@@ -229,6 +229,33 @@ func TestAnswerFirstTokenFollowsMergedCallOutcome(t *testing.T) {
 	}
 }
 
+func TestTwinFirstTokenBeforeStartKeepsTheOthers(t *testing.T) {
+	ms := time.Millisecond
+	for _, spanFirst := range []bool{false, true} {
+		t.Run(map[bool]string{false: "manual first", true: "span first"}[spanFirst], func(t *testing.T) {
+			r := setupAI(t)
+			_, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+			manual := LLMCall{
+				Provider: "openai", Model: "m", ResponseID: "r1",
+				StartedAt: i.started.Add(-10 * ms), FirstTokenAt: i.started.Add(-5 * ms), EndedAt: i.started.Add(20 * ms),
+			}
+			span := manual
+			span.Integration, span.FirstTokenAt = "tracing", i.started.Add(5*ms)
+			reports := []LLMCall{manual, span}
+			if spanFirst {
+				reports = []LLMCall{span, manual}
+			}
+			for _, call := range reports {
+				i.RecordCall(call)
+			}
+			i.End(EndOptions{})
+			if got := r.response(t)["time_to_first_token_ms"]; got != int64(5) {
+				t.Fatalf("time_to_first_token_ms=%v, want 5", got)
+			}
+		})
+	}
+}
+
 func TestFoldedCallMarksAnswerFirstToken(t *testing.T) {
 	r := setupAI(t, WithLimits(Limits{MaxCallsPerInteraction: 1}))
 	_, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
