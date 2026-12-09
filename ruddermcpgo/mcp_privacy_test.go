@@ -37,7 +37,12 @@ func TestMCPPrivacyWireIDs(t *testing.T) {
 	for i, id := range []any{"SELECT email FROM customers", "req-1", 7, strings.Repeat("a", 65), 1.5, true} {
 		// Fractions and booleans are not usable ids: "unknown", not a hash.
 		raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": map[string]any{"name": "list_destinations", "arguments": map[string]any{"workspace_id": "w"}}})
-		_ = s.HandleMessage(context.Background(), raw)
+		if resp := s.HandleMessage(context.Background(), raw); id == true && rejectedID(resp) {
+			if n := len(r.named("mcp_tool_called")); n != i {
+				t.Errorf("id %v: rejected request sent %d events", id, n-i)
+			}
+			continue
+		}
 		p := r.named("mcp_tool_called")[i].Properties
 		got, present := p["request_id"]
 		want := map[int]string{1: "sha256:9456bdfa12ea7695", 2: "7", 4: "unknown", 5: "unknown"}[i]

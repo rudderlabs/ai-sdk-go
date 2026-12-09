@@ -810,7 +810,8 @@ func TestObserveMCPTransportPreservesSerializerOrder(t *testing.T) {
 						t.Fatal(err)
 					}
 					// The transport serializes first; telemetry captures only after its successful write.
-					if result.StructuredContent.(map[string]any)["sequence"] != float64(1) {
+					// go-sdk v1.9.0 and later decode numbers as json.Number, earlier releases as float64.
+					if fmt.Sprint(result.StructuredContent.(map[string]any)["sequence"]) != "1" {
 						t.Fatalf("client result: %#v", result.StructuredContent)
 					}
 				}
