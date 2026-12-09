@@ -177,6 +177,90 @@ func TestRecordCallMarksAnswerFirstToken(t *testing.T) {
 	}
 }
 
+func TestAnswerFirstTokenFollowsMergedCallOutcome(t *testing.T) {
+	ms := time.Millisecond
+	// A 10 ms call beginning start after the interaction; first is its first token (0: none).
+	report := func(responseID, integration, errorType string, start, first time.Duration) func(*Interaction) LLMCall {
+		return func(i *Interaction) LLMCall {
+			call := LLMCall{
+				Provider: "openai", Model: "m", ResponseID: responseID, Integration: integration, ErrorType: errorType,
+				StartedAt: i.started.Add(start), EndedAt: i.started.Add(start + 10*ms),
+			}
+			if first > 0 {
+				call.FirstTokenAt = i.started.Add(first)
+			}
+			return call
+		}
+	}
+	for _, tc := range []struct {
+		name          string
+		calls         []func(*Interaction) LLMCall
+		total, failed int
+		want          any
+	}{
+		{"span fails a manual call before a retry", []func(*Interaction) LLMCall{
+			report("r1", "", "", 0, 5*ms), report("r1", "tracing", "timeout", 0, 0), report("r2", "", "", 20*ms, 30*ms),
+		}, 2, 1, int64(30)},
+		{"successful span cannot clear a manual failure", []func(*Interaction) LLMCall{
+			report("r1", "", "timeout", 0, 0), report("r1", "tracing", "", 0, 5*ms),
+		}, 1, 1, nil},
+		{"manual success supersedes its failed span", []func(*Interaction) LLMCall{
+			report("r1", "tracing", "timeout", 0, 0), report("r1", "", "", 0, 5*ms),
+		}, 1, 0, int64(5)},
+		{"twins keep the earliest", []func(*Interaction) LLMCall{
+			report("r1", "", "", 0, 8*ms), report("r1", "tracing", "", 0, 5*ms),
+		}, 1, 0, int64(5)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := setupAI(t)
+			_, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+			for _, call := range tc.calls {
+				i.RecordCall(call(i))
+			}
+			i.End(EndOptions{})
+			p := r.response(t)
+			if group := p["usage_breakdown"].([]map[string]any)[0]; p["llm_call_count"] != tc.total || group["error_count"] != tc.failed {
+				t.Fatalf("merged calls: %v", p)
+			}
+			if got := p["time_to_first_token_ms"]; got != tc.want {
+				t.Fatalf("time_to_first_token_ms=%v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFoldedCallMarksAnswerFirstToken(t *testing.T) {
+	r := setupAI(t, WithLimits(Limits{MaxCallsPerInteraction: 1}))
+	_, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+	i.RecordCall(LLMCall{Model: "m"})
+	i.RecordCall(LLMCall{Model: "m", StartedAt: i.started, FirstTokenAt: i.started.Add(5 * time.Millisecond), EndedAt: i.started.Add(10 * time.Millisecond)})
+	i.End(EndOptions{})
+	if got := r.response(t)["time_to_first_token_ms"]; got != int64(5) {
+		t.Fatalf("time_to_first_token_ms=%v, want 5", got)
+	}
+}
+
+func TestRecordCallWhilePausedDoesNotMarkAnswerFirstToken(t *testing.T) {
+	for _, integration := range []string{"", "tracing"} {
+		t.Run("integration="+integration, func(t *testing.T) {
+			r := setupAI(t, WithLLMCallEvents(true))
+			_, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+			i.Pause(PauseOptions{})
+			// A first token after the resume this record triggers.
+			start := time.Now()
+			i.RecordCall(LLMCall{Model: "m", Integration: integration, StartedAt: start, FirstTokenAt: start.Add(time.Second), EndedAt: start.Add(time.Second)})
+			i.End(EndOptions{})
+			if got := r.props(t, "ai_llm_response_received")["time_to_first_token_ms"]; got != int64(1000) {
+				t.Fatalf("call time_to_first_token_ms=%v, want 1000", got)
+			}
+			answers := r.named("ai_response_received")
+			if got, has := answers[len(answers)-1].Properties["time_to_first_token_ms"]; has {
+				t.Fatalf("resumed answer time_to_first_token_ms=%v, want none", got)
+			}
+		})
+	}
+}
+
 func TestCreditHookCanInspectAndUpdateInteraction(t *testing.T) {
 	var i *Interaction
 	blocked := false
