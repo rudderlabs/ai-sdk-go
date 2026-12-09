@@ -2288,6 +2288,9 @@ func (i *Interaction) recordToolResult(id string, result ToolResult, hasResult, 
 		} else if tool != nil {
 			tool.resultSeen = true
 			if hasResult && !tool.hasResult {
+				if tool.fired {
+					content.memo = nil // its rule ran: seeds would only hold this report's objects
+				}
 				tool.resultContent = content
 			}
 			mergeToolResult(tool, result, hasResult, outputFailure)

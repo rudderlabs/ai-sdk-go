@@ -1137,34 +1137,57 @@ func TestSDKObjectsAreNeverSeeds(t *testing.T) {
 	}
 }
 
-// A report's seeds keep the objects they are keyed by alive: a map a rule's Properties returns
-// can never land at a freed seed's address and take that seed's captured content.
+// A rule's fresh properties must never reuse captured content from app objects freed
+// between recording a tool call and evaluating its rule.
 func TestFreedSeedNeverMatchesALaterMap(t *testing.T) {
-	setupAI(t, WithEmitSpans(true))
-	args := map[string]any{}
-	for k := range 512 {
-		args[fmt.Sprint(k)] = map[string]any{"secret": "ARGUMENT CONTENT"}
-	}
-	report := captureValueFields(map[string]any{"args": args, "result": nil})
-	clear(args) // the app drops its temporary maps
-	runtime.GC()
-	runtime.GC()
-	// Allocate until a map lands on a seed's address; a seed that holds its object leaves none.
-	fresh := make([]map[string]any, 0, 50_000)
-	prop := map[string]any{"v": "fresh"}
-	for range cap(fresh) {
-		m := map[string]any{"v": "fresh"}
-		fresh = append(fresh, m)
-		if key, _ := serializerIdentity(reflect.ValueOf(m)); report.memo[key] != nil {
-			prop = m
-			break
+	for _, spans := range []bool{false, true} {
+		for _, source := range []string{"args", "result"} {
+			t.Run(fmt.Sprintf("spans=%t/%s", spans, source), func(t *testing.T) {
+				value := map[string]any{}
+				addresses := map[uintptr]bool{}
+				for k := range 512 {
+					m := map[string]any{"secret": "CAPTURED CONTENT"}
+					value[fmt.Sprint(k)] = m
+					// Numeric addresses observe reuse without keeping the objects alive.
+					addresses[reflect.ValueOf(m).Pointer()] = true
+				}
+				var fresh []map[string]any
+				rule := EventRules{Tools: map[string]ToolEventRule{"lookup": {Event: "looked_up",
+					Properties: func(map[string]any, any) map[string]any {
+						clear(value)
+						runtime.GC()
+						runtime.GC()
+						fresh = make([]map[string]any, 0, 50_000)
+						prop := map[string]any{"v": "fresh"}
+						for range cap(fresh) {
+							m := map[string]any{"v": "fresh"}
+							fresh = append(fresh, m)
+							if addresses[reflect.ValueOf(m).Pointer()] {
+								prop = m
+								break
+							}
+						}
+						return map[string]any{"p": prop}
+					}}}}
+				r := setupAI(t, WithEmitSpans(spans), WithCaptureContent(true), WithEventRules(rule))
+				_, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+				call := ToolCall{ID: "t", Name: "lookup"}
+				result := ToolResult{Result: "ok", Error: Ptr(false)}
+				if source == "args" {
+					call.Args = value
+				} else {
+					result.Result = value
+				}
+				i.RecordToolCalls(call)
+				i.RecordToolResult("t", result)
+				i.End(EndOptions{})
+				if got := r.props(t, "looked_up")["p"]; !reflect.DeepEqual(got, map[string]any{"v": "fresh"}) {
+					t.Fatalf("p=%v", got)
+				}
+				runtime.KeepAlive(fresh)
+			})
 		}
 	}
-	got := captureProperties(map[string]any{"p": prop}, captureSeed{memo: report.memo, layouts: report.layouts})
-	if want := map[string]any{"v": "fresh"}; !reflect.DeepEqual(got["p"], want) {
-		t.Fatalf("p=%v", got["p"])
-	}
-	runtime.KeepAlive(fresh)
 }
 
 // Many references to an empty list that left all its items out are copied once.

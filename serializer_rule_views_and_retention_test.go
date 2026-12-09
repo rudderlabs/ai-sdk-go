@@ -66,6 +66,31 @@ func TestReReportedFiredToolRetention(t *testing.T) {
 	i.End(EndOptions{})
 	runtime.KeepAlive(i)
 }
+
+// A result reported after the tool's rule fired stores no seeds: they would hold its objects for nothing.
+func TestLateResultAfterToolRuleRetention(t *testing.T) {
+	for _, spans := range []bool{false, true} {
+		t.Run(fmt.Sprint(spans), func(t *testing.T) {
+			setupAI(t, WithEmitSpans(spans), WithCaptureContent(true), WithEventRules(EventRules{Tools: map[string]ToolEventRule{"lookup": {Event: "done"}}}))
+			_, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+			i.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Error: Ptr(true), ErrorType: "timeout"}) // fires the rule
+			ref := func() weak.Pointer[fixtureSerializer] {
+				child := &fixtureSerializer{Fields: make([]byte, 1<<20), Output: "visible"}
+				result := map[string]any{"child": child}
+				i.RecordToolResult("t", ToolResult{Result: result, Error: Ptr(false)})
+				clear(result) // the result root itself is retained apart from seeds
+				return weak.Make(child)
+			}()
+			fixtureGC()
+			if ref.Value() != nil {
+				t.Error("fired tool retains a late result's child")
+			}
+			i.End(EndOptions{})
+			runtime.KeepAlive(i)
+		})
+	}
+}
+
 func TestExecutingFailureIsolationAndSchema(t *testing.T) {
 	for _, spans := range []bool{false, true} {
 		t.Run(fmt.Sprint(spans), func(t *testing.T) {
