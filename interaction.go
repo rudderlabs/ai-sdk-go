@@ -2201,14 +2201,18 @@ func (i *Interaction) recordToolCalls(fromSpan, outputFailure bool, calls ...Too
 			fillString(&tool.mcpServer, server)
 			fillString(&tool.parentTool, call.ParentTool)
 			fillString(&tool.agentName, call.AgentName)
+			seeds := captured[n].memo
+			if tool.fired {
+				seeds = nil // its rule ran: seeds would only hold this report's objects
+			}
 			if tool.args == nil {
 				tool.args = call.Args
 				m, _ := captured[n].value.(map[string]any)
-				tool.argsContent = captureReport{value: m["args"], size: captured[n].sizes["args"], memo: captured[n].memo, layouts: captured[n].layouts}
+				tool.argsContent = captureReport{value: m["args"], size: captured[n].sizes["args"], memo: seeds, layouts: captured[n].layouts}
 			}
 			if call.Result != nil && !tool.hasResult {
 				m, _ := captured[n].value.(map[string]any)
-				tool.resultContent = captureReport{value: m["result"], size: captured[n].sizes["result"], memo: captured[n].memo, layouts: captured[n].layouts}
+				tool.resultContent = captureReport{value: m["result"], size: captured[n].sizes["result"], memo: seeds, layouts: captured[n].layouts}
 			}
 			mergeToolResult(tool, ToolResult{Error: call.Error, ErrorType: call.ErrorType, Duration: call.Duration, Result: call.Result}, call.Result != nil, outputFailure)
 			fire = append(fire, tool)

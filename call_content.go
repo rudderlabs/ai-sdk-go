@@ -547,7 +547,8 @@ func customTarget(rv reflect.Value) (reflect.Value, bool) {
 	return reflect.Value{}, false
 }
 
-// captureReport owns only detached content and the size measured before byte stripping.
+// captureReport holds detached content and the size measured before byte stripping. Its memo keys
+// hold the app objects they were captured from, so a tool drops its memos with its rule inputs.
 type captureSeed struct {
 	original, captured any
 	memo               map[visit]any
