@@ -43,14 +43,15 @@ func TestSpanContextMediaSurvivesAppWalkBudget(t *testing.T) {
 					t.Run(marker.key+"="+marker.value, func(t *testing.T) {
 						const secret = "PRIVATE_MEDIA_BUDGET_SENTINEL"
 						media := map[string]any{marker.key: marker.value}
-						if marker.value == "uri" {
+						switch marker.value {
+						case "uri":
 							media["uri"] = "data:image/png;base64," + secret
 							media["content"] = secret
-						} else if marker.value == "raw-uri" {
+						case "raw-uri":
 							media["type"] = json.RawMessage(`"uri"`)
 							media["uri"] = "data:application/x-custom~variant;base64," + secret
 							media["content"] = secret
-						} else {
+						default:
 							for _, key := range []string{"data", "bytes", "base64", "b64_json"} {
 								media[key] = secret
 							}

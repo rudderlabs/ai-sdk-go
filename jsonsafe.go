@@ -212,7 +212,7 @@ func (w *appWalk) cutAppPayload(out, original map[string]any) {
 	// inlineFree turns it into a blob as before. An unknown type may encode as "uri".
 	_, hasType := out["type"]
 	_, hasURI := out["uri"]
-	if kind, known := typeText(reflect.ValueOf(original["type"])); (kind == "uri" || !known) && !(hasType && hasURI) {
+	if kind, known := typeText(reflect.ValueOf(original["type"])); (kind == "uri" || !known) && (!hasType || !hasURI) {
 		uri, known := typeText(reflect.ValueOf(original["uri"]))
 		if !known || len(uri) >= 5 && strings.EqualFold(uri[:5], "data:") {
 			delete(out, "uri")
