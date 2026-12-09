@@ -143,6 +143,10 @@ func appValueMapWalk(m, root map[string]any, roots appRoots) map[string]any {
 		var keep, changed bool
 		switch v.(type) {
 		case map[string]any, []any, []map[string]any, []string:
+			if w.left == 0 {
+				changed = true // past the bound, left out unwalked
+				break
+			}
 			if w.path == nil {
 				w.path, w.clean = map[visit]bool{}, map[appVisit]int{}
 			}
@@ -242,9 +246,16 @@ func (w *appWalk) appValue(v any) (value any, keep, changed bool) {
 	case []any:
 		var out []any
 		for n, e := range x {
+			if w.left == 0 { // the rest is past the bound
+				if out == nil {
+					out = append(make([]any, 0, n), x[:n]...)
+				}
+				break
+			}
 			c, keep, changed := w.appValue(e)
 			if changed && out == nil {
-				out = make([]any, n, len(x))
+				// Each kept element costs at least one value.
+				out = make([]any, n, min(len(x), n+1+w.left))
 				copy(out, x[:n])
 			}
 			if out != nil && keep {
@@ -257,9 +268,16 @@ func (w *appWalk) appValue(v any) (value any, keep, changed bool) {
 	case []map[string]any:
 		var out []map[string]any
 		for n, e := range x {
+			if w.left == 0 { // the rest is past the bound
+				if out == nil {
+					out = append(make([]map[string]any, 0, n), x[:n]...)
+				}
+				break
+			}
 			c, keep, changed := w.appValue(e)
 			if changed && out == nil {
-				out = make([]map[string]any, n, len(x))
+				// Each kept element costs at least one value.
+				out = make([]map[string]any, n, min(len(x), n+1+w.left))
 				copy(out, x[:n])
 			}
 			if out != nil && keep {
