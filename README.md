@@ -21,7 +21,7 @@ Other language SDKs: [Node.js](https://github.com/rudderlabs/ai-sdk-node), [Pyth
 ## Install
 
 ```sh
-go get github.com/rudderlabs/ai-sdk-go github.com/rudderlabs/analytics-go/v4@v4.5.1
+go get github.com/rudderlabs/ai-sdk-go github.com/rudderlabs/analytics-go/v4
 go get github.com/rudderlabs/ai-sdk-go/rudderopenai # plus the integration module for each provider SDK you use
 ```
 
