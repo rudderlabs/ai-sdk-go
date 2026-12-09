@@ -3,8 +3,10 @@ package rudderstackai
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func textMessage(role, text string) GenAIMessage {
@@ -171,6 +173,141 @@ func TestTrimInputMessagesShortensSystemLast(t *testing.T) {
 	out, ok = trimInputMessages([]any{msg("system", strings.Repeat("s", 50)), msg("user", "u")}, 10)
 	if !ok || text(out[1]) != "" || text(out[0]) != strings.Repeat("s", 41) {
 		t.Fatalf("%v", out)
+	}
+}
+
+func TestTrimInputMessagesManyStringsFast(t *testing.T) {
+	values := make([]any, 20_000)
+	for n := range values {
+		values[n] = "v"
+	}
+	user := map[string]any{"role": "user", "parts": []any{map[string]any{"type": "text", "content": "hi"}}}
+	tool := map[string]any{"role": "tool", "parts": []any{map[string]any{"type": "tool_call_response", "id": "c1", "response": values}}}
+	started := time.Now()
+	out, ok := trimInputMessages([]any{user, tool}, byteSize(user)+1+15_000)
+	if d := time.Since(started); d > 2*time.Second*raceSlowdown {
+		t.Fatalf("took %v", d)
+	}
+	if !ok || len(out) != 1 {
+		t.Fatalf("ok=%v len=%d", ok, len(out))
+	}
+	got := out[0].(map[string]any)["parts"].([]any)[0].(map[string]any)["response"].([]any)
+	for n, v := range got {
+		if want := map[bool]string{true: "", false: "v"}[n < 15_000]; v != want {
+			t.Fatalf("response[%d] = %q, want %q", n, v, want)
+		}
+	}
+}
+
+// trimInputMessagesQuadratic is the trim before SDK-7300: it re-collects every string per cut.
+func trimInputMessagesQuadratic(messages []any, over int) ([]any, bool) {
+	kept := append([]any(nil), messages...)
+	first := len(kept)
+	for n, m := range kept {
+		if role, _ := m.(map[string]any)["role"].(string); role != "system" {
+			first = n
+			break
+		}
+	}
+	for over > 0 && len(kept) > first+1 {
+		dropped := kept[first]
+		kept = append(kept[:first], kept[first+1:]...)
+		over -= byteSize(dropped) + 1
+	}
+	if over <= 0 {
+		return kept, true
+	}
+	copied := deepCopyJSON(kept).([]any)
+	for over > 0 {
+		var all []leaf
+		for _, m := range copied {
+			role, _ := m.(map[string]any)["role"].(string)
+			collectLeaves(m, &all, role == "system", false)
+		}
+		longest := func(system bool) *leaf {
+			var best *leaf
+			for n := range all {
+				if all[n].system == system && all[n].length > 0 && (best == nil || all[n].length > best.length) {
+					best = &all[n]
+				}
+			}
+			return best
+		}
+		target := longest(false)
+		if target == nil {
+			target = longest(true)
+		}
+		if target == nil {
+			return nil, false
+		}
+		var text string
+		switch h := target.holder.(type) {
+		case map[string]any:
+			text = h[target.key.(string)].(string)
+		case []any:
+			text = h[target.key.(int)].(string)
+		}
+		runes := []rune(text)
+		for len(runes) > 0 && over > 0 {
+			over -= jsonBytes(runes[len(runes)-1])
+			runes = runes[:len(runes)-1]
+		}
+		switch h := target.holder.(type) {
+		case map[string]any:
+			h[target.key.(string)] = string(runes)
+		case []any:
+			h[target.key.(int)] = string(runes)
+		}
+	}
+	return copied, true
+}
+
+func TestTrimInputMessagesMatchesQuadratic(t *testing.T) {
+	text := func(s string) any { return map[string]any{"type": "text", "content": s} }
+	msg := func(role string, parts ...any) any { return map[string]any{"role": role, "parts": parts} }
+	inputs := map[string]func() []any{
+		"ties and system": func() []any {
+			return []any{
+				msg("system", text("ssss"), text("tttt")),
+				msg("user", text("aaaa"), text("bbbb"), text("cc"), text("dddd")),
+			}
+		},
+		"multibyte and escaped": func() []any {
+			return []any{
+				msg("system", text("é😀\"\n<")),
+				msg("user", text("é😀é😀"), text("\"\"\"\n\n<<"), text("plain"), text(" \x01x")),
+			}
+		},
+		"nested content keys": func() []any {
+			return []any{
+				msg("user", text("dropped first")),
+				msg("tool",
+					map[string]any{"type": "tool_call", "id": "c1", "name": "lookup", "arguments": map[string]any{
+						"q": "query text", "n": 3.0, "opts": map[string]any{"deep": []any{"x1", "x22", "x333"}},
+					}},
+					map[string]any{"type": "tool_call", "id": "c2", "name": "raw", "arguments": `{"a":"é"}`},
+					map[string]any{"type": "tool_call_response", "id": "c1", "response": []any{
+						"r1", map[string]any{"k": "vvvv"}, []any{"nested", "deeper"},
+					}},
+					text("final"),
+				),
+			}
+		},
+		"all system": func() []any { return []any{msg("system", text("abc")), msg("system", text("defgh"))} },
+		"system after first and last": func() []any {
+			return []any{msg("system", text("s1")), msg("user", text("u1")), msg("system", text("s2")), msg("assistant", text("a1")), msg("system", text("last"))}
+		},
+	}
+	for name, build := range inputs {
+		// Every over from below zero to past emptying everything lands mid-string and exactly on
+		// each boundary, in both the drop and the shorten phase.
+		for over := -1; over <= byteSize(build())+5; over++ {
+			want, wantOK := trimInputMessagesQuadratic(build(), over)
+			got, gotOK := trimInputMessages(build(), over)
+			if gotOK != wantOK || !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s over=%d: got %v %v, want %v %v", name, over, got, gotOK, want, wantOK)
+			}
+		}
 	}
 }
 

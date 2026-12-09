@@ -2421,36 +2421,38 @@ func trimInputMessages(messages []any, over int) ([]any, bool) {
 			break
 		}
 	}
-	for over > 0 && len(kept) > first+1 {
-		dropped := kept[first]
-		kept = append(kept[:first], kept[first+1:]...)
-		over -= byteSize(dropped) + 1
+	// Count the drops, then splice once: a splice per drop is quadratic in messages.
+	dropped := 0
+	for over > 0 && len(kept)-dropped > first+1 {
+		over -= byteSize(kept[first+dropped]) + 1
+		dropped++
 	}
+	kept = append(kept[:first], kept[first+dropped:]...)
 	if over <= 0 {
 		return kept, true
 	}
 	copied := deepCopyJSON(kept).([]any)
-	for over > 0 {
-		var all []leaf
-		for _, m := range copied {
-			role, _ := m.(map[string]any)["role"].(string)
-			collectLeaves(m, &all, role == "system", false)
+	var all []leaf
+	for _, m := range copied {
+		role, _ := m.(map[string]any)["role"].(string)
+		collectLeaves(m, &all, role == "system", false)
+	}
+	// Cutting one string never changes another's length (the copy shares nothing), so a single
+	// pass in pick order matches re-picking the longest after each cut; stable keeps ties in
+	// message order.
+	sort.SliceStable(all, func(i, j int) bool {
+		if all[i].system != all[j].system {
+			return !all[i].system
 		}
-		longest := func(system bool) *leaf {
-			var best *leaf
-			for n := range all {
-				if all[n].system == system && all[n].length > 0 && (best == nil || all[n].length > best.length) {
-					best = &all[n]
-				}
-			}
-			return best
-		}
-		target := longest(false)
-		if target == nil {
-			target = longest(true)
-		}
-		if target == nil {
+		return all[i].length > all[j].length
+	})
+	for n := 0; over > 0; n++ {
+		if n == len(all) {
 			return nil, false
+		}
+		target := &all[n]
+		if target.length == 0 {
+			continue
 		}
 		var text string
 		switch h := target.holder.(type) {
