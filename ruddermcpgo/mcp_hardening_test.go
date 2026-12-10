@@ -16,6 +16,13 @@ func lastToolProps(t *testing.T, r *recorder) map[string]any {
 	return events[len(events)-1].Properties
 }
 
+// rejectedID reports whether mcp-go answered Invalid Request before any hook ran: v1.7.0 and
+// later do so for a boolean, object or array id, so no event is sent.
+func rejectedID(resp mcp.JSONRPCMessage) bool {
+	e, ok := resp.(mcp.JSONRPCError)
+	return ok && e.Error.Code == mcp.INVALID_REQUEST
+}
+
 // Names come from what the server would serve this session now: task tools and the session's
 // own tools (and their schemas) count, never an earlier tools/list.
 func TestRegistryIncludesTaskAndSessionTools(t *testing.T) {
@@ -80,14 +87,21 @@ func TestProtocolVersionFromHTTPHeader(t *testing.T) {
 func TestWireIDEdgeCases(t *testing.T) {
 	s := workspaceServer("mcpgo-hardening-ids", nil)
 	r := wrap(t, s, Options{})
-	for i, tc := range []struct{ raw, want string }{
+	for _, tc := range []struct{ raw, want string }{
 		{`7`, "7"}, {`7.0`, "7"}, {`-0`, "0"}, {`"7"`, "sha256:7902699be42c8a8e"}, {`"req-1"`, "sha256:9456bdfa12ea7695"}, {`1e21`, "unknown"}, {`1.5`, "unknown"},
 		{`9007199254740993`, "unknown"}, {`""`, "unknown"}, {`true`, "unknown"}, {`"SELECT email FROM customers"`, "sha256:409abf7beb528a87"},
 	} {
 		msg := `{"jsonrpc":"2.0","id":` + tc.raw + `,"method":"tools/call","params":{"name":"list_destinations","arguments":{"workspace_id":"w"}}}`
-		_ = s.HandleMessage(context.Background(), []byte(msg))
+		before := len(r.named("mcp_tool_called"))
+		resp := s.HandleMessage(context.Background(), []byte(msg))
 		events := r.named("mcp_tool_called")
-		if len(events) != i+1 || events[i].Properties["request_id"] != tc.want {
+		if tc.raw == `true` && rejectedID(resp) {
+			if len(events) != before {
+				t.Errorf("id %s: rejected request sent %d events", tc.raw, len(events)-before)
+			}
+			continue
+		}
+		if len(events) != before+1 || events[before].Properties["request_id"] != tc.want {
 			t.Errorf("id %s: got %v, want %s", tc.raw, events[len(events)-1].Properties["request_id"], tc.want)
 		}
 	}

@@ -38,7 +38,7 @@ Model spans apply the same rule when `gen_ai.request.tool_choice`, `gen_ai.reque
 
 Integration module: `github.com/rudderlabs/ai-sdk-go/rudderopenai`.
 
-`github.com/openai/openai-go/v3` v3.70.0 or later.
+`github.com/openai/openai-go/v3` v3.70.0 or later. `openai-go/v4` is not supported yet.
 
 ```go
 client := openai.NewClient(rudderopenai.WithTracking())
@@ -67,7 +67,7 @@ err := rudderstackai.RunInteraction(ctx, rudderstackai.InteractionOptions{UserID
 
 Integration module: `github.com/rudderlabs/ai-sdk-go/rudderanthropic`.
 
-`github.com/anthropics/anthropic-sdk-go` v1.78.0 or later.
+`github.com/anthropics/anthropic-sdk-go` v1.30.0 or later. `anthropic-sdk-go/v2` is not supported yet.
 
 ```go
 client := anthropic.NewClient(rudderanthropic.WithTracking())
@@ -105,7 +105,7 @@ client := anthropic.NewClient(
 
 Integration module: `github.com/rudderlabs/ai-sdk-go/ruddergenai`.
 
-`google.golang.org/genai` v1.72.0 or later. The genai client has no middleware hook, so tracking sits in its HTTP client.
+`google.golang.org/genai` v1.67.0 or later. The genai client has no middleware hook, so tracking sits in its HTTP client.
 
 ```go
 client, err := genai.NewClient(ctx, &genai.ClientConfig{
@@ -307,12 +307,12 @@ Each module requires the oldest version it supports; Go may upgrade a dependency
 | Module                                        | Requires and tested at (minimum)                               | Also tested with |
 | --------------------------------------------- | -------------------------------------------------------------- | ---------------- |
 | All modules                                   | Go 1.26.11                                                      | Go 1.26, 1.27    |
-| `github.com/rudderlabs/ai-sdk-go`             | `analytics-go/v4` v4.5.1, MCP `go-sdk` v1.8.0, `mcp-go` v0.55.1 | `mcp-go` v1.1.1, v1.5.0 |
-| `.../rudderopenai`                            | `github.com/openai/openai-go/v3` v3.70.0                        | v3.98.0          |
-| `.../rudderanthropic`                         | `github.com/anthropics/anthropic-sdk-go` v1.78.0                | v1.84.0          |
-| `.../ruddergenai`                             | `google.golang.org/genai` v1.72.0                               | v1.77.0          |
-| `.../rudderbedrock`                           | `github.com/aws/aws-sdk-go-v2/service/bedrockruntime` v1.63.1   | v1.63.12          |
-| `.../rudderotel`                              | `go.opentelemetry.io/otel` / `trace` / `sdk` v1.47.0           |                  |
+| `github.com/rudderlabs/ai-sdk-go`             | `analytics-go/v4` v4.5.1, MCP `go-sdk` v1.8.0, `mcp-go` v0.55.1 | `go-sdk` v1.9.1, `mcp-go` v1.8.0 |
+| `.../rudderopenai`                            | `github.com/openai/openai-go/v3` v3.70.0                        | v3.111.0         |
+| `.../rudderanthropic`                         | `github.com/anthropics/anthropic-sdk-go` v1.30.0                | v1.84.0          |
+| `.../ruddergenai`                             | `google.golang.org/genai` v1.67.0                               | v1.81.0          |
+| `.../rudderbedrock`                           | `github.com/aws/aws-sdk-go-v2/service/bedrockruntime` v1.63.1   | v1.64.4          |
+| `.../rudderotel`                              | `go.opentelemetry.io/otel` / `trace` / `sdk` v1.47.0           | v1.48.0          |
 
 Every Go module runs the applicable shared fixtures in [`spec/fixtures/`](../spec/fixtures).
 
