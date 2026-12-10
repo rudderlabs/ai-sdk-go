@@ -2223,6 +2223,62 @@ func (w *walk) takeSkips(lay *layout, at *int, n int) bool {
 	return true
 }
 
+// cutURI is a masked URI without its query string and fragment: the URI's part before the first ?
+// or #, masked on its own, when masking the rest on its own as well gives the masked URI. Otherwise
+// a masked value runs across the cut and the URI is sent as [secret]. ok is false when masking
+// withholds either part.
+func cutURI(raw, masked string) (string, bool) {
+	at := strings.IndexAny(raw, "?#")
+	if at < 0 {
+		return masked, true
+	}
+	// Built-in patterns first, so WithRedactHook never sees a piece of a value they hide whole.
+	if cfg().redact && maskBuiltIn(raw[:at])+maskBuiltIn(raw[at:]) != maskBuiltIn(raw) {
+		return "[secret]", true
+	}
+	head, ok := redactText(raw[:at])
+	rest, restOK := redactText(raw[at:])
+	if !ok || !restOK {
+		return "", false
+	}
+	if head+rest != masked {
+		return "[secret]", true
+	}
+	return head, true
+}
+
+// withoutURIQueries is the masked messages with each uri part's URL cut at its query string and
+// fragment. raw is the same messages before masking: it says which parts are uri parts (a redact
+// hook can change type). ok is false when masking withholds a cut URL, as for any withheld string.
+func withoutURIQueries(raw, masked []any) ([]any, bool) {
+	for i, m := range masked {
+		if i >= len(raw) {
+			break
+		}
+		msg, _ := m.(map[string]any)
+		rawMsg, _ := raw[i].(map[string]any)
+		parts, _ := msg["parts"].([]any)
+		rawParts, _ := rawMsg["parts"].([]any)
+		for j, p := range parts {
+			if j >= len(rawParts) {
+				break
+			}
+			part, _ := p.(map[string]any)
+			rawPart, _ := rawParts[j].(map[string]any)
+			uri, ok := part["uri"].(string)
+			rawURI, rawOK := rawPart["uri"].(string)
+			if ok && rawOK && rawPart["type"] == "uri" {
+				cut, kept := cutURI(rawURI, uri)
+				if !kept {
+					return nil, false
+				}
+				part["uri"] = cut
+			}
+		}
+	}
+	return masked, true
+}
+
 // genAIMessagesValue is the messages as generic JSON: parts without a string type are skipped, and
 // a value that cannot be encoded drops its part.
 func genAIMessagesValue(messages []GenAIMessage) []any {
@@ -2293,10 +2349,13 @@ func captureCallContent(inputMessages []GenAIMessage, outputText string, outputT
 	has := false
 	if messages := genAIMessagesValue(inputMessages); len(messages) > 0 {
 		hit := false
-		if masked, ok := maskValue(capStrings(messages, &hit)); ok {
-			content.inputMessages = masked.([]any)
-			content.inputTruncated = hit
-			has = true
+		capped := capStrings(messages, &hit)
+		if masked, ok := maskValue(capped); ok {
+			if sent, kept := withoutURIQueries(capped.([]any), masked.([]any)); kept {
+				content.inputMessages = sent
+				content.inputTruncated = hit
+				has = true
+			}
 		}
 	}
 	if outputText != "" {

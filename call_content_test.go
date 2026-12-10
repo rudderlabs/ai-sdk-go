@@ -3,6 +3,7 @@ package rudderstackai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -346,6 +347,150 @@ func TestDataURIPartBecomesBlob(t *testing.T) {
 	}
 	if p := parts[1].(map[string]any); p["content"] != nil {
 		t.Fatalf("%v", p)
+	}
+}
+
+type uriText string
+
+// Presigned media URLs carry credentials in the query string: uri parts are sent without it and the
+// fragment, with spans on or off. The cut follows masking: where a masked value runs past the ?,
+// the URI is masked whole. Typed strings are cut like plain ones.
+func TestURIPartsLoseQueryStringAndFragment(t *testing.T) {
+	const s3 = "https://bucket.s3.amazonaws.com/a.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=SECRETCRED&X-Amz-Signature=SECRETSIG"
+	const sas = "https://acct.blob.core.windows.net/c/doc.pdf?sv=2025-01-05&sp=r&sig=SECRETSIG#page=2"
+	for _, spans := range []bool{false, true} {
+		r := setupAI(t, WithLLMCallEvents(true), WithCaptureContent(true), WithEmitSpans(spans))
+		_, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+		i.RecordCall(LLMCall{Provider: "openai", Model: "m", InputMessages: []GenAIMessage{{Role: "user", Parts: []GenAIPart{
+			{"type": "uri", "modality": "image", "uri": s3},
+			{"type": "uri", "modality": "document", "uri": sas, "mime_type": "application/pdf"},
+			{"type": "uri", "modality": "video", "uri": "gs://b/v.mp4#t=10"},
+			{"type": "uri", "modality": "image", "uri": "DATA:image/png;base64,SECRETSIG"},
+			{"type": "uri", "modality": "image", "uri": "https://u:pa?ss@h/a.png"},
+			{"type": "uri", "modality": "image", "uri": "https://example.com/password=abc?x"},
+			{"type": "uri", "modality": "image", "uri": "https://example.com/password=abc?x=1&sig=SECRETSIG"},
+			{"type": "uri", "modality": "image", "uri": "https://example.com/password=abcd?x&sig=SECRETSIG"},
+			{"type": uriText("uri"), "modality": "image", "uri": uriText(s3)},
+			{"type": "uri", "modality": "image", "uri": json.RawMessage(`"` + s3 + `"`)},
+		}}}})
+		i.End(EndOptions{})
+		out, _ := json.Marshal(r.all())
+		for _, leaked := range []string{"SECRET", "X-Amz", "sig="} {
+			if strings.Contains(string(out), leaked) {
+				t.Fatalf("spans=%v: %s sent: %s", spans, leaked, out)
+			}
+		}
+		got := callEvents(t, r)[0]["input_messages"]
+		want := []any{map[string]any{"role": "user", "parts": []any{
+			map[string]any{"type": "uri", "modality": "image", "uri": "https://bucket.s3.amazonaws.com/a.png"},
+			map[string]any{"type": "uri", "modality": "document", "uri": "https://acct.blob.core.windows.net/c/doc.pdf", "mime_type": "application/pdf"},
+			map[string]any{"type": "uri", "modality": "video", "uri": "gs://b/v.mp4"},
+			map[string]any{"type": "blob", "modality": "image", "mime_type": "image/png"},
+			map[string]any{"type": "uri", "modality": "image", "uri": "[secret]"},
+			map[string]any{"type": "uri", "modality": "image", "uri": "[secret]"},
+			map[string]any{"type": "uri", "modality": "image", "uri": "[secret]"},
+			map[string]any{"type": "uri", "modality": "image", "uri": "[secret]"},
+			map[string]any{"type": "uri", "modality": "image", "uri": "https://bucket.s3.amazonaws.com/a.png"},
+			map[string]any{"type": "uri", "modality": "image", "uri": "https://bucket.s3.amazonaws.com/a.png"},
+		}}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("spans=%v: input_messages %#v", spans, got)
+		}
+	}
+}
+
+func TestURIPartCutWhenRedactHookChangesType(t *testing.T) {
+	const s3 = "https://bucket.s3.amazonaws.com/a.png?X-Amz-Signature=SECRETSIG"
+	hook := func(text string) (string, error) {
+		if text == "uri" {
+			return "link", nil
+		}
+		return text, nil
+	}
+	r := setupAI(t, WithLLMCallEvents(true), WithCaptureContent(true), WithRedactHook(hook))
+	_, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+	i.RecordCall(LLMCall{Provider: "openai", Model: "m", InputMessages: []GenAIMessage{{Role: "user", Parts: []GenAIPart{
+		{"type": "uri", "modality": "image", "uri": s3},
+	}}}})
+	i.End(EndOptions{})
+	got := callEvents(t, r)[0]["input_messages"]
+	want := []any{map[string]any{"role": "user", "parts": []any{
+		map[string]any{"type": "link", "modality": "image", "uri": "https://bucket.s3.amazonaws.com/a.png"},
+	}}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("input_messages %#v", got)
+	}
+}
+
+func TestURIPartMaskedWholeWhenHookTokenMatchesRawText(t *testing.T) {
+	hook := func(text string) (string, error) { return strings.ReplaceAll(text, "[secret]", "abc?MASKED"), nil }
+	r := setupAI(t, WithLLMCallEvents(true), WithCaptureContent(true), WithRedactHook(hook))
+	_, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+	i.RecordCall(LLMCall{Provider: "openai", Model: "m", InputMessages: []GenAIMessage{{Role: "user", Parts: []GenAIPart{
+		{"type": "uri", "modality": "image", "uri": "https://u:abc?tail@h/a.png"},
+	}}}})
+	i.End(EndOptions{})
+	got := callEvents(t, r)[0]["input_messages"]
+	want := []any{map[string]any{"role": "user", "parts": []any{
+		map[string]any{"type": "uri", "modality": "image", "uri": "[secret]"},
+	}}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("input_messages %#v", got)
+	}
+}
+
+func TestRedactHookSeesNoPieceOfAValueTheBuiltInPatternsHide(t *testing.T) {
+	var seen []string
+	hook := func(text string) (string, error) {
+		if strings.HasPrefix(text, "https:") || strings.HasPrefix(text, "?") {
+			seen = append(seen, text)
+		}
+		return text, nil
+	}
+	r := setupAI(t, WithLLMCallEvents(true), WithCaptureContent(true), WithRedactHook(hook))
+	_, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+	var parts []GenAIPart
+	for _, u := range []string{
+		"https://u:pa?ss@h/a.png",
+		"https://example.com/password=abc?x",
+		"https://example.com/password=abc?x=1&sig=SECRETSIG",
+		"https://example.com/password=abcd?x&sig=SECRETSIG",
+	} {
+		parts = append(parts, GenAIPart{"type": "uri", "modality": "image", "uri": u})
+	}
+	i.RecordCall(LLMCall{Provider: "openai", Model: "m", InputMessages: []GenAIMessage{{Role: "user", Parts: parts}}})
+	i.End(EndOptions{})
+	callEvents(t, r)
+	want := []string{
+		"https://u:[secret]@h/a.png",
+		"https://example.com/password=[secret]",
+		"https://example.com/password=[secret]&sig=SECRETSIG",
+		"https://example.com/password=[secret]&sig=SECRETSIG",
+	}
+	if !reflect.DeepEqual(seen, want) {
+		t.Fatalf("redact hook saw %q", seen)
+	}
+}
+
+func TestInputMessagesLeftOutWhenHookWithholdsURIBeforeQuery(t *testing.T) {
+	hook := func(text string) (string, error) {
+		if text == "https://example.com/a.png" {
+			return "", errors.New("withheld")
+		}
+		return text, nil
+	}
+	r := setupAI(t, WithLLMCallEvents(true), WithCaptureContent(true), WithRedactHook(hook), WithOnError(func(error, ErrorInfo) {}))
+	_, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+	i.RecordCall(LLMCall{Provider: "openai", Model: "m", OutputText: "kept", InputMessages: []GenAIMessage{{Role: "user", Parts: []GenAIPart{
+		{"type": "uri", "modality": "image", "uri": "https://example.com/a.png?sig=SECRETSIG"},
+	}}}})
+	i.End(EndOptions{})
+	call := callEvents(t, r)[0]
+	if _, ok := call["input_messages"]; ok {
+		t.Fatalf("input_messages sent: %#v", call["input_messages"])
+	}
+	if call["output_text"] != "kept" {
+		t.Fatalf("output_text %#v", call["output_text"])
 	}
 }
 
