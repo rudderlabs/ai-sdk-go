@@ -19,6 +19,8 @@ import (
 	"time"
 	"unicode/utf8"
 	"unsafe"
+
+	"github.com/rudderlabs/ai-sdk-go/internal/spanmodel"
 )
 
 // Per-call content uses OpenTelemetry GenAI shapes for inputs, output text and tool calls.
@@ -2223,8 +2225,8 @@ func (w *walk) takeSkips(lay *layout, at *int, n int) bool {
 	return true
 }
 
-// genAIMessagesValue is the messages as generic JSON: parts without a string type are skipped, and
-// a value that cannot be encoded drops its part.
+// genAIMessagesValue is the messages as generic JSON: parts without a string type are skipped, a
+// value that cannot be encoded drops its part, and a uri part loses its query string and fragment.
 func genAIMessagesValue(messages []GenAIMessage) []any {
 	var out []any
 	for _, m := range messages {
@@ -2237,7 +2239,11 @@ func genAIMessagesValue(messages []GenAIMessage) []any {
 				continue
 			}
 			if c, ok := stripBinary(map[string]any(p)).(map[string]any); ok {
-				parts = append(parts, inlineFree(c))
+				c = inlineFree(c)
+				if uri, ok := c["uri"].(string); ok && c["type"] == "uri" {
+					c["uri"] = spanmodel.WithoutQuery(uri)
+				}
+				parts = append(parts, c)
 			}
 		}
 		out = append(out, map[string]any{"role": m.Role, "parts": parts})

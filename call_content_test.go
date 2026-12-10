@@ -349,6 +349,40 @@ func TestDataURIPartBecomesBlob(t *testing.T) {
 	}
 }
 
+// Presigned media URLs carry credentials in the query string: uri parts are sent without it and the
+// fragment, as span URL attributes are, with spans on or off.
+func TestURIPartsLoseQueryStringAndFragment(t *testing.T) {
+	const s3 = "https://bucket.s3.amazonaws.com/a.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=SECRETCRED&X-Amz-Signature=SECRETSIG"
+	const sas = "https://acct.blob.core.windows.net/c/doc.pdf?sv=2025-01-05&sp=r&sig=SECRETSIG#page=2"
+	for _, spans := range []bool{false, true} {
+		r := setupAI(t, WithLLMCallEvents(true), WithCaptureContent(true), WithEmitSpans(spans))
+		_, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+		i.RecordCall(LLMCall{Provider: "openai", Model: "m", InputMessages: []GenAIMessage{{Role: "user", Parts: []GenAIPart{
+			{"type": "uri", "modality": "image", "uri": s3},
+			{"type": "uri", "modality": "document", "uri": sas, "mime_type": "application/pdf"},
+			{"type": "uri", "modality": "video", "uri": "gs://b/v.mp4#t=10"},
+			{"type": "uri", "modality": "image", "uri": "DATA:image/png;base64,SECRETSIG"},
+		}}}})
+		i.End(EndOptions{})
+		out, _ := json.Marshal(r.all())
+		for _, leaked := range []string{"SECRET", "X-Amz", "sig="} {
+			if strings.Contains(string(out), leaked) {
+				t.Fatalf("spans=%v: %s sent: %s", spans, leaked, out)
+			}
+		}
+		got := callEvents(t, r)[0]["input_messages"]
+		want := []any{map[string]any{"role": "user", "parts": []any{
+			map[string]any{"type": "uri", "modality": "image", "uri": "https://bucket.s3.amazonaws.com/a.png"},
+			map[string]any{"type": "uri", "modality": "document", "uri": "https://acct.blob.core.windows.net/c/doc.pdf", "mime_type": "application/pdf"},
+			map[string]any{"type": "uri", "modality": "video", "uri": "gs://b/v.mp4"},
+			map[string]any{"type": "blob", "modality": "image", "mime_type": "image/png"},
+		}}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("spans=%v: input_messages %#v", spans, got)
+		}
+	}
+}
+
 func TestCallIndexPersistsInPendingCall(t *testing.T) {
 	for _, restore := range []bool{false, true} {
 		r := setupAI(t, WithLLMCallEvents(true))
