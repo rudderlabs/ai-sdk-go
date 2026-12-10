@@ -2,6 +2,7 @@ package rudderstackai
 
 import (
 	"bytes"
+	"cmp"
 	"encoding"
 	"encoding/json"
 	"errors"
@@ -2420,36 +2421,49 @@ func trimInputMessages(messages []any, over int) ([]any, bool) {
 			break
 		}
 	}
-	for over > 0 && len(kept) > first+1 {
-		dropped := kept[first]
-		kept = append(kept[:first], kept[first+1:]...)
-		over -= byteSize(dropped) + 1
+	// Count the drops, then splice once: a splice per drop is quadratic in messages. Delete zeroes
+	// the vacated tail, so the result keeps no dropped message alive.
+	dropped := 0
+	for over > 0 && len(kept)-dropped > first+1 {
+		over -= byteSize(kept[first+dropped]) + 1
+		dropped++
 	}
+	kept = slices.Delete(kept, first, first+dropped)
 	if over <= 0 {
 		return kept, true
 	}
 	copied := deepCopyJSON(kept).([]any)
-	for over > 0 {
-		var all []leaf
-		for _, m := range copied {
-			role, _ := m.(map[string]any)["role"].(string)
-			collectLeaves(m, &all, role == "system", false)
-		}
-		longest := func(system bool) *leaf {
-			var best *leaf
-			for n := range all {
-				if all[n].system == system && all[n].length > 0 && (best == nil || all[n].length > best.length) {
-					best = &all[n]
-				}
+	var all []leaf
+	for _, m := range copied {
+		role, _ := m.(map[string]any)["role"].(string)
+		collectLeaves(m, &all, role == "system", false)
+	}
+	// Cutting one string never changes another's length (the copy shares nothing), so a single
+	// pass in pick order matches re-picking the longest after each cut. The index tiebreak keeps
+	// ties in message order without a stable sort, which takes O(n log² n) swaps.
+	order := make([]int, len(all))
+	for n := range order {
+		order[n] = n
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		if all[a].system != all[b].system {
+			if all[a].system {
+				return 1
 			}
-			return best
+			return -1
 		}
-		target := longest(false)
-		if target == nil {
-			target = longest(true)
+		if c := cmp.Compare(all[b].length, all[a].length); c != 0 {
+			return c
 		}
-		if target == nil {
+		return cmp.Compare(a, b)
+	})
+	for n := 0; over > 0; n++ {
+		if n == len(order) {
 			return nil, false
+		}
+		target := &all[order[n]]
+		if target.length == 0 {
+			continue
 		}
 		var text string
 		switch h := target.holder.(type) {
