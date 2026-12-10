@@ -616,7 +616,8 @@ func (i *Interaction) snapshotContext() (form map[string]any, sessionHidden bool
 		raw = fillContext(i.ctxOwn, i.ctxFill)
 	}
 	_, sessionSet := raw["sessionId"]
-	msgContext := i.messageContext()
+	// A resumed span cannot classify a payload whose marker the walk cut, so the snapshot omits it.
+	msgContext := i.messageContextWalk(true)
 	_, sessionKept := msgContext["sessionId"]
 	sessionHidden = sessionSet && !sessionKept
 	if len(msgContext) == 0 {

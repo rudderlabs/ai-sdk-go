@@ -42,6 +42,11 @@ func TestSpanContextMediaSurvivesAppWalkBudget(t *testing.T) {
 				for _, marker := range markers {
 					t.Run(marker.key+"="+marker.value, func(t *testing.T) {
 						const secret = "PRIVATE_MEDIA_BUDGET_SENTINEL"
+						secretBytes := make([]any, len(secret))
+						for n := range secret {
+							secretBytes[n] = int(secret[n])
+						}
+						secretJSON, _ := json.Marshal(secretBytes)
 						media := map[string]any{marker.key: marker.value}
 						switch marker.value {
 						case "uri":
@@ -55,6 +60,9 @@ func TestSpanContextMediaSurvivesAppWalkBudget(t *testing.T) {
 							for _, key := range []string{"data", "bytes", "base64", "b64_json"} {
 								media[key] = secret
 							}
+						}
+						if marker.value == "Buffer" { // a Buffer's payload is its byte data, which capture drops
+							media = map[string]any{"type": "Buffer", "data": secretBytes}
 						}
 						if marker.value == "blob" || marker.value == "image-data" || marker.value == "file-data" {
 							media["content"] = secret
@@ -100,7 +108,7 @@ func TestSpanContextMediaSurvivesAppWalkBudget(t *testing.T) {
 							if err != nil {
 								t.Fatal(err)
 							}
-							if strings.Contains(string(b), secret) {
+							if strings.Contains(string(b), secret) || strings.Contains(string(b), string(secretJSON[1:len(secretJSON)-1])) {
 								t.Fatalf("span leaked media with %s=%s on iteration %d", marker.key, marker.value, n)
 							}
 						}
@@ -156,6 +164,81 @@ func TestSpanContextDataURIKeepsBlobMetadataAfterACut(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// A cut elsewhere in a part leaves a kept type to capture, as before the walk had a bound.
+func TestSpanContextKeptTypeIsClassifiedAfterACut(t *testing.T) {
+	for _, capture := range []bool{false, true} {
+		t.Run(fmt.Sprintf("capture=%t", capture), func(t *testing.T) {
+			r := setupAI(t, WithEmitSpans(true), WithCaptureContent(capture))
+			text := map[string]any{"type": json.RawMessage(`"text"`), "content": "hello"}
+			text["loop"] = text
+			image := map[string]any{"type": json.RawMessage(`"image"`), "data": "PRIVATE"}
+			image["loop"] = image
+			ctx := WithValues(context.Background(), ContextValues{UserID: "u", Context: map[string]any{"text": text, "image": image}})
+			_, s := StartSpan(ctx, SpanOptions{Name: "text", Operation: "execute_tool"})
+			s.End(nil)
+			events := r.named("ai_otel_span")
+			if len(events) != 1 {
+				t.Fatalf("got %d spans", len(events))
+			}
+			got := cyclicAppContext(events[0])
+			if part, _ := got["text"].(map[string]any); part["content"] != "hello" {
+				t.Fatalf("text part = %v", got["text"])
+			}
+			if b, _ := json.Marshal(events[0]); strings.Contains(string(b), "PRIVATE") {
+				t.Fatal("span leaked image data")
+			}
+		})
+	}
+}
+
+// A snapshot taken after the bound cut a media marker omits its payload, so a resumed span
+// that sees the payload without its marker cannot send it.
+func TestResumedSpanContextOmitsPayloadWhoseMarkerWasCut(t *testing.T) {
+	nodes, whole := maxWalkNodes, maxWholeValues
+	maxWalkNodes, maxWholeValues = 1000, 64*1000
+	t.Cleanup(func() { maxWalkNodes, maxWholeValues = nodes, whole })
+	const secret = "PRIVATE_MEDIA_SNAPSHOT_SENTINEL"
+	r := setupAI(t, WithEmitSpans(true))
+	// Map iteration can put the payload before padding and its marker after it.
+	for n := range 40 {
+		media := map[string]any{"type": "image", "data": secret}
+		padding := make([]any, maxWalkNodes+10)
+		for k := range padding {
+			padding[k] = media
+		}
+		media["padding"] = padding
+		_, original := StartInteraction(context.Background(), InteractionOptions{UserID: "u", NoPromptEvent: true, Context: map[string]any{"media": media}})
+		paused, ok := original.Pause(PauseOptions{})
+		if !ok {
+			t.Fatal("pause failed")
+		}
+		data, err := json.Marshal(paused)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var saved PausedInteraction
+		if err := json.Unmarshal(data, &saved); err != nil {
+			t.Fatal(err)
+		}
+		r.reset()
+		ctx, restored := StartInteraction(context.Background(), InteractionOptions{Resume: &saved})
+		_, s := StartSpan(ctx, SpanOptions{Name: "media", Operation: "execute_tool"})
+		s.End(nil)
+		restored.End(EndOptions{})
+		events := r.named("ai_otel_span")
+		if len(events) != 1 {
+			t.Fatalf("got %d spans", len(events))
+		}
+		b, err := json.Marshal(events[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(b), secret) {
+			t.Fatalf("resumed span leaked media on iteration %d", n)
 		}
 	}
 }

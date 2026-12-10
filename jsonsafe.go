@@ -201,18 +201,23 @@ func (w *appWalk) cutAppPayload(out, original map[string]any) {
 	if !w.spanContent {
 		return
 	}
-	// Capture cannot see markers that this walk cut from the original map.
+	// Capture classifies the entries kept; only markers this walk cut are lost to it.
+	cut := func(k string) bool {
+		_, had := original[k]
+		_, kept := out[k]
+		return had && !kept
+	}
 	media, blob := false, false
 	for k, e := range original {
-		m, b := markers(k, reflect.ValueOf(e))
-		media, blob = media || m, blob || b
+		if cut(k) {
+			m, b := markers(k, reflect.ValueOf(e))
+			media, blob = media || m, blob || b
+		}
 	}
 	w.cutPayload(out, media, blob)
 	// A data: URI part whose type or uri was cut loses its URI and content; with both kept,
 	// inlineFree turns it into a blob as before. An unknown type may encode as "uri".
-	_, hasType := out["type"]
-	_, hasURI := out["uri"]
-	if kind, known := typeText(reflect.ValueOf(original["type"])); (kind == "uri" || !known) && (!hasType || !hasURI) {
+	if kind, known := typeText(reflect.ValueOf(original["type"])); (kind == "uri" || !known) && (cut("type") || cut("uri")) {
 		uri, known := typeText(reflect.ValueOf(original["uri"]))
 		if !known || len(uri) >= 5 && strings.EqualFold(uri[:5], "data:") {
 			delete(out, "uri")
