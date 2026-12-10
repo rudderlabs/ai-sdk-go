@@ -2,6 +2,7 @@ package rudderstackai
 
 import (
 	"bytes"
+	"cmp"
 	"encoding"
 	"encoding/json"
 	"errors"
@@ -2439,19 +2440,29 @@ func trimInputMessages(messages []any, over int) ([]any, bool) {
 		collectLeaves(m, &all, role == "system", false)
 	}
 	// Cutting one string never changes another's length (the copy shares nothing), so a single
-	// pass in pick order matches re-picking the longest after each cut; stable keeps ties in
-	// message order.
-	sort.SliceStable(all, func(i, j int) bool {
-		if all[i].system != all[j].system {
-			return !all[i].system
+	// pass in pick order matches re-picking the longest after each cut. The index tiebreak keeps
+	// ties in message order without a stable sort, which takes O(n log² n) swaps.
+	order := make([]int, len(all))
+	for n := range order {
+		order[n] = n
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		if all[a].system != all[b].system {
+			if all[a].system {
+				return 1
+			}
+			return -1
 		}
-		return all[i].length > all[j].length
+		if c := cmp.Compare(all[b].length, all[a].length); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
 	})
 	for n := 0; over > 0; n++ {
-		if n == len(all) {
+		if n == len(order) {
 			return nil, false
 		}
-		target := &all[n]
+		target := &all[order[n]]
 		if target.length == 0 {
 			continue
 		}

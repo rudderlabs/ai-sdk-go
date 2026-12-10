@@ -192,9 +192,10 @@ func TestTrimInputMessagesShortensSystemLast(t *testing.T) {
 }
 
 func TestTrimInputMessagesManyStringsFast(t *testing.T) {
+	// Mixed lengths make the sort reorder; equal ones would need no swaps.
 	values := make([]any, 20_000)
 	for n := range values {
-		values[n] = "v"
+		values[n] = strings.Repeat("v", 1+n%3)
 	}
 	user := map[string]any{"role": "user", "parts": []any{map[string]any{"type": "text", "content": "hi"}}}
 	tool := map[string]any{"role": "tool", "parts": []any{map[string]any{"type": "tool_call_response", "id": "c1", "response": values}}}
@@ -207,8 +208,13 @@ func TestTrimInputMessagesManyStringsFast(t *testing.T) {
 		t.Fatalf("ok=%v len=%d", ok, len(out))
 	}
 	got := out[0].(map[string]any)["parts"].([]any)[0].(map[string]any)["response"].([]any)
+	// 15,000 code points over: the first 5,000 three-character strings, in message order, go empty.
 	for n, v := range got {
-		if want := map[bool]string{true: "", false: "v"}[n < 15_000]; v != want {
+		want := values[n]
+		if n%3 == 2 && n/3 < 5_000 {
+			want = ""
+		}
+		if v != want {
 			t.Fatalf("response[%d] = %q, want %q", n, v, want)
 		}
 	}
