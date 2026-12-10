@@ -2225,8 +2225,25 @@ func (w *walk) takeSkips(lay *layout, at *int, n int) bool {
 	return true
 }
 
-// genAIMessagesValue is the messages as generic JSON: parts without a string type are skipped, a
-// value that cannot be encoded drops its part, and a uri part loses its query string and fragment.
+// withoutURIQueries cuts each uri part's URL at its query string and fragment. It runs after
+// masking, so a masked value that spans the ? or # stays masked.
+func withoutURIQueries(messages []any) []any {
+	for _, m := range messages {
+		msg, _ := m.(map[string]any)
+		parts, _ := msg["parts"].([]any)
+		for _, p := range parts {
+			if part, ok := p.(map[string]any); ok && part["type"] == "uri" {
+				if uri, ok := part["uri"].(string); ok {
+					part["uri"] = spanmodel.WithoutQuery(uri)
+				}
+			}
+		}
+	}
+	return messages
+}
+
+// genAIMessagesValue is the messages as generic JSON: parts without a string type are skipped, and
+// a value that cannot be encoded drops its part.
 func genAIMessagesValue(messages []GenAIMessage) []any {
 	var out []any
 	for _, m := range messages {
@@ -2239,11 +2256,7 @@ func genAIMessagesValue(messages []GenAIMessage) []any {
 				continue
 			}
 			if c, ok := stripBinary(map[string]any(p)).(map[string]any); ok {
-				c = inlineFree(c)
-				if uri, ok := c["uri"].(string); ok && c["type"] == "uri" {
-					c["uri"] = spanmodel.WithoutQuery(uri)
-				}
-				parts = append(parts, c)
+				parts = append(parts, inlineFree(c))
 			}
 		}
 		out = append(out, map[string]any{"role": m.Role, "parts": parts})
@@ -2300,7 +2313,7 @@ func captureCallContent(inputMessages []GenAIMessage, outputText string, outputT
 	if messages := genAIMessagesValue(inputMessages); len(messages) > 0 {
 		hit := false
 		if masked, ok := maskValue(capStrings(messages, &hit)); ok {
-			content.inputMessages = masked.([]any)
+			content.inputMessages = withoutURIQueries(masked.([]any))
 			content.inputTruncated = hit
 			has = true
 		}

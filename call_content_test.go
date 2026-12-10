@@ -349,8 +349,11 @@ func TestDataURIPartBecomesBlob(t *testing.T) {
 	}
 }
 
+type uriText string
+
 // Presigned media URLs carry credentials in the query string: uri parts are sent without it and the
-// fragment, as span URL attributes are, with spans on or off.
+// fragment, with spans on or off. The cut follows masking, so a masked value that spans the ? stays
+// masked, and typed strings are cut like plain ones.
 func TestURIPartsLoseQueryStringAndFragment(t *testing.T) {
 	const s3 = "https://bucket.s3.amazonaws.com/a.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=SECRETCRED&X-Amz-Signature=SECRETSIG"
 	const sas = "https://acct.blob.core.windows.net/c/doc.pdf?sv=2025-01-05&sp=r&sig=SECRETSIG#page=2"
@@ -362,6 +365,10 @@ func TestURIPartsLoseQueryStringAndFragment(t *testing.T) {
 			{"type": "uri", "modality": "document", "uri": sas, "mime_type": "application/pdf"},
 			{"type": "uri", "modality": "video", "uri": "gs://b/v.mp4#t=10"},
 			{"type": "uri", "modality": "image", "uri": "DATA:image/png;base64,SECRETSIG"},
+			{"type": "uri", "modality": "image", "uri": "https://u:pa?ss@h/a.png"},
+			{"type": "uri", "modality": "image", "uri": "https://example.com/password=abc?x"},
+			{"type": uriText("uri"), "modality": "image", "uri": uriText(s3)},
+			{"type": "uri", "modality": "image", "uri": json.RawMessage(`"` + s3 + `"`)},
 		}}}})
 		i.End(EndOptions{})
 		out, _ := json.Marshal(r.all())
@@ -376,6 +383,10 @@ func TestURIPartsLoseQueryStringAndFragment(t *testing.T) {
 			map[string]any{"type": "uri", "modality": "document", "uri": "https://acct.blob.core.windows.net/c/doc.pdf", "mime_type": "application/pdf"},
 			map[string]any{"type": "uri", "modality": "video", "uri": "gs://b/v.mp4"},
 			map[string]any{"type": "blob", "modality": "image", "mime_type": "image/png"},
+			map[string]any{"type": "uri", "modality": "image", "uri": "https://u:[secret]@h/a.png"},
+			map[string]any{"type": "uri", "modality": "image", "uri": "https://example.com/password=[secret]"},
+			map[string]any{"type": "uri", "modality": "image", "uri": "https://bucket.s3.amazonaws.com/a.png"},
+			map[string]any{"type": "uri", "modality": "image", "uri": "https://bucket.s3.amazonaws.com/a.png"},
 		}}}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("spans=%v: input_messages %#v", spans, got)
