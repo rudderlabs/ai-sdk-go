@@ -2225,38 +2225,29 @@ func (w *walk) takeSkips(lay *layout, at *int, n int) bool {
 	return true
 }
 
-// cutURI is a masked URI without its query string and fragment. When masking the URI's part before
-// the first ? or # alone gives what the masked URI starts with, that part is sent. Otherwise a masked
-// value spans the cut: the URI is sent up to where the two differ, then [secret]. Neither the query
-// nor anything masking hid is sent.
-func cutURI(raw, masked string) string {
+// cutURI is a masked URI without its query string and fragment: the URI's part before the first ?
+// or #, masked, when that is what the masked URI has before its first ? or #. Otherwise a masked
+// value runs past the cut and the URI is sent as [secret]. ok is false when masking withholds the
+// part.
+func cutURI(raw, masked string) (string, bool) {
 	at := strings.IndexAny(raw, "?#")
 	if at < 0 {
-		return masked
+		return masked, true
 	}
 	head, ok := redactText(raw[:at])
 	if !ok {
-		head = ""
+		return "", false
 	}
-	cut := spanmodel.WithoutQuery(masked)
-	if strings.HasPrefix(cut, head) {
-		return head
+	if head != spanmodel.WithoutQuery(masked) {
+		return "[secret]", true
 	}
-	n := 0
-	for n < len(head) {
-		_, size := utf8.DecodeRuneInString(head[n:])
-		if n+size > len(cut) || head[n:n+size] != cut[n:n+size] {
-			break
-		}
-		n += size
-	}
-	return cut[:n] + "[secret]"
+	return head, true
 }
 
 // withoutURIQueries is the masked messages with each uri part's URL cut at its query string and
 // fragment. raw is the same messages before masking: it says which parts are uri parts (a redact
-// hook can change type).
-func withoutURIQueries(raw, masked []any) []any {
+// hook can change type). ok is false when masking withholds a cut URL, as for any withheld string.
+func withoutURIQueries(raw, masked []any) ([]any, bool) {
 	for i, m := range masked {
 		if i >= len(raw) {
 			break
@@ -2274,11 +2265,15 @@ func withoutURIQueries(raw, masked []any) []any {
 			uri, ok := part["uri"].(string)
 			rawURI, rawOK := rawPart["uri"].(string)
 			if ok && rawOK && rawPart["type"] == "uri" {
-				part["uri"] = cutURI(rawURI, uri)
+				cut, kept := cutURI(rawURI, uri)
+				if !kept {
+					return nil, false
+				}
+				part["uri"] = cut
 			}
 		}
 	}
-	return masked
+	return masked, true
 }
 
 // genAIMessagesValue is the messages as generic JSON: parts without a string type are skipped, and
@@ -2353,9 +2348,11 @@ func captureCallContent(inputMessages []GenAIMessage, outputText string, outputT
 		hit := false
 		capped := capStrings(messages, &hit)
 		if masked, ok := maskValue(capped); ok {
-			content.inputMessages = withoutURIQueries(capped.([]any), masked.([]any))
-			content.inputTruncated = hit
-			has = true
+			if sent, kept := withoutURIQueries(capped.([]any), masked.([]any)); kept {
+				content.inputMessages = sent
+				content.inputTruncated = hit
+				has = true
+			}
 		}
 	}
 	if outputText != "" {
