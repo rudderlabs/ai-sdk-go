@@ -2211,6 +2211,9 @@ func (i *Interaction) recordToolCalls(fromSpan, outputFailure bool, calls ...Too
 				tool.resultContent = captureReport{value: m["result"], size: captured[n].sizes["result"], memo: captured[n].memo, layouts: captured[n].layouts}
 			}
 			mergeToolResult(tool, ToolResult{Error: call.Error, ErrorType: call.ErrorType, Duration: call.Duration, Result: call.Result}, call.Result != nil, outputFailure)
+			if tool.fired || tool.ruleOutcome != nil {
+				tool.releaseRuleInputs() // its rule ran: nothing reads its inputs again
+			}
 			fire = append(fire, tool)
 		}
 		i.unlock()
@@ -2287,6 +2290,9 @@ func (i *Interaction) recordToolResult(id string, result ToolResult, hasResult, 
 				tool.resultContent = content
 			}
 			mergeToolResult(tool, result, hasResult, outputFailure)
+			if tool.fired || tool.ruleOutcome != nil {
+				tool.releaseRuleInputs() // its rule ran: nothing reads its inputs again
+			}
 		}
 		i.mu.Unlock()
 		if tool != nil {
@@ -2380,6 +2386,13 @@ func allowToolEventProperty(key string, capture capture.Resolved) bool {
 	return !dropContentProperty(key, capture) && !toolEventReserved[propertyName(key)]
 }
 
+// releaseRuleInputs drops what only rule callbacks read: the originals and the seed memos, whose
+// keys hold the app objects they were captured from.
+func (t *recordedTool) releaseRuleInputs() {
+	t.args, t.result = nil, nil
+	t.argsContent.memo, t.resultContent.memo = nil, nil
+}
+
 // fireToolEvents sends the declared tool event of each settled call (any call when final), once.
 // Rules run without the lock held.
 func (i *Interaction) fireToolEvents(tools []*recordedTool, final bool) {
@@ -2392,7 +2405,7 @@ func (i *Interaction) fireToolEvents(tools []*recordedTool, final bool) {
 	for _, tool := range tools {
 		name := first(tool.rawName, tool.name)
 		if _, needed := rules[name]; !needed && name != "" {
-			tool.args, tool.result = nil, nil
+			tool.releaseRuleInputs()
 		}
 	}
 	jobs := i.toolEventJobsLocked(tools, final)
@@ -2517,13 +2530,14 @@ func (i *Interaction) preparePendingRules(settledOnly bool, done func()) {
 		}()
 		i.mu.Lock()
 		selected.ruleOutcome = outcome
-		selected.args, selected.result, selected.hasResult = nil, nil, false
+		selected.releaseRuleInputs()
+		selected.hasResult = false
 		i.mu.Unlock()
 	}
 }
 
 func (i *Interaction) toolEvent(rule ToolEventRule, t recordedTool, original *recordedTool) {
-	defer func() { i.mu.Lock(); original.args, original.result = nil, nil; i.mu.Unlock() }()
+	defer func() { i.mu.Lock(); original.releaseRuleInputs(); i.mu.Unlock() }()
 	leave := i.enterCallback(false)
 	defer leave()
 	outcome := t.ruleOutcome

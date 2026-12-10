@@ -240,8 +240,10 @@ var maxWalkNodes = 100_000
 // pass reads each shared container once.
 var maxWholeValues = 64 * maxWalkNodes // a var so tests can lower it
 
+// visit is a container's identity. ptr holds the container, so a key kept past the walk (a
+// report's memo, which seeds rule properties) can never match a later object at a freed address.
 type visit struct {
-	ptr uintptr
+	ptr unsafe.Pointer
 	typ reflect.Type
 	n   int
 }
@@ -287,7 +289,7 @@ type walk struct {
 	rawMemo   map[copyKey]copied // decoded RawMessages per depth, separate from rule seeds
 	leafSizes map[visit]int      // original leaf encodings, memoised where the leaf has an identity
 	// decoded is > 0 inside JSON the SDK decoded (serializer output, raw JSON): fresh objects no
-	// app value is, so they are never memoised as seeds, where a freed one could match a later map.
+	// app value is, so they are never memoised as seeds.
 	decoded int
 	// A copy counts the values its resolve left out once each, where it first reaches them.
 	countsLeftOut bool
@@ -442,7 +444,7 @@ func (w *walk) enter(rv reflect.Value) (visit, bool) {
 			w.depth++
 			return key, true
 		}
-		key = visit{rv.Pointer(), rv.Type(), 0}
+		key = visit{rv.UnsafePointer(), rv.Type(), 0}
 		if rv.Kind() == reflect.Slice {
 			key.n = rv.Len()
 		}
@@ -457,7 +459,7 @@ func (w *walk) enter(rv reflect.Value) (visit, bool) {
 
 func (w *walk) leave(key visit) {
 	w.depth--
-	if key.ptr != 0 {
+	if key.ptr != nil {
 		delete(w.path, key)
 	}
 }
@@ -545,7 +547,8 @@ func customTarget(rv reflect.Value) (reflect.Value, bool) {
 	return reflect.Value{}, false
 }
 
-// captureReport owns only detached content and the size measured before byte stripping.
+// captureReport holds detached content and the size measured before byte stripping; its memo keys
+// hold the app objects they were captured from.
 type captureSeed struct {
 	original, captured any
 	memo               map[visit]any
@@ -629,9 +632,6 @@ func resolveCapture(v any, seeds []captureSeed, budget, fields bool) (any, *walk
 			}
 			w.layouts[p] = lay
 		}
-	}
-	if key, ok := serializerIdentity(reflect.ValueOf(v)); ok && len(seeds) > 0 {
-		delete(w.memo, key) // the SDK's own holder: a seed at its address is a freed object's
 	}
 	resolved, _ := w.strip(v)
 	return resolved, w
@@ -794,8 +794,7 @@ func captureResolvedWith(v any, fields bool, consume func(any), seeds []captureS
 		consume(resolved)
 	}
 	if fields {
-		// The holder is the SDK's own map: no app value is it, and once freed its address must
-		// not match a later map through the rule seeds.
+		// The holder is the SDK's own map: no app value is it, so it seeds nothing.
 		if key, ok := serializerIdentity(reflect.ValueOf(v)); ok {
 			delete(w.memo, key)
 		}
@@ -1284,7 +1283,7 @@ func treeIdentity(v any) (visit, bool) {
 	if (rv.Kind() == reflect.Map && rv.IsNil()) || (rv.Kind() == reflect.Slice && rv.Cap() == 0) {
 		return visit{}, false
 	}
-	key := visit{ptr: rv.Pointer(), typ: rv.Type()}
+	key := visit{ptr: rv.UnsafePointer(), typ: rv.Type()}
 	if rv.Kind() == reflect.Slice {
 		key.n = rv.Len()
 	}
@@ -1404,7 +1403,7 @@ func serializerIdentity(rv reflect.Value) (visit, bool) {
 		if rv.IsNil() {
 			return visit{}, false
 		}
-		key := visit{ptr: rv.Pointer(), typ: rv.Type()}
+		key := visit{ptr: rv.UnsafePointer(), typ: rv.Type()}
 		if rv.Kind() == reflect.Slice {
 			key.n = rv.Len()
 		}
@@ -1722,10 +1721,10 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 	}
 	defer w.leave(key)
 	cacheKey := key
-	if cacheKey.ptr == 0 && rv.Kind() == reflect.Slice && rv.Cap() > 0 {
-		cacheKey = visit{ptr: rv.Pointer(), typ: t} // an empty list can still carry a layout
+	if cacheKey.ptr == nil && rv.Kind() == reflect.Slice && rv.Cap() > 0 {
+		cacheKey = visit{ptr: rv.UnsafePointer(), typ: t} // an empty list can still carry a layout
 	}
-	if w.copies != nil && cacheKey.ptr != 0 {
+	if w.copies != nil && cacheKey.ptr != nil {
 		// A copy depends only on the depth left, so each container is copied once per depth.
 		at := copyKey{cacheKey, w.depth}
 		if c, ok := w.copies[at]; ok {
@@ -1734,7 +1733,7 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		}
 		defer func() { w.copies[at] = copied{out, keep, w.omitted} }()
 	}
-	if w.serializers && key.ptr != 0 && w.decoded == 0 {
+	if w.serializers && key.ptr != nil && w.decoded == 0 {
 		defer func() {
 			if keep && !w.cutOpen[key] {
 				w.memo[key] = out
@@ -2125,7 +2124,7 @@ func (w *walk) leafSize(rv reflect.Value) int {
 	key, shared := serializerIdentity(rv)
 	if !shared && rv.Kind() == reflect.Array && rv.CanAddr() {
 		// An array reached through a pointer is shared wherever that pointer is.
-		key, shared = visit{ptr: rv.UnsafeAddr(), typ: rv.Type()}, true
+		key, shared = visit{ptr: rv.Addr().UnsafePointer(), typ: rv.Type()}, true
 	}
 	if shared {
 		if size, seen := w.leafSizes[key]; seen {

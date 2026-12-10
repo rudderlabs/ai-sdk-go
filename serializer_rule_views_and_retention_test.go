@@ -47,6 +47,79 @@ func TestExecutingToolRetention(t *testing.T) {
 		})
 	}
 }
+
+// A tool reported again after its rule ran stores no seeds: nothing reads them, and their keys
+// would hold the new report's objects until the interaction ends.
+func TestReReportedFiredToolRetention(t *testing.T) {
+	setupAI(t, WithCaptureContent(true), WithEventRules(EventRules{Tools: map[string]ToolEventRule{"lookup": {Event: "done"}}}))
+	_, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+	i.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Result: "first", Error: Ptr(false)})
+	ref := func() weak.Pointer[fixtureSerializer] {
+		v := &fixtureSerializer{Fields: make([]byte, 1<<20), Output: "visible"}
+		i.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Result: v, Error: Ptr(false)})
+		return weak.Make(v)
+	}()
+	fixtureGC()
+	if ref.Value() != nil {
+		t.Fatal("fired tool retains a re-reported result")
+	}
+	i.End(EndOptions{})
+	runtime.KeepAlive(i)
+}
+
+// A result reported after the tool's rule fired stores no seeds: they would hold its objects for nothing.
+func TestLateResultAfterToolRuleRetention(t *testing.T) {
+	for _, spans := range []bool{false, true} {
+		t.Run(fmt.Sprint(spans), func(t *testing.T) {
+			setupAI(t, WithEmitSpans(spans), WithCaptureContent(true), WithEventRules(EventRules{Tools: map[string]ToolEventRule{"lookup": {Event: "done"}}}))
+			_, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+			i.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Error: Ptr(true), ErrorType: "timeout"}) // fires the rule
+			ref := func() weak.Pointer[fixtureSerializer] {
+				child := &fixtureSerializer{Fields: make([]byte, 1<<20), Output: "visible"}
+				result := map[string]any{"child": child}
+				i.RecordToolResult("t", ToolResult{Result: result, Error: Ptr(false)})
+				return weak.Make(child)
+			}()
+			fixtureGC()
+			if ref.Value() != nil {
+				t.Error("fired tool retains a late result's child")
+			}
+			i.End(EndOptions{})
+			runtime.KeepAlive(i)
+		})
+	}
+}
+
+// A pause that freezes a tool's rule outcome counts as the rule having run.
+func TestLateResultAfterFrozenToolRuleRetention(t *testing.T) {
+	setupAI(t, WithCaptureContent(true), WithEventRules(EventRules{Tools: map[string]ToolEventRule{"lookup": {Event: "done"}}}))
+	i := sdk6017Start()
+	i.RecordCall(sdk6017Call("", 10))
+	i.RecordToolCalls(ToolCall{ID: "t", Name: "lookup"})
+	if _, ok := i.Pause(PauseOptions{}); !ok {
+		t.Fatal("first pause failed")
+	}
+	i.RecordToolResult("t", ToolResult{Result: "first", Error: Ptr(false)})
+	if _, ok := i.Pause(PauseOptions{}); !ok {
+		t.Fatal("second pause failed")
+	}
+	if tool := i.toolsByID["t"]; tool == nil || tool.ruleOutcome == nil || tool.fired {
+		t.Fatal("rule outcome was not frozen")
+	}
+	ref := func() weak.Pointer[fixtureSerializer] {
+		child := &fixtureSerializer{Fields: make([]byte, 1<<20), Output: "visible"}
+		result := map[string]any{"child": child}
+		i.RecordToolResult("t", ToolResult{Result: result, Error: Ptr(false)})
+		return weak.Make(child)
+	}()
+	fixtureGC()
+	if ref.Value() != nil {
+		t.Error("frozen tool retains a late result's child")
+	}
+	i.End(EndOptions{})
+	runtime.KeepAlive(i)
+}
+
 func TestExecutingFailureIsolationAndSchema(t *testing.T) {
 	for _, spans := range []bool{false, true} {
 		t.Run(fmt.Sprint(spans), func(t *testing.T) {
