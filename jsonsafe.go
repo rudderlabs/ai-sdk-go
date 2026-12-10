@@ -7,6 +7,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/rudderlabs/ai-sdk-go/internal/hook"
 )
@@ -107,7 +108,7 @@ func appValueMapFrom(m, root map[string]any) map[string]any {
 	if root == nil {
 		root = m
 	}
-	return appValueMapWalk(m, root, nil)
+	return appValueMapWalk(m, root, nil, false)
 }
 
 type appRoots map[string]map[string]any
@@ -127,31 +128,41 @@ func contextRoots(m, root map[string]any, inherited appRoots) appRoots {
 }
 
 func appValueMapRoots(m map[string]any, roots appRoots) map[string]any {
-	return appValueMapWalk(m, m, roots)
+	return appValueMapWalk(m, m, roots, false)
 }
 
-func appValueMapWalk(m, root map[string]any, roots appRoots) map[string]any {
+// appValueMapWalk reaches at most maxWalkNodes values of m, counted at each place, so a graph of
+// shared references costs what its JSON would; values past that are left out like a cut edge.
+func appValueMapWalk(m, root map[string]any, roots appRoots, spanContent bool) map[string]any {
 	if len(m) == 0 {
 		return m
 	}
 	var out map[string]any
-	var w *appWalk
+	w := appWalk{left: maxWalkNodes, spanContent: spanContent}
 	for k, v := range m {
+		var c any
+		var keep, changed bool
 		switch v.(type) {
 		case map[string]any, []any, []map[string]any, []string:
+			if w.left == 0 {
+				changed = true // past the bound, left out unwalked
+				break
+			}
+			if w.path == nil {
+				w.path, w.clean = map[visit]bool{}, map[appVisit]int{}
+			}
+			source := roots[k]
+			if source == nil {
+				source = root
+			}
+			key, _ := w.enter(reflect.ValueOf(source))
+			w.root = key
+			c, keep, changed = w.appValue(v)
+			w.leave(key)
 		default:
-			continue
+			c, keep, changed = w.appValue(v)
 		}
-		if w == nil {
-			w = &appWalk{walk: walk{path: map[visit]bool{}}, clean: map[appVisit]bool{}}
-		}
-		source := roots[k]
-		if source == nil {
-			source = root
-		}
-		key, _ := w.enter(reflect.ValueOf(source))
-		w.root = key
-		if c, keep, changed := w.appValue(v); changed {
+		if changed {
 			if out == nil {
 				out = maps.Clone(m)
 			}
@@ -161,16 +172,16 @@ func appValueMapWalk(m, root map[string]any, roots appRoots) map[string]any {
 				delete(out, k)
 			}
 		}
-		w.leave(key)
 	}
 	if out == nil {
 		return m
 	}
+	w.cutAppPayload(out, m)
 	return out
 }
 
-// Only fully traversed, unchanged subtrees are memoized, within this invocation.
-// Root and depth keep supplying-root provenance and the depth limit in the cache key.
+// Only fully traversed, unchanged subtrees are memoized, within this invocation, with the values
+// they counted. Root and depth keep supplying-root provenance and the depth limit in the cache key.
 // A clean subtree cannot reach another ancestor on its path without itself containing a cycle.
 type appVisit struct {
 	container visit
@@ -180,13 +191,48 @@ type appVisit struct {
 
 type appWalk struct {
 	walk
-	root  visit
-	clean map[appVisit]bool
+	root        visit
+	clean       map[appVisit]int
+	left        int // values the walk may still reach
+	spanContent bool
+}
+
+func (w *appWalk) cutAppPayload(out, original map[string]any) {
+	if !w.spanContent {
+		return
+	}
+	// Capture classifies the entries kept; only markers this walk cut are lost to it.
+	cut := func(k string) bool {
+		_, had := original[k]
+		_, kept := out[k]
+		return had && !kept
+	}
+	media, blob := false, false
+	for k, e := range original {
+		if cut(k) {
+			m, b := markers(k, reflect.ValueOf(e))
+			media, blob = media || m, blob || b
+		}
+	}
+	w.cutPayload(out, media, blob)
+	// A data: URI part whose type or uri was cut loses its URI and content; with both kept,
+	// inlineFree turns it into a blob as before. An unknown type may encode as "uri".
+	if kind, known := typeText(reflect.ValueOf(original["type"])); (kind == "uri" || !known) && (cut("type") || cut("uri")) {
+		uri, known := typeText(reflect.ValueOf(original["uri"]))
+		if !known || len(uri) >= 5 && strings.EqualFold(uri[:5], "data:") {
+			delete(out, "uri")
+			delete(out, "content")
+		}
+	}
 }
 
 // appValue reports whether an edge was cut in this subtree. Unchanged containers retain
 // their identity so the capture resolver can reuse a shared container's serializers.
 func (w *appWalk) appValue(v any) (value any, keep, changed bool) {
+	if w.left == 0 {
+		return nil, false, true
+	}
+	w.left--
 	switch v.(type) {
 	case map[string]any, []any, []map[string]any, []string:
 	default:
@@ -198,12 +244,15 @@ func (w *appWalk) appValue(v any) (value any, keep, changed bool) {
 	}
 	defer w.leave(key)
 	memoKey := appVisit{key, w.root, w.depth}
-	if w.clean[memoKey] {
+	// A reuse costs what the first walk counted; one that does not fit is walked again, to cut.
+	if n, ok := w.clean[memoKey]; ok && n <= w.left {
+		w.left -= n
 		return v, true, false
 	}
+	left := w.left
 	defer func() {
 		if !changed && key.ptr != nil {
-			w.clean[memoKey] = true
+			w.clean[memoKey] = left - w.left
 		}
 	}()
 	switch x := v.(type) {
@@ -224,14 +273,22 @@ func (w *appWalk) appValue(v any) (value any, keep, changed bool) {
 			}
 		}
 		if out != nil {
+			w.cutAppPayload(out, x)
 			return out, true, true
 		}
 	case []any:
 		var out []any
 		for n, e := range x {
+			if w.left == 0 { // the rest is past the bound
+				if out == nil {
+					out = append(make([]any, 0, n), x[:n]...)
+				}
+				break
+			}
 			c, keep, changed := w.appValue(e)
 			if changed && out == nil {
-				out = make([]any, n, len(x))
+				// Each kept element costs at least one value.
+				out = make([]any, n, min(len(x), n+1+w.left))
 				copy(out, x[:n])
 			}
 			if out != nil && keep {
@@ -244,9 +301,16 @@ func (w *appWalk) appValue(v any) (value any, keep, changed bool) {
 	case []map[string]any:
 		var out []map[string]any
 		for n, e := range x {
+			if w.left == 0 { // the rest is past the bound
+				if out == nil {
+					out = append(make([]map[string]any, 0, n), x[:n]...)
+				}
+				break
+			}
 			c, keep, changed := w.appValue(e)
 			if changed && out == nil {
-				out = make([]map[string]any, n, len(x))
+				// Each kept element costs at least one value.
+				out = make([]map[string]any, n, min(len(x), n+1+w.left))
 				copy(out, x[:n])
 			}
 			if out != nil && keep {

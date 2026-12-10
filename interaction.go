@@ -593,14 +593,19 @@ func fillContext(own, fill map[string]any) map[string]any {
 // messageContext is the message context events send: the restoring call's live context over the
 // snapshot's, then the session. Without a snapshot context it is the one built at start.
 func (i *Interaction) messageContext() map[string]any {
+	return i.messageContextWalk(false)
+}
+
+func (i *Interaction) messageContextWalk(spanContent bool) map[string]any {
 	if len(i.ctxFill) == 0 {
-		return appValueMapRoots(i.msgContext, i.ctxRoots)
+		return appValueMapWalk(i.msgContext, i.msgContext, i.ctxRoots, spanContent)
 	}
 	roots := contextRoots(i.ctxFill, i.ctxFill, nil)
 	for k, root := range contextRoots(i.ctxOwn, i.ctxOwn, i.ctxRoots) {
 		roots[k] = root
 	}
-	return appValueMapRoots(withSessionID(fillContext(i.ctxOwn, i.ctxFill), i.sessionID), roots)
+	m := withSessionID(fillContext(i.ctxOwn, i.ctxFill), i.sessionID)
+	return appValueMapWalk(m, m, roots, spanContent)
 }
 
 // snapshotContext is the message context in the JSON form events send it, without the cookie
@@ -611,7 +616,8 @@ func (i *Interaction) snapshotContext() (form map[string]any, sessionHidden bool
 		raw = fillContext(i.ctxOwn, i.ctxFill)
 	}
 	_, sessionSet := raw["sessionId"]
-	msgContext := i.messageContext()
+	// A resumed span cannot classify a payload whose marker the walk cut, so the snapshot omits it.
+	msgContext := i.messageContextWalk(true)
 	_, sessionKept := msgContext["sessionId"]
 	sessionHidden = sessionSet && !sessionKept
 	if len(msgContext) == 0 {
