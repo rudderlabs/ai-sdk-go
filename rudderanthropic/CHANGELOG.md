@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.4](https://github.com/rudderlabs/ai-sdk-go/compare/rudderanthropic/v0.7.3...rudderanthropic/v0.7.4) (2026-12-10)
+
+
+### Bug Fixes
+
+* keep tool-call IDs and set answer TTFT from RecordCall [SDK-7547] ([#145](https://github.com/rudderlabs/ai-sdk-go/issues/145)) ([460a5a0](https://github.com/rudderlabs/ai-sdk-go/commit/460a5a0876fd9c06563335d4b1e1a73ba9699506))
+* lower provider minimums and test the latest releases [SDK-7548] ([#150](https://github.com/rudderlabs/ai-sdk-go/issues/150)) ([a877113](https://github.com/rudderlabs/ai-sdk-go/commit/a8771133b4acbd3e2dbfe911effe2b32d386d4d5))
+
 ## [0.7.3](https://github.com/rudderlabs/ai-sdk-go/compare/rudderanthropic/v0.7.2...rudderanthropic/v0.7.3) (2026-12-07)
 
 
