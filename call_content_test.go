@@ -439,6 +439,39 @@ func TestURIPartMaskedWholeWhenHookTokenMatchesRawText(t *testing.T) {
 	}
 }
 
+func TestRedactHookSeesNoPieceOfAValueTheBuiltInPatternsHide(t *testing.T) {
+	var seen []string
+	hook := func(text string) (string, error) {
+		if strings.HasPrefix(text, "https:") || strings.HasPrefix(text, "?") {
+			seen = append(seen, text)
+		}
+		return text, nil
+	}
+	r := setupAI(t, WithLLMCallEvents(true), WithCaptureContent(true), WithRedactHook(hook))
+	_, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+	var parts []GenAIPart
+	for _, u := range []string{
+		"https://u:pa?ss@h/a.png",
+		"https://example.com/password=abc?x",
+		"https://example.com/password=abc?x=1&sig=SECRETSIG",
+		"https://example.com/password=abcd?x&sig=SECRETSIG",
+	} {
+		parts = append(parts, GenAIPart{"type": "uri", "modality": "image", "uri": u})
+	}
+	i.RecordCall(LLMCall{Provider: "openai", Model: "m", InputMessages: []GenAIMessage{{Role: "user", Parts: parts}}})
+	i.End(EndOptions{})
+	callEvents(t, r)
+	want := []string{
+		"https://u:[secret]@h/a.png",
+		"https://example.com/password=[secret]",
+		"https://example.com/password=[secret]&sig=SECRETSIG",
+		"https://example.com/password=[secret]&sig=SECRETSIG",
+	}
+	if !reflect.DeepEqual(seen, want) {
+		t.Fatalf("redact hook saw %q", seen)
+	}
+}
+
 func TestInputMessagesLeftOutWhenHookWithholdsURIBeforeQuery(t *testing.T) {
 	hook := func(text string) (string, error) {
 		if text == "https://example.com/a.png" {

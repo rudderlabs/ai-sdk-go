@@ -2232,6 +2232,10 @@ func cutURI(raw, masked string) (string, bool) {
 	if at < 0 {
 		return masked, true
 	}
+	// Built-in patterns first, so WithRedactHook never sees a piece of a value they hide whole.
+	if cfg().redact && maskBuiltIn(raw[:at])+maskBuiltIn(raw[at:]) != maskBuiltIn(raw) {
+		return "[secret]", true
+	}
 	head, ok := redactText(raw[:at])
 	rest, restOK := redactText(raw[at:])
 	if !ok || !restOK {
