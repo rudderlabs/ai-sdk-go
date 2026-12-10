@@ -19,8 +19,6 @@ import (
 	"time"
 	"unicode/utf8"
 	"unsafe"
-
-	"github.com/rudderlabs/ai-sdk-go/internal/spanmodel"
 )
 
 // Per-call content uses OpenTelemetry GenAI shapes for inputs, output text and tool calls.
@@ -2226,19 +2224,20 @@ func (w *walk) takeSkips(lay *layout, at *int, n int) bool {
 }
 
 // cutURI is a masked URI without its query string and fragment: the URI's part before the first ?
-// or #, masked, when that is what the masked URI has before its first ? or #. Otherwise a masked
-// value runs past the cut and the URI is sent as [secret]. ok is false when masking withholds the
-// part.
+// or #, masked on its own, when masking the rest on its own as well gives the masked URI. Otherwise
+// a masked value runs across the cut and the URI is sent as [secret]. ok is false when masking
+// withholds either part.
 func cutURI(raw, masked string) (string, bool) {
 	at := strings.IndexAny(raw, "?#")
 	if at < 0 {
 		return masked, true
 	}
 	head, ok := redactText(raw[:at])
-	if !ok {
+	rest, restOK := redactText(raw[at:])
+	if !ok || !restOK {
 		return "", false
 	}
-	if head != spanmodel.WithoutQuery(masked) {
+	if head+rest != masked {
 		return "[secret]", true
 	}
 	return head, true

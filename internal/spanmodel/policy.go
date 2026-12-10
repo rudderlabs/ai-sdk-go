@@ -105,21 +105,14 @@ func cleanKinds(a map[string]any, scope string, kinds capture.Spans, all, tool, 
 	return out
 }
 
-// WithoutQuery is url without its query string and fragment, as span URL attributes are sent:
-// presigned URLs carry credentials there. Captured media URIs are cut the same way.
-func WithoutQuery(url string) string {
-	if cut := strings.IndexAny(url, "?#"); cut >= 0 {
-		return url[:cut]
-	}
-	return url
-}
-
 // httpValue is a kept URL attribute: without its query string and fragment (url.path as is),
 // masked; arrays element by element, non-strings dropped.
 func httpValue(key string, v any) (any, bool) {
 	url := func(s string) (string, bool) {
 		if key != "url.path" {
-			s = WithoutQuery(s)
+			if cut := strings.IndexAny(s, "?#"); cut >= 0 {
+				s = s[:cut]
+			}
 		}
 		masked, ok := hook.Tracing.Redact(s)
 		return masked, ok && masked != ""

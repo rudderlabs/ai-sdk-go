@@ -423,11 +423,11 @@ func TestURIPartCutWhenRedactHookChangesType(t *testing.T) {
 }
 
 func TestURIPartMaskedWholeWhenHookTokenMatchesRawText(t *testing.T) {
-	hook := func(text string) (string, error) { return strings.ReplaceAll(text, "[secret]", "MASKED"), nil }
+	hook := func(text string) (string, error) { return strings.ReplaceAll(text, "[secret]", "abc?MASKED"), nil }
 	r := setupAI(t, WithLLMCallEvents(true), WithCaptureContent(true), WithRedactHook(hook))
 	_, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
 	i.RecordCall(LLMCall{Provider: "openai", Model: "m", InputMessages: []GenAIMessage{{Role: "user", Parts: []GenAIPart{
-		{"type": "uri", "modality": "image", "uri": "https://u:MASK?tail@h/a.png"},
+		{"type": "uri", "modality": "image", "uri": "https://u:abc?tail@h/a.png"},
 	}}}})
 	i.End(EndOptions{})
 	got := callEvents(t, r)[0]["input_messages"]
