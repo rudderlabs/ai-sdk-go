@@ -144,7 +144,7 @@ func TestMessageOutsideInteraction(t *testing.T) {
 }
 
 func TestMessageUsageAndTools(t *testing.T) {
-	llm, rec := setup(t, rudderstackai.WithLLMCallEvents(true), rudderstackai.WithToolBreakdown(true))
+	llm, rec := setup(t, rudderstackai.WithLLMCallEvents(true), rudderstackai.WithToolBreakdown(true), rudderstackai.WithCaptureContent(true))
 	llm.Script("anthropic.messages",
 		jsonReply(t, map[string]any{
 			"id": "msg_1", "model": "claude-haiku-4-5",
@@ -196,6 +196,11 @@ func TestMessageUsageAndTools(t *testing.T) {
 	eq(t, p, "model", "claude-haiku-4-5")
 	eq(t, calls[1], "model", "claude-haiku-4-5")
 	eq(t, p, "server_tool_call_count", 2)
+	var ids []any
+	for _, tc := range p["output_tool_calls"].([]any) {
+		ids = append(ids, tc.(map[string]any)["id"])
+	}
+	eq(t, map[string]any{"ids": ids}, "ids", []any{"srvtoolu_1", "mcptoolu_1", "toolu_1"})
 	eq(t, calls[1], "input_tokens", 0)
 	r := ev["ai_response_received"][0]
 	eq(t, r, "tool_call_count", 3)

@@ -321,7 +321,8 @@ func spanCallContent(a map[string]attribute.Value) ([]rudderstackai.GenAIMessage
 	for _, m := range outputOf(a) {
 		for _, p := range m.Parts {
 			if name, ok := p["name"].(string); p["type"] == "tool_call" && ok {
-				calls = append(calls, rudderstackai.GenAIToolCall{Name: name, Arguments: p["arguments"]})
+				id, _ := p["id"].(string)
+				calls = append(calls, rudderstackai.GenAIToolCall{Name: name, ID: id, Arguments: p["arguments"]})
 			}
 		}
 	}

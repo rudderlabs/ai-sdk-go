@@ -185,7 +185,7 @@ func (o *Observer) toolCalls() []rudderstackai.GenAIToolCall {
 	var out []rudderstackai.GenAIToolCall
 	for _, t := range o.tools {
 		if t.name != "" {
-			out = append(out, rudderstackai.GenAIToolCall{Name: t.name, Arguments: ParseToolValue(t.argsValue())})
+			out = append(out, rudderstackai.GenAIToolCall{Name: t.name, ID: t.id, Arguments: ParseToolValue(t.argsValue())})
 		}
 	}
 	return out

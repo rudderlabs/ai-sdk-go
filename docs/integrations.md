@@ -233,7 +233,7 @@ A client with the tracking option applied twice tracks each call once.
 
 ## Manual
 
-Manual `LLMCall` records accept `CallPurpose`, `FallbackUsed`, `BYOK`, `Credits`, `StartedAt`, `EndedAt`, and `FirstTokenAt`. Observed boundaries produce per-call `latency_ms` and streaming `time_to_first_token_ms`; unknown boundaries stay absent.
+Manual `LLMCall` records accept `CallPurpose`, `FallbackUsed`, `BYOK`, `Credits`, `StartedAt`, `EndedAt`, and `FirstTokenAt`. Observed boundaries produce per-call `latency_ms` and streaming `time_to_first_token_ms`; unknown boundaries stay absent. A successful call with `StartedAt` and `FirstTokenAt` within the call window (`StartedAt` through `EndedAt`, which defaults to now) also marks the answer's first token, as the wrappers do: the earliest at or after the interaction start sets `time_to_first_token_ms` on `ai_response_received`.
 
 For any other model client, report calls yourself:
 

@@ -38,6 +38,8 @@ type scenario struct {
 	ExactNumbers    bool             `json:"exact_numbers"`
 	// PerCallContent keeps call_index in the comparison; without it call_index is dropped.
 	PerCallContent bool `json:"per_call_content"`
+	// ExactToolCallIDs compares output_tool_calls ids literally; without it a non-empty one is "<id>".
+	ExactToolCallIDs bool `json:"exact_tool_call_ids"`
 }
 
 // apiDriver runs one `call` step of an API. Integration test files register theirs in init.
@@ -305,7 +307,7 @@ func runScenario(t *testing.T, sc scenario) {
 		t.Fatalf("steps: %v", err)
 	}
 	rudderstackai.Flush(context.Background())
-	actual := normalise(rec.all(), sc.ExactCallTiming, sc.PerCallContent)
+	actual := normalise(rec.all(), sc.ExactCallTiming, sc.PerCallContent, sc.ExactToolCallIDs)
 	for _, m := range rec.all() {
 		props := map[string]any(m.Properties)
 		if err := testkit.ValidateEvent(m.Event, jsonRoundTrip(props).(obj)); err != nil {
@@ -745,7 +747,7 @@ func modelPrice(p obj) rudderstackai.ModelPrice {
 
 var uuidV4 = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
-func normalise(msgs []analytics.Track, exactCallTiming, perCallContent bool) []obj {
+func normalise(msgs []analytics.Track, exactCallTiming, perCallContent, exactToolCallIDs bool) []obj {
 	ids := map[string]string{}
 	counters := map[string]int{}
 	symbol := func(v any, kind string) any {
@@ -812,6 +814,12 @@ func normalise(msgs []analytics.Track, exactCallTiming, perCallContent bool) []o
 		}
 		if !perCallContent && m.Event == "ai_llm_response_received" {
 			delete(props, "call_index")
+		}
+		// Some SDKs' mock providers mint random tool-call IDs.
+		for _, call := range objs0(props["output_tool_calls"]) {
+			if id, ok := call["id"].(string); ok && id != "" && !exactToolCallIDs {
+				call["id"] = "<id>"
+			}
 		}
 		for _, k := range []string{"latency_ms", "time_to_first_token_ms", "tool_duration_ms", "classifier_duration_ms", "total_paused_ms"} {
 			if exactCallTiming && m.Event == "ai_llm_response_received" && (k == "latency_ms" || k == "time_to_first_token_ms") {

@@ -71,10 +71,10 @@ func TestSpanCallContentConventions(t *testing.T) {
 				str("gen_ai.prompt.2.tool_calls.0.id", "c1"), str("gen_ai.prompt.2.tool_calls.0.name", "f"), str("gen_ai.prompt.2.tool_calls.0.arguments", `{"a":1}`),
 				str("gen_ai.prompt.3.role", "tool"), str("gen_ai.prompt.3.tool_call_id", "c1"), str("gen_ai.prompt.3.content", "done"),
 				str("gen_ai.completion.0.role", "assistant"),
-				str("gen_ai.completion.0.tool_calls.0.name", "next"), str("gen_ai.completion.0.tool_calls.0.arguments", `{"b":2}`),
+				str("gen_ai.completion.0.tool_calls.0.id", "c2"), str("gen_ai.completion.0.tool_calls.0.name", "next"), str("gen_ai.completion.0.tool_calls.0.arguments", `{"b":2}`),
 			),
 			`[{"role":"system","parts":[{"type":"text","content":"Be brief."}]},{"role":"user","parts":[{"type":"text","content":"Thanks"}]},{"role":"assistant","parts":[{"type":"tool_call","id":"c1","name":"f","arguments":{"a":1}}]},{"role":"tool","parts":[{"type":"tool_call_response","id":"c1","response":"done"}]}]`,
-			`[{"name":"next","arguments":{"b":2}}]`,
+			`[{"id":"c2","name":"next","arguments":{"b":2}}]`,
 		},
 		{
 			"openinference messages, contents and data URI image",
@@ -95,7 +95,7 @@ func TestSpanCallContentConventions(t *testing.T) {
 				str("llm.output_messages.0.message.tool_calls.0.tool_call.function.arguments", `{"id":"1234"}`),
 			),
 			`[{"role":"user","parts":[{"type":"text","content":"look"},{"type":"blob","modality":"image","mime_type":"image/png"},{"type":"uri","modality":"image","uri":"https://x/y.png"}]},{"role":"tool","parts":[{"type":"tool_call_response","id":"c9","response":"result"}]}]`,
-			`[{"name":"close","arguments":{"id":"1234"}}]`,
+			`[{"id":"c10","name":"close","arguments":{"id":"1234"}}]`,
 		},
 		{
 			"system message already leading the input is not repeated",

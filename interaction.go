@@ -126,6 +126,7 @@ type LLMCall struct {
 	CallPurpose        string
 	FallbackUsed, BYOK *bool
 	// StartedAt, EndedAt and FirstTokenAt describe observed call boundaries. EndedAt defaults to now.
+	// With StartedAt set, a successful call's FirstTokenAt within the call also marks the answer's first token.
 	StartedAt, EndedAt, FirstTokenAt time.Time
 	// Provider as an OpenTelemetry gen_ai.provider.name value (openai, anthropic, aws.bedrock).
 	Provider string
@@ -699,6 +700,9 @@ type recordedCall struct {
 	content   *callContent
 	// order is its stamp in the segment's order of model and tool calls.
 	order int
+	// firstTokenAt is a successful report's first token, the answer's too while the call stays successful;
+	// zero (none) is before any segment start.
+	firstTokenAt time.Time
 	// Past MaxCallsPerInteraction, calls are folded into an overflow record per group: unpriced
 	// (a successful call had no cost) and feesUnknown (server-tool fees missing) then stick.
 	unpriced, feesUnknown bool
@@ -1688,12 +1692,15 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 			return false
 		}
 	}
+	// Read before the resume clears it: a call recorded while paused does not time the resumed answer.
+	recordedWhilePaused := !i.pausedAt.IsZero()
 	if call.Integration == "tracing" {
 		i.resumeAtLocked(call.StartedAt)
 	} else {
 		i.resumeLocked()
 	}
 	var latency, ttft *time.Duration
+	var firstTokenAt time.Time
 	if !call.StartedAt.IsZero() {
 		ended := call.EndedAt
 		if ended.IsZero() {
@@ -1702,13 +1709,18 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 		latency = Ptr(max(ended.Sub(call.StartedAt), 0))
 		if !call.FirstTokenAt.IsZero() && !call.FirstTokenAt.Before(call.StartedAt) && !call.FirstTokenAt.After(ended) {
 			ttft = Ptr(call.FirstTokenAt.Sub(call.StartedAt))
+			// The answer's first token, as a wrapper marks it; a failed attempt's is not the answer's, nor is
+			// one before the segment start, which would hide a twin's valid one.
+			if call.ErrorType == "" && !recordedWhilePaused && !i.pausing && !call.FirstTokenAt.Before(i.started) {
+				firstTokenAt = call.FirstTokenAt
+			}
 		}
 	}
 	r := &recordedCall{
 		startedAt: call.StartedAt, endedAt: call.EndedAt,
 		fromSpan: call.Integration == "tracing", usageUnknown: call.UsageUnknown,
 		costExplicit: costExplicit, creditsExplicit: call.Credits != nil, credits: credits, callPurpose: call.CallPurpose, fallbackUsed: call.FallbackUsed, byok: call.BYOK,
-		latency: latency, ttft: ttft,
+		latency: latency, ttft: ttft, firstTokenAt: firstTokenAt,
 		provider: call.Provider, model: canonicalModel(call.Model), requestedModel: call.RequestedModel, agentName: call.AgentName,
 		rawModel:  call.Model,
 		callCount: callCount, errorCount: min(errorCount, callCount),
@@ -1781,6 +1793,10 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 		}
 		named := twin.agentName == ""
 		mergeCallTwin(twin, r)
+		// A filtered twin is not read at the answer, so this report's token marks now.
+		if !slices.Contains(i.calls, twin) {
+			i.firstTokenAtLocked(r.firstTokenAt)
+		}
 		if named && twin.agentName != "" {
 			i.restampCallLocked(twin)
 		}
@@ -1815,6 +1831,8 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 		r.answerText = ""
 		i.capLocked()
 		i.foldCallLocked(r)
+		// A folded call can no longer merge with a twin, so its outcome is final.
+		i.firstTokenAtLocked(r.firstTokenAt)
 	}
 	if c.emitLLMCalls {
 		r.callEventPending = true
@@ -2076,6 +2094,9 @@ func mergeCallTwin(kept, later *recordedCall) {
 	}
 	if kept.ttft == nil {
 		kept.ttft = later.ttft
+	}
+	if kept.firstTokenAt.IsZero() || (!later.firstTokenAt.IsZero() && later.firstTokenAt.Before(kept.firstTokenAt)) {
+		kept.firstTokenAt = later.firstTokenAt
 	}
 }
 
@@ -4000,8 +4021,15 @@ func (i *Interaction) buildLocked(o EndOptions, responseText string, responseOK,
 		put(p, "primary_provider", named.provider)
 	}
 	p["latency_ms"] = roundMS(time.Since(i.started))
-	if i.firstToken >= 0 {
-		p["time_to_first_token_ms"] = roundMS(i.firstToken)
+	firstToken := i.firstToken
+	// Recorded calls count by their merged outcome: one a later report failed leaves the mark to a successful retry.
+	for _, c := range i.calls {
+		if d := c.firstTokenAt.Sub(i.started); c.errorType == "" && d >= 0 && (firstToken < 0 || d < firstToken) {
+			firstToken = d
+		}
+	}
+	if firstToken >= 0 {
+		p["time_to_first_token_ms"] = roundMS(firstToken)
 	}
 	sum := func(f func(*recordedCall) int) int {
 		n := 0
@@ -4417,6 +4445,10 @@ func (i *Interaction) keepsText() bool {
 func (i *Interaction) firstTokenAt(at time.Time) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	i.firstTokenAtLocked(at)
+}
+
+func (i *Interaction) firstTokenAtLocked(at time.Time) {
 	if i.ended || i.pausing || !i.pausedAt.IsZero() {
 		return
 	}

@@ -114,8 +114,8 @@ func differentialEdgeEvents(t *testing.T, provider, edge string) (beforeEnd, fin
 			_ = resp.Body.Close()
 		}
 	}
-	beforeEnd = normalise(rec.all(), false, true)
+	beforeEnd = normalise(rec.all(), false, true, false)
 	owner.End(rudderstackai.EndOptions{})
 	rudderstackai.Flush(context.Background())
-	return beforeEnd, normalise(rec.all(), false, true)
+	return beforeEnd, normalise(rec.all(), false, true, false)
 }
