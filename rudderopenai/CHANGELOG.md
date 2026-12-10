@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.4](https://github.com/rudderlabs/ai-sdk-go/compare/rudderopenai/v0.6.3...rudderopenai/v0.6.4) (2026-12-10)
+
+
+### Bug Fixes
+
+* keep tool-call IDs and set answer TTFT from RecordCall [SDK-7547] ([#145](https://github.com/rudderlabs/ai-sdk-go/issues/145)) ([460a5a0](https://github.com/rudderlabs/ai-sdk-go/commit/460a5a0876fd9c06563335d4b1e1a73ba9699506))
+
 ## [0.6.3](https://github.com/rudderlabs/ai-sdk-go/compare/rudderopenai/v0.6.2...rudderopenai/v0.6.3) (2026-12-07)
 
 

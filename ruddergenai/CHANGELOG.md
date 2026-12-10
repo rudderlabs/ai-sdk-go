@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.4](https://github.com/rudderlabs/ai-sdk-go/compare/ruddergenai/v0.7.3...ruddergenai/v0.7.4) (2026-12-10)
+
+
+### Bug Fixes
+
+* lower provider minimums and test the latest releases [SDK-7548] ([#150](https://github.com/rudderlabs/ai-sdk-go/issues/150)) ([a877113](https://github.com/rudderlabs/ai-sdk-go/commit/a8771133b4acbd3e2dbfe911effe2b32d386d4d5))
+
 ## [0.7.3](https://github.com/rudderlabs/ai-sdk-go/compare/ruddergenai/v0.7.2...ruddergenai/v0.7.3) (2026-12-07)
 
 

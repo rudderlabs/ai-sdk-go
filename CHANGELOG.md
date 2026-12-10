@@ -18,6 +18,30 @@
 - SDK-5989: add `OneShot: true` on interactions and tasks, using the interaction ID as conversation ID when no thread exists. Existing chat defaults retain a separate generated ID.
 - SDK-5989: extend the shared client schemas, documentation and checker fixtures for web/mobile prompts, actionable suggestions, scoped feedback, exports, conversation/agent controls, limits and declared client tool events.
 
+## [0.18.2](https://github.com/rudderlabs/ai-sdk-go/compare/v0.18.1...v0.18.2) (2026-12-10)
+
+
+### Bug Fixes
+
+* **capture:** hold the objects rule seeds are keyed by [SDK-7301] ([#146](https://github.com/rudderlabs/ai-sdk-go/issues/146)) ([e55331c](https://github.com/rudderlabs/ai-sdk-go/commit/e55331c050aab311cfa899ae9e92ddcf05da9af1))
+* **capture:** trim input messages to the event size in linear time [SDK-7300] ([#147](https://github.com/rudderlabs/ai-sdk-go/issues/147)) ([94f971d](https://github.com/rudderlabs/ai-sdk-go/commit/94f971d559563706acaf4cded230fe410fe0573c))
+* **core:** bound the app-map walk [SDK-7326] ([#151](https://github.com/rudderlabs/ai-sdk-go/issues/151)) ([bb9649a](https://github.com/rudderlabs/ai-sdk-go/commit/bb9649a04f13e778616a5ca5c7704e95c8a3c63e))
+* **core:** cut query strings from captured media URIs [SDK-7591] ([#152](https://github.com/rudderlabs/ai-sdk-go/issues/152)) ([bacb9c1](https://github.com/rudderlabs/ai-sdk-go/commit/bacb9c1685d41149ad1f882b8efe184b493c2fdf))
+* keep reasoning tokens when the output total is unknown [SDK-7572] ([#153](https://github.com/rudderlabs/ai-sdk-go/issues/153)) ([0d76c21](https://github.com/rudderlabs/ai-sdk-go/commit/0d76c2157cb8229e7c891cd975e7fe90e59415d3))
+* keep tool-call IDs and set answer TTFT from RecordCall [SDK-7547] ([#145](https://github.com/rudderlabs/ai-sdk-go/issues/145)) ([460a5a0](https://github.com/rudderlabs/ai-sdk-go/commit/460a5a0876fd9c06563335d4b1e1a73ba9699506))
+* lower provider minimums and test the latest releases [SDK-7548] ([#150](https://github.com/rudderlabs/ai-sdk-go/issues/150)) ([a877113](https://github.com/rudderlabs/ai-sdk-go/commit/a8771133b4acbd3e2dbfe911effe2b32d386d4d5))
+
+
+### Miscellaneous
+
+* **capture:** count encodes of the shared array, not allocated bytes [SDK-7325] ([#149](https://github.com/rudderlabs/ai-sdk-go/issues/149)) ([d5641ae](https://github.com/rudderlabs/ai-sdk-go/commit/d5641aedbae8b7851fe8cc29264c59e49b1a18fc))
+* **spec:** mirror the Claude reasoning fixture [SDK-7572] ([#154](https://github.com/rudderlabs/ai-sdk-go/issues/154)) ([3fa8065](https://github.com/rudderlabs/ai-sdk-go/commit/3fa806586426c4bffb4d10b8bee19c19cdb3565f))
+
+
+### Documentation
+
+* unpin install commands and list the .NET SDK [SDK-7546] ([#144](https://github.com/rudderlabs/ai-sdk-go/issues/144)) ([250d7aa](https://github.com/rudderlabs/ai-sdk-go/commit/250d7aa18b8afd409a7ca4371b4241b3f1f5532c))
+
 ## [0.18.1](https://github.com/rudderlabs/ai-sdk-go/compare/v0.18.0...v0.18.1) (2026-12-07)
 
 

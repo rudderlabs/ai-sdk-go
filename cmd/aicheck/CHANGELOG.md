@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.1](https://github.com/rudderlabs/ai-sdk-go/compare/cmd/aicheck/v0.9.0...cmd/aicheck/v0.9.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* keep tool-call IDs and set answer TTFT from RecordCall [SDK-7547] ([#145](https://github.com/rudderlabs/ai-sdk-go/issues/145)) ([460a5a0](https://github.com/rudderlabs/ai-sdk-go/commit/460a5a0876fd9c06563335d4b1e1a73ba9699506))
+
 ## [0.9.0](https://github.com/rudderlabs/ai-sdk-go/compare/cmd/aicheck/v0.8.1...cmd/aicheck/v0.9.0) (2026-12-07)
 
 
