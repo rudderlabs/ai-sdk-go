@@ -1506,7 +1506,12 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 	input, output := nonNegative(call.InputTokens), nonNegative(call.OutputTokens)
 	var reasoning *int
 	if call.ReasoningTokens != nil {
-		r := min(nonNegative(*call.ReasoningTokens), output)
+		// Never more than output, which already holds it, unless output is 0: a call with
+		// reasoning has output, so 0 means its total is unknown.
+		r := nonNegative(*call.ReasoningTokens)
+		if output > 0 {
+			r = min(r, output)
+		}
 		reasoning = &r
 	}
 	cacheWrite := nonNegative(call.CacheWriteTokens)
