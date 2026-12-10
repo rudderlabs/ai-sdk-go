@@ -352,8 +352,8 @@ func TestDataURIPartBecomesBlob(t *testing.T) {
 type uriText string
 
 // Presigned media URLs carry credentials in the query string: uri parts are sent without it and the
-// fragment, with spans on or off. The cut follows masking, so a masked value that spans the ? stays
-// masked, and typed strings are cut like plain ones.
+// fragment, with spans on or off. The cut follows masking: a masked value that spans the ? stays
+// masked and nothing after the ? is sent. Typed strings are cut like plain ones.
 func TestURIPartsLoseQueryStringAndFragment(t *testing.T) {
 	const s3 = "https://bucket.s3.amazonaws.com/a.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=SECRETCRED&X-Amz-Signature=SECRETSIG"
 	const sas = "https://acct.blob.core.windows.net/c/doc.pdf?sv=2025-01-05&sp=r&sig=SECRETSIG#page=2"
@@ -367,6 +367,8 @@ func TestURIPartsLoseQueryStringAndFragment(t *testing.T) {
 			{"type": "uri", "modality": "image", "uri": "DATA:image/png;base64,SECRETSIG"},
 			{"type": "uri", "modality": "image", "uri": "https://u:pa?ss@h/a.png"},
 			{"type": "uri", "modality": "image", "uri": "https://example.com/password=abc?x"},
+			{"type": "uri", "modality": "image", "uri": "https://example.com/password=abc?x=1&sig=SECRETSIG"},
+			{"type": "uri", "modality": "image", "uri": "https://example.com/password=abcd?x&sig=SECRETSIG"},
 			{"type": uriText("uri"), "modality": "image", "uri": uriText(s3)},
 			{"type": "uri", "modality": "image", "uri": json.RawMessage(`"` + s3 + `"`)},
 		}}}})
@@ -383,7 +385,9 @@ func TestURIPartsLoseQueryStringAndFragment(t *testing.T) {
 			map[string]any{"type": "uri", "modality": "document", "uri": "https://acct.blob.core.windows.net/c/doc.pdf", "mime_type": "application/pdf"},
 			map[string]any{"type": "uri", "modality": "video", "uri": "gs://b/v.mp4"},
 			map[string]any{"type": "blob", "modality": "image", "mime_type": "image/png"},
-			map[string]any{"type": "uri", "modality": "image", "uri": "https://u:[secret]@h/a.png"},
+			map[string]any{"type": "uri", "modality": "image", "uri": "https://u:[secret]"},
+			map[string]any{"type": "uri", "modality": "image", "uri": "https://example.com/password=[secret]"},
+			map[string]any{"type": "uri", "modality": "image", "uri": "https://example.com/password=[secret]"},
 			map[string]any{"type": "uri", "modality": "image", "uri": "https://example.com/password=[secret]"},
 			map[string]any{"type": "uri", "modality": "image", "uri": "https://bucket.s3.amazonaws.com/a.png"},
 			map[string]any{"type": "uri", "modality": "image", "uri": "https://bucket.s3.amazonaws.com/a.png"},
@@ -391,6 +395,29 @@ func TestURIPartsLoseQueryStringAndFragment(t *testing.T) {
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("spans=%v: input_messages %#v", spans, got)
 		}
+	}
+}
+
+func TestURIPartCutWhenRedactHookChangesType(t *testing.T) {
+	const s3 = "https://bucket.s3.amazonaws.com/a.png?X-Amz-Signature=SECRETSIG"
+	hook := func(text string) (string, error) {
+		if text == "uri" {
+			return "link", nil
+		}
+		return text, nil
+	}
+	r := setupAI(t, WithLLMCallEvents(true), WithCaptureContent(true), WithRedactHook(hook))
+	_, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+	i.RecordCall(LLMCall{Provider: "openai", Model: "m", InputMessages: []GenAIMessage{{Role: "user", Parts: []GenAIPart{
+		{"type": "uri", "modality": "image", "uri": s3},
+	}}}})
+	i.End(EndOptions{})
+	got := callEvents(t, r)[0]["input_messages"]
+	want := []any{map[string]any{"role": "user", "parts": []any{
+		map[string]any{"type": "link", "modality": "image", "uri": "https://bucket.s3.amazonaws.com/a.png"},
+	}}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("input_messages %#v", got)
 	}
 }
 
