@@ -44,7 +44,7 @@ jobs:
 
   notify-slack:
     name: Notify Slack
-    if: ${{ needs.release-please.outputs.releases_created == 'true' }}
+    if: ${{ !cancelled() && needs.release-please.outputs.releases_created == 'true' }}
     needs: [release-please]
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -56,23 +56,35 @@ jobs:
         with:
           egress-policy: audit
 
-      - name: Build release list
-        id: release-list
+      - name: Build Slack message
         env:
+          CHANNEL: ${{ secrets.SLACK_RELEASE_CHANNEL_ID }}
           RELEASE_OUTPUTS: ${{ needs.release-please.outputs.release_outputs }}
-          RELEASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/tag
         run: |
           python3 <<'PY'
           import json, os
           from urllib.parse import quote
 
           outputs = json.loads(os.environ['RELEASE_OUTPUTS'])
-          releases = []
+          repo_url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
+          lines = []
           for path in json.loads(outputs['paths_released']):
               tag = outputs['tag_name' if path == '.' else f'{path}--tag_name']
-              releases.append(f"*Release: <{os.environ['RELEASE_URL']}/{quote(tag, safe='')}|{tag}>*")
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              output.write('releases=' + json.dumps('\n'.join(releases))[1:-1] + '\n')
+              lines.append(f"*Release: <{repo_url}/releases/tag/{quote(tag, safe='')}|{tag}>*")
+          lines.append('*pkg.go.dev: <https://pkg.go.dev/github.com/rudderlabs/ai-sdk-go|Go AI SDK on pkg.go.dev>*')
+          lines.append(f"*Run: <{repo_url}/actions/runs/{os.environ['GITHUB_RUN_ID']}|workflow run>*")
+          title = 'New release: Go AI SDK (github.com/rudderlabs/ai-sdk-go)'
+          payload = {
+              'channel': os.environ['CHANNEL'],
+              'text': title,
+              'blocks': [
+                  {'type': 'header', 'text': {'type': 'plain_text', 'text': title}},
+                  {'type': 'divider'},
+                  {'type': 'section', 'text': {'type': 'mrkdwn', 'text': '\n'.join(lines)}},
+              ],
+          }
+          with open(os.path.join(os.environ['RUNNER_TEMP'], 'slack-payload.json'), 'w') as f:
+              json.dump(payload, f)
           PY
 
       - name: Send release message to Slack
@@ -81,23 +93,4 @@ jobs:
           errors: true
           method: chat.postMessage
           token: ${{ secrets.SLACK_BOT_TOKEN }}
-          payload-templated: true
-          payload: |
-            {
-              "channel": "${{ secrets.SLACK_RELEASE_CHANNEL_ID }}",
-              "text": "New release: Go AI SDK (github.com/rudderlabs/ai-sdk-go)",
-              "blocks": [
-                {
-                  "type": "header",
-                  "text": { "type": "plain_text", "text": "New release: Go AI SDK (github.com/rudderlabs/ai-sdk-go)" }
-                },
-                { "type": "divider" },
-                {
-                  "type": "section",
-                  "text": {
-                    "type": "mrkdwn",
-                    "text": "${{ steps.release-list.outputs.releases }}\n*pkg.go.dev: <https://pkg.go.dev/github.com/rudderlabs/ai-sdk-go|Go AI SDK on pkg.go.dev>*\n*Run: <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|workflow run>*"
-                  }
-                }
-              ]
-            }
+          payload-file-path: ${{ runner.temp }}/slack-payload.json
