@@ -17,7 +17,7 @@ Each example is a `main` package using `rudderstackai` as an app would.
 
 ## Setup
 
-Install Go 1.26.11 or later, as required by `examples/go.mod`. Run from a clone of the repository so checks can read the shared schema and cassettes in `spec/`. From the repository root, run `go mod download`, as in [contributing](../CONTRIBUTING.md#setup).
+Install Go 1.26.12 or later, as required by `examples/go.mod`. Run from a clone of the repository so checks can read the shared schema and cassettes in `spec/`. From the repository root, run `go mod download`, as in [contributing](../CONTRIBUTING.md#setup).
 
 Live runs need `RUDDERSTACK_WRITE_KEY` for your RudderStack source and `RUDDERSTACK_DATA_PLANE_URL` for your data plane. Run `export RUDDERSTACK_WRITE_KEY=... RUDDERSTACK_DATA_PLANE_URL=...` before serving an MCP example. Without flags, provider and manual examples run once. Provider credentials are listed in each README. Without the RudderStack variables, events from these runs go to a local data plane and are printed. MCP examples serve a real client. Each README gives its exact commands and extra credentials.
 

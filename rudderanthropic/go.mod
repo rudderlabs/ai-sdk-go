@@ -1,6 +1,6 @@
 module github.com/rudderlabs/ai-sdk-go/rudderanthropic
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/anthropics/anthropic-sdk-go v1.30.0
