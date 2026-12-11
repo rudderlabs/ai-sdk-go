@@ -1,6 +1,6 @@
 module github.com/rudderlabs/ai-sdk-go/ruddergenai
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/rudderlabs/ai-sdk-go v0.18.2 // x-release-please-version

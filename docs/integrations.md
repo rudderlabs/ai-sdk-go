@@ -306,7 +306,7 @@ Each module requires the oldest version it supports; Go may upgrade a dependency
 
 | Module                                        | Requires and tested at (minimum)                               | Also tested with |
 | --------------------------------------------- | -------------------------------------------------------------- | ---------------- |
-| All modules                                   | Go 1.26.11                                                      | Go 1.26, 1.27    |
+| All modules                                   | Go 1.26.12                                                      | Go 1.26, 1.27    |
 | `github.com/rudderlabs/ai-sdk-go`             | `analytics-go/v4` v4.5.1, MCP `go-sdk` v1.8.0, `mcp-go` v0.55.1 | `go-sdk` v1.9.1, `mcp-go` v1.8.0 |
 | `.../rudderopenai`                            | `github.com/openai/openai-go/v3` v3.70.0                        | v3.111.0         |
 | `.../rudderanthropic`                         | `github.com/anthropics/anthropic-sdk-go` v1.30.0                | v1.84.0          |

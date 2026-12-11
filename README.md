@@ -112,7 +112,7 @@ See [event fields](docs/events.md) and [feedback](docs/events.md#ai_user_action)
 
 ## Compatibility
 
-Go 1.26.11 or later. `rudderopenai` supports `openai-go/v3` and `rudderanthropic` supports `anthropic-sdk-go` v1; `openai-go/v4` and `anthropic-sdk-go/v2` are not supported yet.
+Go 1.26.12 or later. `rudderopenai` supports `openai-go/v3` and `rudderanthropic` supports `anthropic-sdk-go` v1; `openai-go/v4` and `anthropic-sdk-go/v2` are not supported yet.
 See [module dependencies, minimums and CI-tested versions](docs/integrations.md#compatibility), [provider limits](docs/integrations.md#go-platform-limits) and [MCP limits](docs/mcp.md#limits).
 
 ## Contributing, security and license
