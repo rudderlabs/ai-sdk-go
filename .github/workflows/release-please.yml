@@ -12,6 +12,9 @@ jobs:
     name: Create or update release PR
     runs-on: ubuntu-latest
     environment: release
+    outputs:
+      releases_created: ${{ steps.release-please.outputs.releases_created }}
+      release_outputs: ${{ toJSON(steps.release-please.outputs) }}
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
@@ -31,9 +34,70 @@ jobs:
       # Keeps a release PR with the conventional commits since the last release.
       # Merging it bumps version.go, updates CHANGELOG.md, tags vX.Y.Z and creates the GitHub release.
       - name: Run release-please
+        id: release-please
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
           token: ${{ steps.generate-token.outputs.token }}
           target-branch: main
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+
+  notify-slack:
+    name: Notify Slack
+    if: ${{ needs.release-please.outputs.releases_created == 'true' }}
+    needs: [release-please]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Build release list
+        id: release-list
+        env:
+          RELEASE_OUTPUTS: ${{ needs.release-please.outputs.release_outputs }}
+          RELEASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/tag
+        run: |
+          python3 <<'PY'
+          import json, os
+          from urllib.parse import quote
+
+          outputs = json.loads(os.environ['RELEASE_OUTPUTS'])
+          releases = []
+          for path in json.loads(outputs['paths_released']):
+              tag = outputs['tag_name' if path == '.' else f'{path}--tag_name']
+              releases.append(f"*Release: <{os.environ['RELEASE_URL']}/{quote(tag, safe='')}|{tag}>*")
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write('releases=' + json.dumps('\n'.join(releases))[1:-1] + '\n')
+          PY
+
+      - name: Send release message to Slack
+        continue-on-error: true
+        uses: slackapi/slack-github-action@dcb1066f776dd043e64d0e8ba94ca15cc7e1875d # v4.0.0
+        with:
+          method: chat.postMessage
+          token: ${{ secrets.SLACK_BOT_TOKEN }}
+          payload-templated: true
+          payload: |
+            {
+              "channel": "${{ secrets.SLACK_RELEASE_CHANNEL_ID }}",
+              "text": "New release: Go AI SDK (github.com/rudderlabs/ai-sdk-go)",
+              "blocks": [
+                {
+                  "type": "header",
+                  "text": { "type": "plain_text", "text": "New release: Go AI SDK (github.com/rudderlabs/ai-sdk-go)" }
+                },
+                { "type": "divider" },
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "${{ steps.release-list.outputs.releases }}\n*pkg.go.dev: <https://pkg.go.dev/github.com/rudderlabs/ai-sdk-go|Go AI SDK on pkg.go.dev>*\n*Run: <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|workflow run>*"
+                  }
+                }
+              ]
+            }
