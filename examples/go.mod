@@ -10,7 +10,7 @@ require (
 	github.com/mark3labs/mcp-go v1.8.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/openai/openai-go/v3 v3.111.0
-	github.com/rudderlabs/ai-sdk-go v0.18.2 // x-release-please-version
+	github.com/rudderlabs/ai-sdk-go v0.18.3 // x-release-please-version
 	github.com/rudderlabs/ai-sdk-go/rudderanthropic v0.1.0
 	github.com/rudderlabs/ai-sdk-go/rudderbedrock v0.1.0
 	github.com/rudderlabs/ai-sdk-go/ruddergenai v0.1.0

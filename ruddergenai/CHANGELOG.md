@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.7.5](https://github.com/rudderlabs/ai-sdk-go/compare/ruddergenai/v0.7.4...ruddergenai/v0.7.5) (2026-12-11)
+
+
+### Bug Fixes
+
+* require Go 1.26.12 for the net/http security fixes [SDK-7645] ([#158](https://github.com/rudderlabs/ai-sdk-go/issues/158)) ([aeca88c](https://github.com/rudderlabs/ai-sdk-go/commit/aeca88ca7a2a368a7b10eef78cbdb4d0af5e2c38))
+
+
+### Miscellaneous
+
+* post release results to Slack [SDK-7644] ([#157](https://github.com/rudderlabs/ai-sdk-go/issues/157)) ([b4ed7d6](https://github.com/rudderlabs/ai-sdk-go/commit/b4ed7d68250cd28ec5740ad5b842604666fce499))
+
 ## [0.7.4](https://github.com/rudderlabs/ai-sdk-go/compare/ruddergenai/v0.7.3...ruddergenai/v0.7.4) (2026-12-10)
 
 
