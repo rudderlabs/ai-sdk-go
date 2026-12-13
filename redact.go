@@ -63,6 +63,10 @@ var redactRules = []redactRule{
 	{name: "us_ssn_trailing_hyphen", pattern: `(?<![0-9-])[0-9]{3}-[0-9]{2}-[0-9]{4}(?=-(?![0-9]))`, token: "ssn", check: checkSSN, starts: runBefore("-", isDigit, 3, 3).withAny(anyDigit)},
 	// Last, so a number the phone rule took keeps [phone]: a card followed by a separated 1-2 digit group (an expiry month).
 	{name: "card_trailing_group", pattern: `(?<![0-9])[0-9](?:[ -]?[0-9]){12,18}(?![0-9])`, token: "card", check: checkCardTrailingGroup, starts: starter{any: anyDigit, next: digitRunStarts}},
+	// AI provider keys added after the rules above, so nothing those rules mask changes.
+	{name: "groq_api_key", pattern: `(?<![A-Za-z0-9_-])gsk_[A-Za-z0-9]{52,}`, token: "secret", starts: literalAt("gsk_", 0)},
+	{name: "xai_api_key", pattern: `(?<![A-Za-z0-9_-])xai-[A-Za-z0-9_]{80,}`, token: "secret", starts: literalAt("xai-", 0)},
+	{name: "huggingface_token", pattern: `(?<![A-Za-z0-9_-])hf_[A-Za-z0-9]{34,}`, token: "secret", starts: literalAt("hf_", 0)},
 }
 
 func compileRules() []*regexp2.Regexp {
