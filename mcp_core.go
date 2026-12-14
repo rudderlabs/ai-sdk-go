@@ -538,13 +538,30 @@ func (w *wrapped) begin(r mcpbridge.Request) *reqCtx {
 		rc.counterParts = []string{"derived", sessionID}
 	}
 	if rc.counterParts != nil {
-		rc.scope = rc.CallerKey(rc.counterParts...)
+		rc.scope = rc.counterKey(rc.counterParts...)
 	}
 	return rc
 }
 
 func (rc *reqCtx) CallerKey(parts ...string) string {
 	return callerStateKey(rc.identity.stateAccountID, rc.identity.stateUserID, rc.identity.stateAnonymousID, parts...)
+}
+
+// counterKey is CallerKey for counters. A derived session ignores a blank user or anonymous ID,
+// as the session key does, so callers that differ only by a blank one share counters.
+func (rc *reqCtx) counterKey(parts ...string) string {
+	if rc.scopeParts != nil {
+		return rc.CallerKey(parts...)
+	}
+	id := rc.identity
+	user, anonymous := id.stateUserID, id.stateAnonymousID
+	if blank(user) {
+		user = ""
+	}
+	if blank(anonymous) {
+		anonymous = ""
+	}
+	return callerStateKey(id.stateAccountID, user, anonymous, parts...)
 }
 
 func (rc *reqCtx) Started()          { rc.start = time.Now() }
@@ -725,7 +742,7 @@ func (rc *reqCtx) ToolCall(name string, args map[string]json.RawMessage, progres
 	}
 	s.last = start
 	if !t.answered {
-		key := rc.CallerKey(append(slices.Clone(rc.counterParts), argumentsHash(rc.rawToolName, t.args))...)
+		key := rc.counterKey(append(slices.Clone(rc.counterParts), argumentsHash(rc.rawToolName, t.args))...)
 		n, _ := rc.st.retries.get(key)
 		t.props["retry_count"] = n
 		notices = append(notices, rc.st.retries.setSilent(key, n+1))

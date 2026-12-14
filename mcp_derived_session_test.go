@@ -316,3 +316,44 @@ func TestMCPDerivedSessionBlankAndOAuthKeys(t *testing.T) {
 		t.Errorf("OAuth IDs differing at character 257 share a session: %q %q", x, y)
 	}
 }
+
+// A blank Identify override is not replaced by the token's subject in events, so the key doesn't
+// borrow it either: the identity is absent and no inactivity session is derived.
+func TestMCPDerivedSessionBlankOverrideNoTokenFallback(t *testing.T) {
+	opts, err := normalizeOptions(Options{Analytics: newRecorder(t), Identify: func(context.Context, *auth.TokenInfo) (Identity, error) {
+		return Identity{UserID: " ", OAuthClientID: " "}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := newServerState()
+	for _, sub := range []string{"app-a", "app-b"} {
+		id := opts.identity(context.Background(), &auth.TokenInfo{UserID: sub})
+		if id.UserID != "" {
+			t.Errorf("event user = %q, want none", id.UserID)
+		}
+		if got, _ := st.sessionID("", "", "claude-code", nil, id, time.Unix(1_700_000_000, 0)); got != "" {
+			t.Errorf("token %s: derived session %q", sub, got)
+		}
+	}
+}
+
+// A blank and an empty user ID with one anonymous ID share the session and its counters.
+func TestMCPDerivedSessionBlankUserSharesCounters(t *testing.T) {
+	users := []string{"  ", ""}
+	n := 0
+	r, url := statelessServer(t, Options{Identify: func(context.Context, *auth.TokenInfo) (Identity, error) {
+		u := users[n]
+		n++
+		return Identity{UserID: u, AnonymousID: "anon-a"}, nil
+	}})
+	postDerived(t, url, "claude-code", nil)
+	postDerived(t, url, "claude-code", nil)
+	calls := r.named("mcp_tool_called")
+	if len(calls) != 2 || calls[0].Properties["mcp_session_id"] != calls[1].Properties["mcp_session_id"] {
+		t.Fatalf("events = %v", r.names())
+	}
+	if calls[1].Properties["call_index"] != 1 || calls[1].Properties["retry_count"] != 1 {
+		t.Errorf("second call: call_index = %v retry_count = %v", calls[1].Properties["call_index"], calls[1].Properties["retry_count"])
+	}
+}
