@@ -96,8 +96,8 @@ func propertiesBytes(p map[string]any) int {
 // fitProperties keeps properties within maxPropertiesBytes, so an oversized event keeps its
 // metrics rather than being dropped whole: a call's input_messages shrink first (oldest after the
 // system prompt, then the longest strings), then captured text goes (output_text,
-// output_tool_calls, response_text, prompt_text, action_details.feedback_text), then
-// tool_breakdown and usage_breakdown entries from the end.
+// output_tool_calls, response_text, prompt_text, an elicitation's requested_fields,
+// action_details.feedback_text), then tool_breakdown and usage_breakdown entries from the end.
 func fitProperties(event string, properties map[string]any) map[string]any {
 	return fitPropertiesWithin(event, properties, maxPropertiesBytes)
 }
@@ -158,7 +158,12 @@ func fitPropertiesBudget(event string, properties map[string]any, budget int, wa
 			return trimmed()
 		}
 	}
-	for _, key := range []string{"output_text", "output_tool_calls", "response_text", "prompt_text"} {
+	text := []string{"output_text", "output_tool_calls", "response_text", "prompt_text"}
+	if event == "mcp_elicitation_completed" {
+		// Only the SDK's own requested_fields: an app's custom property of that name stays.
+		text = append(text, "requested_fields")
+	}
+	for _, key := range text {
 		if _, ok := p[key]; !ok {
 			continue
 		}

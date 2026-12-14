@@ -64,6 +64,8 @@ type Request struct {
 	// did. Otherwise Begin reads Meta first.
 	CallerModel     map[string]any
 	CallerModelRead bool
+	// CaptureInputAnswers is the capture policy at tools/call arrival, before app code runs.
+	CaptureInputAnswers *bool
 	// Responses observes the final responses written for this request's connection or HTTP
 	// request; nil when the application did not opt in, and error_message stays out.
 	Responses *Responses
@@ -117,6 +119,14 @@ type Outcome struct {
 	InputRequired bool
 	InputKeys     []string
 	RequestState  string
+	// WireInputKeys keeps adapters that correlated from the wire using the written keys and state.
+	WireInputKeys bool
+}
+
+// ElicitParams are the parts of an elicitation's params that requested_fields reads.
+type ElicitParams struct {
+	Mode            string
+	RequestedSchema any
 }
 
 // Elicitation is one finished server-to-client elicitation.
@@ -124,6 +134,8 @@ type Elicitation struct {
 	Action, ErrorType string
 	Duration          time.Duration
 	HasDuration       bool
+	// RequestedFields are from RequestedFields when the question was sent.
+	RequestedFields []string
 }
 
 type Server interface {
@@ -138,6 +150,10 @@ type Server interface {
 	RememberTemplates(templates []string)
 	// Elicited records an elicitation outside a tracked call (call is nil) or within one.
 	Elicited(call Call, e Elicitation)
+	CaptureRequestedFields(call Call) bool
+	// RequestedFields are an elicitation's requested_fields, nil unless content capture's
+	// default is on now. Read them when the question is sent.
+	RequestedFields(call Call, p ElicitParams) []string
 	// TrackSubscription and DeliveryDone back the MCP Events helpers; change is a
 	// rudderstackai.SubscriptionChange, d a rudderstackai.EventDelivery and outcome a
 	// rudderstackai.DeliveryOutcome.

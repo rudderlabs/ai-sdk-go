@@ -5,11 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -493,6 +496,123 @@ func TestRequestElicitation(t *testing.T) {
 	}
 	if strings.Contains(mustJSON(r.all()), "secret") {
 		t.Error("question leaked")
+	}
+}
+
+// requested_fields follows content capture's default only: on an answer, a request mcp-go rejects
+// before sending it, and a server-side timeout.
+func TestRequestElicitationRequestedFields(t *testing.T) {
+	// One client: mcp-go's stdio session is shared by the process. It stalls only the slow question.
+	client := &sdk.ClientOptions{ElicitationHandler: func(ctx context.Context, req *sdk.ElicitRequest) (*sdk.ElicitResult, error) {
+		if req.Params.Message == "Your secret answer, slowly?" {
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+			}
+		}
+		return &sdk.ElicitResult{Action: "decline"}, nil
+	}}
+	for _, tc := range []struct {
+		name string
+		opts Options
+		want []string
+	}{
+		{"capture on", Options{CaptureContent: true}, []string{"ok"}},
+		{"capture off", Options{}, nil},
+		{"per-kind keys only", Options{ContentCapture: &rudderstackai.ContentCapture{CallReason: rudderstackai.Ptr(true), ErrorMessage: rudderstackai.Ptr(true)}}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := server.NewMCPServer("fields-mcp-"+tc.name, "1", server.WithToolCapabilities(true), server.WithElicitation())
+			ask := func(ctx context.Context, message string) *mcp.CallToolResult {
+				_, _ = RequestElicitation(ctx, s, mcp.ElicitationRequest{Params: mcp.ElicitationParams{
+					Message: message, RequestedSchema: map[string]any{"type": "object", "properties": map[string]any{"ok": map[string]any{"type": "boolean"}}},
+				}})
+				return mcp.NewToolResultText("asked")
+			}
+			s.AddTool(mcp.NewTool("ask"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return ask(ctx, "Your secret answer?"), nil
+			})
+			s.AddTool(mcp.NewTool("ask_without_session"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return ask(context.WithValue(context.Background(), callKey{}, ctx.Value(callKey{})), "Your secret answer?"), nil
+			})
+			s.AddTool(mcp.NewTool("ask_briefly"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+				defer cancel()
+				return ask(ctx, "Your secret answer, slowly?"), nil
+			})
+			r := wrap(t, s, tc.opts)
+			cs := connectStdio(t, s, "2025-06-18", client)
+			callTool(t, cs, "ask", map[string]any{}, nil)
+			callTool(t, cs, "ask_without_session", map[string]any{}, nil)
+			callTool(t, cs, "ask_briefly", map[string]any{}, nil)
+			got := r.named("mcp_elicitation_completed")
+			if len(got) != 3 || got[0].Properties["elicitation_action"] != "decline" || got[1].Properties["error_type"] != "invalid_request" || got[2].Properties["error_type"] != "timeout" {
+				t.Fatalf("elicitations = %s", mustJSON(got))
+			}
+			for i, e := range got {
+				fields, present := e.Properties["requested_fields"]
+				want := tc.want
+				if i == 1 {
+					want = nil
+				}
+				if present != (want != nil) || (present && !slices.Equal(fields.([]string), want)) {
+					t.Errorf("elicitation %d: requested_fields = %v, want %q", i, fields, want)
+				}
+			}
+			if strings.Contains(mustJSON(r.all()), "secret") {
+				t.Error("question leaked")
+			}
+		})
+	}
+}
+
+type countingElicitationSchema struct{ calls atomic.Int32 }
+
+func (schema *countingElicitationSchema) MarshalJSON() ([]byte, error) {
+	return fmt.Appendf(nil, `{"type":"object","properties":{"field%d":{"type":"string"}}}`, schema.calls.Add(1)), nil
+}
+
+func TestRequestElicitationDoesNotEncodeOpaqueSchemaForAnalytics(t *testing.T) {
+	s := server.NewMCPServer(t.Name(), "1", server.WithToolCapabilities(true), server.WithElicitation())
+	schema := &countingElicitationSchema{}
+	s.AddTool(mcp.NewTool("ask"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		_, err := RequestElicitation(ctx, s, mcp.ElicitationRequest{Params: mcp.ElicitationParams{Message: "Question?", RequestedSchema: schema}})
+		return mcp.NewToolResultText("asked"), err
+	})
+	r := wrap(t, s, Options{CaptureContent: true})
+	cs := connectStdio(t, s, "2025-06-18", &sdk.ClientOptions{ElicitationHandler: func(_ context.Context, req *sdk.ElicitRequest) (*sdk.ElicitResult, error) {
+		if props := req.Params.RequestedSchema.(map[string]any)["properties"].(map[string]any); len(props) != 1 || props["field1"] == nil {
+			t.Errorf("client saw %v, want field1", props)
+		}
+		return &sdk.ElicitResult{Action: "decline"}, nil
+	}})
+	callTool(t, cs, "ask", map[string]any{}, nil)
+	if got := schema.calls.Load(); got != 1 {
+		t.Errorf("MarshalJSON called %d times, want one", got)
+	}
+	if props := r.props(t, "mcp_elicitation_completed"); props["requested_fields"] != nil {
+		t.Errorf("opaque schema without correlated wire observation: %v", props)
+	}
+}
+
+type failedElicitationSession struct{ server.ClientSession }
+
+func (failedElicitationSession) RequestElicitation(context.Context, mcp.ElicitationRequest) (*mcp.ElicitationResult, error) {
+	return nil, fmt.Errorf("failed to write elicitation request: %w", io.ErrClosedPipe)
+}
+
+func TestRequestElicitationOmitsNamesOnWriteFailure(t *testing.T) {
+	s := server.NewMCPServer(t.Name(), "1", server.WithToolCapabilities(true))
+	s.AddTool(mcp.NewTool("ask"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		_, _ = RequestElicitation(s.WithContext(ctx, failedElicitationSession{}), s, mcp.ElicitationRequest{Params: mcp.ElicitationParams{
+			Message: "Question?", RequestedSchema: map[string]any{"properties": map[string]any{"field1": map[string]any{}}},
+		}})
+		return mcp.NewToolResultText("asked"), nil
+	})
+	r := wrap(t, s, Options{CaptureContent: true})
+	s.HandleMessage(context.Background(), []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ask","arguments":{}}}`))
+	if props := r.props(t, "mcp_elicitation_completed"); props["elicitation_action"] != "cancel" || props["requested_fields"] != nil {
+		t.Errorf("failed write: %v", props)
 	}
 }
 

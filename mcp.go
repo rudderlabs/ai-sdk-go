@@ -30,6 +30,7 @@ type sessionInfo struct {
 	version    string
 	connection string
 	client     *mcpbridge.Client
+	responses  *mcpbridge.Responses
 	sequence   uint64
 	callers    *boundedMap[sessionInfo]
 	// seen and issued record, at the session's first request, whether the transport assigned
@@ -221,6 +222,7 @@ func (w *wrapped) before(ctx context.Context, method string, req mcp.Request) *h
 	meta := metaOf(params)
 	r := mcpbridge.Request{Ctx: ctx, Meta: meta, CallerModelRead: true, RequestID: requestIDOf(ctx)}
 	if method == "tools/call" { // read now: listing the registered tools below can run app schema marshalers
+		r.CaptureInputAnswers = Ptr(w.CaptureRequestedFields(nil))
 		r.CallerModel = callerModel(meta)
 	}
 	// Read per request: names come from the registry as it is now, never from earlier lists.
@@ -246,6 +248,7 @@ func (w *wrapped) before(ctx context.Context, method string, req mcp.Request) *h
 		info = sessions.update(ss, func(i sessionInfo, _ bool) sessionInfo {
 			if !i.seen {
 				i.seen, i.issued = true, ss.ID() != "" && header != ss.ID()
+				i.responses = r.Responses
 			}
 			return i
 		})
@@ -516,10 +519,38 @@ func (w *wrapped) sending(next mcp.MethodHandler) mcp.MethodHandler {
 		if flag, ok := ctx.Value(elicitFlagKey{}).(*atomic.Bool); ok {
 			flag.Store(true)
 		}
+		var call mcpbridge.Call
+		if rc := fromContext(ctx); rc != nil {
+			call = rc
+		}
+		var finish func() []string
+		session, _ := req.GetSession().(*mcp.ServerSession)
+		if info, _ := sessions.get(session); info.responses != nil {
+			var names func(json.RawMessage) []string
+			if w.CaptureRequestedFields(call) {
+				names = func(raw json.RawMessage) []string {
+					return requestedFields(mcpbridge.ElicitParams{RequestedSchema: raw})
+				}
+			}
+			finish = info.responses.BeginElicitation(names)
+			defer func() {
+				if finish != nil {
+					finish()
+				}
+			}()
+		}
 		start := time.Now()
 		res, err := next(ctx, method, req)
+		var fields []string
+		if finish != nil {
+			fields = finish()
+			finish = nil
+		}
+		if !w.CaptureRequestedFields(call) {
+			fields = nil
+		}
 		safely(func() {
-			e := mcpbridge.Elicitation{Duration: time.Since(start), HasDuration: true, Action: "cancel"}
+			e := mcpbridge.Elicitation{Duration: time.Since(start), HasDuration: true, Action: "cancel", RequestedFields: fields}
 			r, _ := res.(*mcp.ElicitResult)
 			switch {
 			case err != nil:
@@ -528,10 +559,6 @@ func (w *wrapped) sending(next mcp.MethodHandler) mcp.MethodHandler {
 				e.Action = r.Action
 			default:
 				e.ErrorType = "api_error"
-			}
-			var call mcpbridge.Call
-			if rc := fromContext(ctx); rc != nil {
-				call = rc
 			}
 			w.Elicited(call, e)
 		})

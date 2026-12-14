@@ -23,7 +23,7 @@ ctx, i := rudderstackai.StartInteraction(ctx, rudderstackai.InteractionOptions{
 
 | Field              | Sends                                                                                                       |
 | ------------------ | ----------------------------------------------------------------------------------------------------------- |
-| `Default`          | Every key not set at this level (not `IntentSummary` or `Spans.HTTP`).                                      |
+| `Default`          | Every key not set at this level (not `IntentSummary` or `Spans.HTTP`), and MCP `requested_fields`.          |
 | `AnswerText`       | `prompt_text` and `response_text`.                                                                          |
 | `LLMCalls`         | `input_messages`, `input_truncated`, `output_text` and `output_tool_calls` (with `WithLLMCallEvents`).      |
 | `Spans`            | Span content: `&SpanCapture{Default, Messages, ToolCalls, HTTP}`, see below.                                |

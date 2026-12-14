@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 	"weak"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/auth"
 
 	"github.com/rudderlabs/ai-sdk-go/internal/mcpbridge"
@@ -119,14 +120,16 @@ func (w *wrapped) Rewrap(opts any) error {
 // taught the integration, and its clients' windows and counters. Every map is bounded.
 type serverState struct {
 	sync.Mutex
-	resources     *boundedMap[string]
-	templates     *boundedMap[func(string) bool]
-	clientSeen    *boundedMap[time.Time]
-	clients       *keyedBoundedMap[rememberedClientKey, rememberedClient]
-	scopes        *boundedMap[*scopeState]
-	retries       *boundedMap[int]
-	inputRequired *boundedMap[pendingInput]
-	expiries      *boundedMap[*time.Timer]
+	resources               *boundedMap[string]
+	templates               *boundedMap[func(string) bool]
+	clientSeen              *boundedMap[time.Time]
+	clients                 *keyedBoundedMap[rememberedClientKey, rememberedClient]
+	scopes                  *boundedMap[*scopeState]
+	retries                 *boundedMap[int]
+	inputRequired           *boundedMap[pendingInput]
+	sharedInput             *boundedMap[time.Time] // when calls last waited under one inputRequired key at once
+	suppressInputNamesUntil time.Time
+	expiries                *boundedMap[*time.Timer]
 }
 
 type scopeState struct {
@@ -167,6 +170,13 @@ type pendingInput struct {
 	// position is the input_required leg's call_index and ms_since_previous_call, which the
 	// retry that completes the call takes over: the leg sends no event, so it leaves no gap.
 	position map[string]any
+	// requestedFields are kept instead of the schema, so the retry sends them.
+	requestedFields *pendingInputFields
+}
+
+type pendingInputFields struct {
+	ready chan struct{}
+	names []string
 }
 
 func newServerState() *serverState {
@@ -179,6 +189,7 @@ func newServerState() *serverState {
 		scopes:        newBoundedMap[*scopeState](maxEntries),
 		retries:       newBoundedMap[int](maxEntries),
 		inputRequired: newBoundedMap[pendingInput](maxEntries),
+		sharedInput:   newBoundedMap[time.Time](maxEntries),
 		expiries:      newBoundedMap[*time.Timer](maxEntries),
 	}
 	st.expiries.evicted = func(t *time.Timer) { t.Stop() }
@@ -188,20 +199,33 @@ func newServerState() *serverState {
 // servers is the process-wide state by server name.
 var servers = struct {
 	sync.Mutex
-	m *boundedMap[*serverState]
+	m                       *boundedMap[*serverState]
+	suppressInputNamesUntil atomic.Pointer[time.Time]
 }{m: newBoundedMap[*serverState](maxServers)}
 
 func stateFor(name string) *serverState {
-	var notices []func()
-	defer func() { deliverMapNotices(notices) }()
+	var notice func()
+	defer func() {
+		if notice != nil {
+			notice()
+		}
+	}()
 	servers.Lock()
 	defer servers.Unlock()
 	st, ok := servers.m.get(name)
 	if !ok {
 		st = newServerState()
 	}
-	notices = append(notices, servers.m.setSilent(name, st))
+	if notice = servers.m.setSilent(name, st); notice != nil {
+		until := time.Now().Add(pendingInputTTL)
+		servers.suppressInputNamesUntil.Store(&until)
+	}
 	return st
+}
+
+func serverInputNamesSuppressed(now time.Time) bool {
+	until := servers.suppressInputNamesUntil.Load()
+	return until != nil && now.Before(*until)
 }
 
 // weakMap maps objects to values without keeping the objects alive.
@@ -265,6 +289,7 @@ type reqCtx struct {
 	client            *mcpbridge.Client
 	initializeClient  *mcpbridge.Client
 	received          time.Time
+	captureAnswers    bool
 	sequence          uint64
 	http              bool
 	meta              map[string]any
@@ -309,13 +334,19 @@ func (w *wrapped) Begin(r mcpbridge.Request) mcpbridge.Call { return w.begin(r) 
 
 func (w *wrapped) begin(r mcpbridge.Request) *reqCtx {
 	received := time.Now()
+	opts := w.opts.Load()
+	var captureInputAnswers bool
+	if r.CaptureInputAnswers != nil {
+		captureInputAnswers = *r.CaptureInputAnswers
+	} else {
+		captureInputAnswers = opts.capture().Fallback
+	}
 	sequence := requestSequence.Add(1)
 	// Before any app callback (Identify, ClientInfo, ClientInfoFallback) can change _meta.
 	caller := r.CallerModel
 	if !r.CallerModelRead {
 		caller = callerModel(r.Meta)
 	}
-	opts := w.opts.Load()
 	tok, _ := r.Token.(*auth.TokenInfo)
 	id := opts.identity(r.Ctx, tok)
 	st := stateFor(opts.name)
@@ -410,7 +441,7 @@ func (w *wrapped) begin(r mcpbridge.Request) *reqCtx {
 	rc := &reqCtx{interaction: FromContext(r.Ctx),
 		w: w, st: st, opts: opts, base: base, who: who{id.UserID, id.AnonymousID}, identity: id,
 		client: seenClient, requestID: safeRequestID(r.RequestID), rawID: r.RequestID, responses: r.Responses, http: r.HTTP, meta: map[string]any{}, start: time.Now(),
-		initializeClient: initializeClient, received: received, sequence: sequence, registeredTools: r.RegisteredTools, registeredPrompts: r.RegisteredPrompts,
+		initializeClient: initializeClient, received: received, captureAnswers: captureInputAnswers, sequence: sequence, registeredTools: r.RegisteredTools, registeredPrompts: r.RegisteredPrompts,
 	}
 	rc.callerModel = caller
 	// A copy: the SDK may remove the protocol keys from _meta while it handles the request.
@@ -849,7 +880,7 @@ func (rc *reqCtx) ToolDone(o mcpbridge.Outcome) {
 		}
 		rc.st.Unlock()
 	}
-	if rc.responses != nil && o.Result != nil && !o.InputRequired {
+	if rc.responses != nil && o.Result != nil && (!o.InputRequired || o.WireInputKeys) {
 		h := &heldEvents{props: map[string]any{}, tool: true, sent: make(chan struct{}), current: rc.currentOptions}
 		// Publish before Await: a concurrent close can release the callback immediately.
 		rc.held = h
@@ -879,12 +910,14 @@ func (rc *reqCtx) toolWritten(o mcpbridge.Outcome, response map[string]any, fail
 		rc.toolDone(o)
 		return
 	}
-	original := o.Result
+	var original any
 	if result, present := response["result"]; present {
 		rc.wireResultSize, _ = strconv.Atoi(fmt.Sprint(response["_result_size"]))
 		// An oversized message keeps no body: the handler's result gives the rule inputs.
 		if response["_content_omitted"] != true {
+			original = o.Result
 			o.Result = result
+			o.InputRequired = false
 		}
 	} else if e, ok := response["error"].(map[string]any); ok {
 		o.Result = nil
@@ -929,8 +962,12 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 		status = "error"
 		extra["error_type"] = o.ErrorType
 	case o.InputRequired:
-		// A 2026-07-28 input_required leg: the call goes on in the client's retry.
-		rc.inputRequired(o.InputKeys, o.RequestState)
+		responses := rc.responses
+		if o.WireInputKeys {
+			// The write was not observed with a usable body, so only keep correlation.
+			responses = nil
+		}
+		rc.inputRequired(o.InputKeys, nil, o.RequestState, responses)
 		return
 	case o.Result == nil:
 		status = "error"
@@ -958,12 +995,19 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 
 		if requests, ok := result["inputRequests"].(map[string]any); ok {
 			var keys []string
+			var params map[string]mcpbridge.ElicitParams
+			if original != nil && !failed {
+				params = make(map[string]mcpbridge.ElicitParams)
+			}
 			for key, value := range requests {
-				if m, _ := value.(map[string]any); m["method"] == "elicitation/create" {
+				if p, ok := wireInputParams(value); ok {
 					keys = append(keys, key)
+					if params != nil {
+						params[key] = p
+					}
 				}
 			}
-			rc.inputRequired(keys, str(result["requestState"]))
+			rc.inputRequired(keys, params, str(result["requestState"]), nil)
 			return
 		}
 		for k, v := range resultStats(result, size) {
@@ -1273,9 +1317,17 @@ func (rc *reqCtx) inputKey(key, requestState string) string {
 	return rc.CallerKey(append(slices.Clone(scope), rc.rawToolName, key)...)
 }
 
-func (rc *reqCtx) inputRequired(keys []string, requestState string) {
+func wireInputParams(value any) (mcpbridge.ElicitParams, bool) {
+	request, _ := value.(map[string]any)
+	params, _ := request["params"].(map[string]any)
+	return mcpbridge.ElicitParams{Mode: str(params["mode"]), RequestedSchema: params["requestedSchema"]}, request["method"] == "elicitation/create"
+}
+
+func (rc *reqCtx) inputRequired(keys []string, writtenParams map[string]mcpbridge.ElicitParams, requestState string, responses *mcpbridge.Responses) {
 	var notices []func()
 	defer func() { deliverMapNotices(notices) }()
+	capture := (writtenParams != nil || responses != nil) && rc.w.CaptureRequestedFields(rc)
+	var fields map[string]*pendingInputFields
 	var position map[string]any
 	if t := rc.tool; t != nil {
 		for _, k := range []string{"call_index", "ms_since_previous_call"} {
@@ -1288,11 +1340,56 @@ func (rc *reqCtx) inputRequired(keys []string, requestState string) {
 		}
 	}
 	rc.st.Lock()
-	defer rc.st.Unlock()
 	for _, key := range keys {
-		notices = append(notices, rc.st.inputRequired.setSilent(rc.inputKey(key, requestState), pendingInput{
-			start: time.Now(), requestID: rc.requestID, position: position,
-		}))
+		k, now := rc.inputKey(key, requestState), time.Now()
+		// Calls waiting under one key can't tell their retries apart, nor can later calls while one
+		// of them may still retry: no names, not another call's.
+		waiting, ok := rc.st.inputRequired.get(k)
+		sharedAt, shared := rc.st.sharedInput.get(k)
+		ambiguous := ok && now.Sub(waiting.start) <= pendingInputTTL || shared && now.Sub(sharedAt) <= pendingInputTTL
+		if ambiguous {
+			if notice := rc.st.sharedInput.setSilent(k, now); notice != nil {
+				notices = append(notices, notice)
+				rc.st.suppressInputNamesUntil = now.Add(pendingInputTTL)
+			}
+		}
+		pending := pendingInput{start: now, requestID: rc.requestID, position: position}
+		if capture && !ambiguous && !now.Before(rc.st.suppressInputNamesUntil) && !serverInputNamesSuppressed(now) {
+			if fields == nil {
+				fields = make(map[string]*pendingInputFields)
+			}
+			pending.requestedFields = &pendingInputFields{ready: make(chan struct{})}
+			fields[key] = pending.requestedFields
+		}
+		if notice := rc.st.inputRequired.setSilent(k, pending); notice != nil {
+			notices = append(notices, notice)
+			rc.st.suppressInputNamesUntil = now.Add(pendingInputTTL)
+			delete(fields, key)
+			if pending.requestedFields != nil {
+				close(pending.requestedFields.ready)
+			}
+		}
+	}
+	rc.st.Unlock()
+	if len(fields) == 0 {
+		return
+	}
+	// Register correlation before masking names or awaiting a write.
+	if responses != nil && responses.AwaitWrite(rc.rawID, func(response map[string]any, failed bool) {
+		result, _ := response["result"].(map[string]any)
+		requests, _ := result["inputRequests"].(map[string]any)
+		for key, pending := range fields {
+			if p, ok := wireInputParams(requests[key]); ok && !failed && str(result["requestState"]) == requestState {
+				pending.names = requestedFields(p)
+			}
+			close(pending.ready)
+		}
+	}) {
+		return
+	}
+	for key, pending := range fields {
+		pending.names = requestedFields(writtenParams[key])
+		close(pending.ready)
 	}
 }
 
@@ -1317,6 +1414,15 @@ func (rc *reqCtx) inputResponses(answers []mcpbridge.Answer, requestState string
 			e.duration = time.Since(pending.start)
 			e.hasDuration = true
 			e.requestID = pending.requestID
+			if fields := pending.requestedFields; fields != nil && rc.captureAnswers {
+				<-fields.ready
+				rc.st.Lock()
+				now := time.Now()
+				if !now.Before(rc.st.suppressInputNamesUntil) && !serverInputNamesSuppressed(now) {
+					e.requestedFields = fields.names
+				}
+				rc.st.Unlock()
+			}
 			if position == nil {
 				position = pending.position
 			}
@@ -1335,6 +1441,8 @@ type elicitation struct {
 	hasDuration bool
 	toolName    string
 	requestID   string
+	// requestedFields is nil unless content capture's default is on.
+	requestedFields []string
 }
 
 // Elicited records an elicitation that reached the client, or one rejected before sending.
@@ -1343,11 +1451,26 @@ func (w *wrapped) Elicited(call mcpbridge.Call, e mcpbridge.Elicitation) {
 	if rc != nil && rc.w != w {
 		rc = nil
 	}
-	el := elicitation{action: e.Action, errorType: e.ErrorType, duration: e.Duration, hasDuration: e.HasDuration}
+	el := elicitation{action: e.Action, errorType: e.ErrorType, duration: e.Duration, hasDuration: e.HasDuration,
+		requestedFields: e.RequestedFields}
 	if rc != nil {
 		el.toolName, el.requestID = rc.toolName, rc.requestID
 	}
 	w.elicitationCompleted(rc, el)
+}
+
+// RequestedFields are p's requested_fields when content capture's default is on for call now.
+func (w *wrapped) RequestedFields(call mcpbridge.Call, p mcpbridge.ElicitParams) []string {
+	if !w.CaptureRequestedFields(call) {
+		return nil
+	}
+	return requestedFields(p)
+}
+
+func (w *wrapped) CaptureRequestedFields(call mcpbridge.Call) bool {
+	opts := w.opts.Load()
+	rc, _ := call.(*reqCtx)
+	return opts.capture().Fallback && (rc == nil || rc.w != w || rc.opts == opts || rc.opts.capture().Fallback)
 }
 
 func (w *wrapped) elicitationCompleted(rc *reqCtx, e elicitation) {
@@ -1371,6 +1494,10 @@ func (w *wrapped) elicitationCompleted(rc *reqCtx, e elicitation) {
 		p["duration_ms"] = e.duration.Milliseconds()
 	}
 	put(p, "error_type", e.errorType)
+	// Names kept while capture was on are not sent once it is off, here or by a rewrap.
+	if len(e.requestedFields) > 0 && opts.capture().Fallback && w.opts.Load().capture().Fallback {
+		p["requested_fields"] = e.requestedFields
+	}
 	emit(opts.Analytics, "mcp_elicitation_completed", whom, p)
 }
 
@@ -1657,6 +1784,64 @@ func registeredArgumentNames(schema map[string]any, list []string) []string {
 		}
 	}
 	return out[:min(len(out), maxListItems)]
+}
+
+// requestedFields is requested_fields of a form elicitation (spec/fixtures/mcp-requested-fields-v0.1.json):
+// the top-level property names of its requestedSchema in code point order, each cut to maxLabelLength
+// code points, deduplicated, at most maxListItems. The server builds this schema at call time, so a
+// name the built-in rules would mask, whole or cut, is left out. nil when none is left.
+func requestedFields(p mcpbridge.ElicitParams) (out []string) {
+	if p.Mode == "url" {
+		return nil
+	}
+	var names []string
+	switch schema := p.RequestedSchema.(type) {
+	case jsonschema.Schema:
+		names = slices.Collect(maps.Keys(schema.Properties))
+	case *jsonschema.Schema:
+		if schema != nil {
+			names = slices.Collect(maps.Keys(schema.Properties))
+		}
+	case json.RawMessage:
+		var decoded, props map[string]json.RawMessage
+		if json.Unmarshal(schema, &decoded) == nil && json.Unmarshal(decoded["properties"], &props) == nil {
+			names = slices.Collect(maps.Keys(props))
+		}
+	case map[string]any:
+		names = schemaPropertyNames(schema)
+	}
+	for index, name := range names {
+		if !utf8.ValidString(name) {
+			names[index] = string([]rune(name))
+		}
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		if len(out) == maxListItems {
+			break
+		}
+		if masked, ok := MaskText(name); !ok || masked != name {
+			continue
+		}
+		cut := capText(name, maxLabelLength)
+		if hasSensitive(cut) || (len(out) > 0 && cut == out[len(out)-1]) {
+			continue
+		}
+		out = append(out, strings.Clone(cut)) // not the whole key's memory, kept until the retry
+	}
+	return out
+}
+
+func schemaPropertyNames(schema map[string]any) []string {
+	props := reflect.ValueOf(schema["properties"])
+	if props.Kind() != reflect.Map || props.Type().Name() != "" || props.Type().Key().Kind() != reflect.String {
+		return nil
+	}
+	names := make([]string, 0, props.Len())
+	for iter := props.MapRange(); iter.Next(); {
+		names = append(names, iter.Key().String())
+	}
+	return names
 }
 
 // protocolVersion keeps a YYYY-MM-DD version and maps any other text to "unknown".

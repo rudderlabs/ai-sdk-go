@@ -33,6 +33,7 @@ func freshState(t *testing.T) {
 	servers.Lock()
 	defer servers.Unlock()
 	servers.m.clear()
+	servers.suppressInputNamesUntil.Store(nil)
 }
 
 func TestStateIsPerServerName(t *testing.T) {

@@ -18,10 +18,42 @@ var ResponseTimeout = 10 * time.Second
 // response, or with nil when none is seen (close, timeout). A response whose write failed is
 // passed with failed set.
 type Responses struct {
-	mu      sync.Mutex
-	waiting map[string]*waiter
-	closed  bool
-	stop    func() bool // stops the CloseWhenDone callback
+	mu                 sync.Mutex
+	waiting            map[string]*waiter
+	closed             bool
+	stop               func() bool // stops the CloseWhenDone callback
+	activeElicitations int
+	elicitation        *elicitationWrite
+}
+
+type elicitationWrite struct {
+	names   func(json.RawMessage) []string
+	fields  []string
+	written bool
+}
+
+// BeginElicitation tracks a sending call without changing its params. Concurrent calls on the
+// same connection are ambiguous, even if only one has capture enabled, so none get names.
+func (r *Responses) BeginElicitation(names func(json.RawMessage) []string) func() []string {
+	call := &elicitationWrite{names: names}
+	r.mu.Lock()
+	if r.activeElicitations == 0 && !r.closed && names != nil {
+		r.elicitation = call
+	} else {
+		r.elicitation = nil
+	}
+	r.activeElicitations++
+	r.mu.Unlock()
+	return func() []string {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.activeElicitations--
+		if r.elicitation == call {
+			r.elicitation = nil
+			return call.fields
+		}
+		return nil
+	}
 }
 
 type waiter struct {
@@ -104,7 +136,7 @@ func (r *Responses) pop(id any) *waiter {
 func (r *Responses) Waiting() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.waiting) > 0
+	return len(r.waiting) > 0 || (!r.closed && r.elicitation != nil)
 }
 
 // Deliver hands a decoded message to the request awaiting its id. Only responses (an id with a
@@ -181,8 +213,48 @@ func decodeMessage(data []byte) map[string]any {
 
 // DeliverJSON decodes one message or a batch and delivers each response in it.
 func (r *Responses) DeliverJSON(data []byte) {
+	r.deliverElicitation(data)
 	for _, msg := range decode(data) {
 		r.Deliver(msg)
+	}
+}
+
+func (r *Responses) deliverElicitation(data []byte) {
+	r.mu.Lock()
+	call := r.elicitation
+	r.mu.Unlock()
+	if call == nil {
+		return
+	}
+	var request struct {
+		Method string
+		Params struct {
+			Mode            string
+			RequestedSchema json.RawMessage
+		}
+	}
+	if json.Unmarshal(data, &request) != nil || request.Method != "elicitation/create" {
+		return
+	}
+	r.mu.Lock()
+	if r.closed || r.elicitation != call {
+		r.mu.Unlock()
+		return
+	}
+	if call.written {
+		r.elicitation = nil
+		r.mu.Unlock()
+		return
+	}
+	call.written = true
+	r.mu.Unlock()
+	if request.Params.Mode == "form" {
+		guard(func() {
+			names := call.names(request.Params.RequestedSchema)
+			r.mu.Lock()
+			call.fields = names
+			r.mu.Unlock()
+		})
 	}
 }
 

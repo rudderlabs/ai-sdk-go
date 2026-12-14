@@ -449,6 +449,10 @@ func (t *tracked) before(ctx context.Context, id any, method string, message any
 	sequence := t.sequence.Add(1)
 	// Read before the copy below: marshaling runs app MarshalJSON methods in _meta.
 	var caller map[string]any
+	var captureInputAnswers *bool
+	if method == "tools/call" {
+		captureInputAnswers = rudderstackai.Ptr(t.srv.CaptureRequestedFields(nil))
+	}
 	if call, ok := message.(*mcp.CallToolRequest); ok && call.Params.Meta != nil {
 		caller = mcpbridge.CallerModel(call.Params.Meta.AdditionalFields)
 	}
@@ -465,7 +469,7 @@ func (t *tracked) before(ctx context.Context, id any, method string, message any
 	if method == "tools/call" {
 		identityCtx = mcpbridge.WithToolCall(ctx, env.Params.Name, env.Params.Arguments)
 	}
-	r := mcpbridge.Request{Ctx: identityCtx, Meta: env.Params.Meta, CallerModel: caller, CallerModelRead: true, RequestID: id, HTTP: len(header) > 0, UserAgent: header.Get("User-Agent"), Responses: mcpbridge.ResponsesFrom(ctx)}
+	r := mcpbridge.Request{Ctx: identityCtx, Meta: env.Params.Meta, CallerModel: caller, CallerModelRead: true, CaptureInputAnswers: captureInputAnswers, RequestID: id, HTTP: len(header) > 0, UserAgent: header.Get("User-Agent"), Responses: mcpbridge.ResponsesFrom(ctx)}
 	session := server.ClientSessionFromContext(ctx)
 	// Read per request: names come from the registry as it is now, never from earlier lists.
 	if (method == "tools/call" || method == "tools/list") && t.tools != nil {
@@ -684,6 +688,9 @@ func (t *tracked) succeeded(ctx context.Context, c *call, result any) {
 			return
 		}
 		o := mcpbridge.Outcome{Result: result, ContextCancelled: errors.Is(ctx.Err(), context.Canceled)}
+		if r, ok := result.(*mcp.CallToolResult); ok && r != nil {
+			inputRequired(r, &o)
+		}
 		if r, ok := result.(*mcp.CallToolResult); ok && r != nil && r.IsError && o.ContextCancelled {
 			o.Cancelled = true
 		}
@@ -840,25 +847,59 @@ func (t *tracked) toolsList(c *call, r *mcp.ListToolsResult) {
 	r.Tools = tools
 }
 
+func inputRequired(result *mcp.CallToolResult, outcome *mcpbridge.Outcome) {
+	// These fields exist only on mcp-go v1; reading them avoids encoding the app's schema.
+	value := reflect.ValueOf(result).Elem()
+	requests := value.FieldByName("InputRequests")
+	if requests.Kind() != reflect.Map || requests.Len() == 0 {
+		return
+	}
+	outcome.InputRequired, outcome.WireInputKeys = true, true
+	outcome.RequestState = value.FieldByName("RequestState").String()
+	for entries := requests.MapRange(); entries.Next(); {
+		request := entries.Value()
+		if request.FieldByName("Method").String() != "elicitation/create" {
+			continue
+		}
+		outcome.InputKeys = append(outcome.InputKeys, entries.Key().String())
+	}
+}
+
 // RequestElicitation calls s.RequestElicitation and records the outcome as
 // mcp_elicitation_completed: the client's action, or cancel with an error_type. Call it from a
 // tool handler, with the handler's context. Elicitations mcp-go sends itself (answering an
 // input_required result for a pre-2026-07-28 client) are not seen.
 func RequestElicitation(ctx context.Context, s *server.MCPServer, request mcp.ElicitationRequest) (*mcp.ElicitationResult, error) {
+	c, _ := ctx.Value(callKey{}).(mcpbridge.Call)
+	var t *tracked
+	var fields []string
+	safely(func() {
+		if t = lookup(s); t != nil {
+			fields = t.srv.RequestedFields(c, mcpbridge.ElicitParams{Mode: request.Params.Mode, RequestedSchema: request.Params.RequestedSchema})
+		}
+	})
 	start := time.Now()
 	res, err := s.RequestElicitation(ctx, request)
 	safely(func() {
-		t := lookup(s)
-		if t == nil {
-			return
+		if len(fields) > 0 && !t.srv.CaptureRequestedFields(c) {
+			fields = nil
 		}
-		c, _ := ctx.Value(callKey{}).(mcpbridge.Call)
-		e := mcpbridge.Elicitation{Action: "cancel", Duration: time.Since(start), HasDuration: true}
+		if t == nil {
+			if t = lookup(s); t == nil {
+				return
+			}
+		}
+		e := mcpbridge.Elicitation{Action: "cancel", Duration: time.Since(start), HasDuration: true, RequestedFields: fields}
 		switch {
 		case errors.Is(err, server.ErrElicitationNotSupported), errors.Is(err, server.ErrNoActiveSession):
 			e.ErrorType, e.HasDuration = "invalid_request", false
+			e.RequestedFields = nil
 		case err != nil:
 			e.ErrorType = errorType(context.Background(), err)
+			if request.Params.Validate() != nil || strings.HasPrefix(err.Error(), "failed to write elicitation request:") ||
+				strings.HasPrefix(err.Error(), "failed to marshal elicitation request:") || strings.HasPrefix(err.Error(), "elicitation request queue is full") {
+				e.RequestedFields = nil
+			}
 		case res != nil && validAction(string(res.Action)):
 			e.Action = string(res.Action)
 		default:

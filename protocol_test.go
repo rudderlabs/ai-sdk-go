@@ -20,10 +20,11 @@ import (
 func confirmServer(name string, elicitTimeout time.Duration) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: name, Version: "2.0.0"}, nil)
 	schema := map[string]any{"type": "object", "properties": map[string]any{"audience": map[string]any{"type": "string"}}}
+	asked := map[string]any{"type": "object", "properties": map[string]any{"ok": map[string]any{"type": "boolean"}}}
 	s.AddTool(&mcp.Tool{Name: "confirm", InputSchema: schema}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		if len(req.Params.InputResponses) == 0 {
 			return &mcp.CallToolResult{
-				InputRequests: mcp.InputRequestMap{"ok": &mcp.ElicitParams{Message: "Create the secret audience?"}},
+				InputRequests: mcp.InputRequestMap{"ok": &mcp.ElicitParams{Message: "Create the secret audience?", RequestedSchema: asked}},
 				RequestState:  "state-1",
 			}, nil
 		}
@@ -36,7 +37,7 @@ func confirmServer(name string, elicitTimeout time.Duration) *mcp.Server {
 			ctx, cancel = context.WithTimeout(ctx, elicitTimeout)
 			defer cancel()
 		}
-		res, err := Elicit(ctx, req.Session, &mcp.ElicitParams{Message: "Your secret answer?"})
+		res, err := Elicit(ctx, req.Session, &mcp.ElicitParams{Message: "Your secret answer?", RequestedSchema: asked})
 		if err != nil {
 			return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "no answer"}}}, nil
 		}
