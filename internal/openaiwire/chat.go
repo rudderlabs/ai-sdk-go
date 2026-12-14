@@ -1,4 +1,4 @@
-package rudderopenai
+package openaiwire
 
 import (
 	"bytes"

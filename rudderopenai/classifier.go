@@ -1,6 +1,7 @@
 package rudderopenai
 
 import (
+	"cmp"
 	"context"
 
 	"github.com/openai/openai-go/v3"
@@ -36,7 +37,7 @@ func (c *classifier) Classify(ctx context.Context, system, user string) (rudders
 	if err != nil {
 		return rudderstackai.ClassifierReply{}, err
 	}
-	reply := rudderstackai.ClassifierReply{Model: firstOf(r.Model, c.model), Provider: "openai"}
+	reply := rudderstackai.ClassifierReply{Model: cmp.Or(r.Model, c.model), Provider: "openai"}
 	if len(r.Choices) > 0 {
 		reply.Text = r.Choices[0].Message.Content
 	}
