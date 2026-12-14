@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -58,6 +60,55 @@ func TestBundledSchemaValidatesLimitEventSampleRate(t *testing.T) {
 			}
 			if valid := len(fails) == 0; valid != (rate == "0.1") {
 				t.Fatalf("sample_rate %s: errors = %v", rate, fails)
+			}
+		})
+	}
+}
+
+func TestBundledSchemaValidatesMCPRequestedFieldsCount(t *testing.T) {
+	spec, err := readSchema("", specSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := readSchema("", clientSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sch, err := newSchemas(spec, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, err := load(filepath.Join(repoRoot(t), "spec", "fixtures", "migration-check", "mcp_requested_fields.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const event = "mcp_elicitation_completed"
+	index := slices.IndexFunc(events, func(message *Object) bool { return message.Get("event") == event })
+	if index < 0 {
+		t.Fatalf("fixture is missing %s", event)
+	}
+	props := obj(events[index].Get("properties"))
+	for _, tc := range []struct {
+		count int
+		want  []string
+	}{
+		{0, []string{"properties.requested_fields: fails minItems"}},
+		{1, nil},
+		{100, nil},
+		{101, []string{"properties.requested_fields: fails maxItems"}},
+	} {
+		t.Run(strconv.Itoa(tc.count), func(t *testing.T) {
+			fields := make([]any, tc.count)
+			for index := range fields {
+				fields[index] = "field_" + strconv.Itoa(index)
+			}
+			props.Set("requested_fields", fields)
+			fails, err := sch.errors(spec, event, props)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(fails, tc.want) {
+				t.Errorf("errors = %q, want %q", fails, tc.want)
 			}
 		})
 	}
@@ -131,6 +182,57 @@ func TestSchemaKeywordsAsPython(t *testing.T) {
 		code := run([]string{"testdata/keywords.jsonl", "--spec", path}, &stdout, &stderr)
 		if code != 1 || stdout.String() != string(want) {
 			t.Errorf("%s: exit %d, stderr %s, stdout:\n%s\nwant:\n%s", path, code, stderr.String(), stdout.String(), want)
+		}
+	}
+}
+
+func TestArrayLengthKeywords(t *testing.T) {
+	spec, err := readSchema("", []byte(`{"$id":"https://example.com/array-bounds","$defs":{
+		"event":{"properties":{"list":{"type":"array","minItems":2,"maxItems":3}}}
+	}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := readSchema("", clientSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sch, err := newSchemas(spec, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		count int
+		want  []string
+	}{
+		{1, []string{"properties.list: fails minItems"}},
+		{2, nil},
+		{3, nil},
+		{4, []string{"properties.list: fails maxItems"}},
+	} {
+		t.Run(strconv.Itoa(tc.count), func(t *testing.T) {
+			props := newObject()
+			props.Set("list", make([]any, tc.count))
+			fails, err := sch.errors(spec, "event", props)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(fails, tc.want) {
+				t.Errorf("errors = %q, want %q", fails, tc.want)
+			}
+		})
+	}
+}
+
+func TestArrayLengthKeywordValues(t *testing.T) {
+	for _, keyword := range []string{"minItems", "maxItems"} {
+		for _, value := range []string{"0", "-1", "1.5", `"1"`} {
+			t.Run(keyword+"="+value, func(t *testing.T) {
+				schema := `{"$id":"https://example.com/array-bounds","$defs":{"event":{"` + keyword + `":` + value + `}}}`
+				if _, err := readSchema("", []byte(schema)); (err == nil) != (value == "0") {
+					t.Errorf("readSchema error = %v", err)
+				}
+			})
 		}
 	}
 }
