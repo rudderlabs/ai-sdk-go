@@ -119,3 +119,31 @@ func TestElicitationRequestedFields(t *testing.T) {
 		})
 	}
 }
+
+// Names kept while capture was on are not sent once it is off, on both protocol revisions.
+func TestRequestedFieldsNotSentOnceCaptureIsOff(t *testing.T) {
+	server := confirmServer("fields-off-mcp", 0)
+	r := wrap(t, server, Options{})
+	t.Cleanup(func() { _ = Configure(WithCaptureContent(false)) })
+	offThenDecline := &mcp.ClientOptions{ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+		if err := Configure(WithCaptureContent(false)); err != nil {
+			return nil, err
+		}
+		return &mcp.ElicitResult{Action: "decline"}, nil
+	}}
+	for _, version := range []string{"2025-06-18", ""} {
+		if err := Configure(WithCaptureContent(true)); err != nil {
+			t.Fatal(err)
+		}
+		callTool(t, connect(t, server, version, offThenDecline), "confirm", map[string]any{}, nil)
+	}
+	got := r.named("mcp_elicitation_completed")
+	if len(got) != 2 {
+		t.Fatalf("elicitations = %s", mustJSON(got))
+	}
+	for i, e := range got {
+		if _, ok := e.Properties["requested_fields"]; ok {
+			t.Errorf("elicitation %d: requested_fields sent with capture off: %s", i, mustJSON(e))
+		}
+	}
+}

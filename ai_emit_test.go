@@ -51,6 +51,16 @@ func TestFitPropertiesDropsRequestedFields(t *testing.T) {
 	}
 }
 
+func TestFitPropertiesKeepsCustomRequestedFields(t *testing.T) {
+	got := fitProperties("ai_feedback_submitted", map[string]any{
+		"requested_fields": []string{"kept"},
+		"action_details":   map[string]any{"feedback_text": strings.Repeat("x", 40_000)},
+	})
+	if _, ok := got["requested_fields"]; !ok || len(got["action_details"].(map[string]any)) != 0 {
+		t.Fatalf("got %v", got)
+	}
+}
+
 func TestFitPropertiesTrimsBreakdownsFromTheEnd(t *testing.T) {
 	entries := func(n int) []map[string]any {
 		out := make([]map[string]any, n)

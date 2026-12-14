@@ -1390,7 +1390,8 @@ func (w *wrapped) elicitationCompleted(rc *reqCtx, e elicitation) {
 		p["duration_ms"] = e.duration.Milliseconds()
 	}
 	put(p, "error_type", e.errorType)
-	if len(e.requestedFields) > 0 {
+	// Names kept while capture was on are not sent once it is off.
+	if len(e.requestedFields) > 0 && opts.capture().Fallback {
 		p["requested_fields"] = e.requestedFields
 	}
 	emit(opts.Analytics, "mcp_elicitation_completed", whom, p)
