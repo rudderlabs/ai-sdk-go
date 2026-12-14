@@ -141,6 +141,7 @@ var maskCorpusFragments = []string{
 	"sk-abcdefghijklmnop1234", "sk-short", "sk_live_" + "abcdefghij12", "rk_test_" + "ABCDEFGHIJKL", "task_live_x",
 	"AIza" + "SyA1234567890abcdefghijklmnopqrstuv", "ya29.abcdefghijklmnopqrstu", "xoxb-1234567890-abc", "xoxz-1",
 	"ghp_abcdefghijklmnopqrstuvwxyz", "gho_ABCDEFGHIJKLMNOPQRST", "though_", "AKIA" + "ABCDEFGHIJKLMNOP", "ASIA" + "ABCDEFGHIJKLMNOP", "AKIA12",
+	"gsk_" + "FAKE0groq0example0key0FAKE0groq0example0key0FAKE0gro", "xai-" + "FAKE0xai0example0key0FAKE0xai0example0key0FAKE0xai0example0key0FAKE0xai0example0", "hf_" + "FAKE0hf0example0token0FAKE0hf0exam", "gsk_", "xai-", "hf_",
 	"eyJhbGciOi.eyJzdWIiOi.sig", "eyJ", "Bearer abcdefghijklmnop1234", "bearer\tabcdefghijklmnopq==", "nearer", "Bearer short",
 	"https://user:pass@host", "postgres://u:p@h/db", "1http://a:b@c", "x://:p@h", "://", "s3+x.y-z://u:pw@h",
 	"api_key=abcd1234", "API-KEY: 'secret'", "Password : \"hunter22\"", "token=abcd", "pwd:xyz1", "client_secret = abcdef",

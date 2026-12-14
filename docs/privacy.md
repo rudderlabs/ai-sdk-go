@@ -61,7 +61,7 @@ Captured text and the classifier's `intent_summary` are masked first:
 | Phone numbers: `+` and 9-15 digits, or 10-12 digits in common groupings                                                                                                                  | `[phone]`  |
 | Payment card numbers that pass the Luhn check                                                                                                                                            | `[card]`   |
 | IPv4 and IPv6 addresses                                                                                                                                                                  | `[ip]`     |
-| API keys and tokens (`sk-`, Stripe `sk_live_` / `rk_live_`, Google `AIza`, Slack, GitHub, AWS access keys, JWTs, `Bearer`), passwords in connection URLs, values of `api_key=`, `token=`, `password=` and similar | `[secret]` |
+| API keys and tokens (`sk-`, Stripe `sk_live_` / `rk_live_`, Google `AIza`, Groq `gsk_`, xAI `xai-`, Hugging Face `hf_`, Slack, GitHub, AWS access keys, JWTs, `Bearer`), passwords in connection URLs, values of `api_key=`, `token=`, `password=` and similar | `[secret]` |
 | US Social Security numbers                                                                                                                                                               | `[ssn]`    |
 | IBANs (checksum-validated)                                                                                                                                                               | `[iban]`   |
 
