@@ -153,7 +153,15 @@ func TestRememberedClientPerRequestServer(t *testing.T) {
 				}
 			}
 
-			for _, key := range []string{"mcp_session_id", "protocol_version", "token_scopes", "country"} {
+			// A stateless request with a user, anonymous or OAuth client ID gets an inactivity session.
+			wantSource := any(nil)
+			if id.UserID != "" || id.AnonymousID != "" || id.OAuthClientID != "" {
+				wantSource = "inactivity"
+			}
+			if p["mcp_session_id_source"] != wantSource {
+				t.Errorf("mcp_session_id_source = %v, want %v", p["mcp_session_id_source"], wantSource)
+			}
+			for _, key := range []string{"protocol_version", "token_scopes", "country"} {
 				if _, ok := p[key]; ok {
 					t.Errorf("unexpected %s: %v", key, p)
 				}

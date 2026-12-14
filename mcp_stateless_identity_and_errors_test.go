@@ -82,10 +82,11 @@ func TestMCPStatelessClientAndIdentity(t *testing.T) {
 				if p["account_id"] != workspace || calls[i].UserId != "user_"+workspace {
 					t.Errorf("identity = %v", calls[i])
 				}
-				if _, ok := p["mcp_session_id"]; ok {
+				// No transport session: the identity derives an inactivity one, which scopes the counters.
+				if id, _ := p["mcp_session_id"].(string); !mintedSessionRE.MatchString(id) || p["mcp_session_id_source"] != "inactivity" {
 					t.Errorf("stateless session = %v", p)
 				}
-				if _, ok := p["retry_count"]; ok {
+				if _, ok := p["retry_count"]; !ok {
 					t.Errorf("stateless retries = %v", p)
 				}
 				want := ""
