@@ -1301,7 +1301,12 @@ func (rc *reqCtx) inputRequired(keys []string, params map[string]mcpbridge.Elici
 	rc.st.Lock()
 	defer rc.st.Unlock()
 	for i, key := range keys {
-		notices = append(notices, rc.st.inputRequired.setSilent(rc.inputKey(key, requestState), pendingInput{
+		k := rc.inputKey(key, requestState)
+		// Calls waiting under one key can't tell their retries apart: no names, not another call's.
+		if waiting, ok := rc.st.inputRequired.get(k); ok && time.Since(waiting.start) <= pendingInputTTL {
+			fields[i] = nil
+		}
+		notices = append(notices, rc.st.inputRequired.setSilent(k, pendingInput{
 			start: time.Now(), requestID: rc.requestID, position: position, requestedFields: fields[i],
 		}))
 	}
@@ -1398,7 +1403,6 @@ func (w *wrapped) elicitationCompleted(rc *reqCtx, e elicitation) {
 		p["duration_ms"] = e.duration.Milliseconds()
 	}
 	put(p, "error_type", e.errorType)
-	// Names kept while capture was on are not sent once it is off.
 	// Names kept while capture was on are not sent once it is off, here or by a rewrap.
 	if len(e.requestedFields) > 0 && opts.capture().Fallback && w.opts.Load().capture().Fallback {
 		p["requested_fields"] = e.requestedFields
@@ -1704,18 +1708,9 @@ func requestedFields(p mcpbridge.ElicitParams) (out []string) {
 	if p.Mode == "url" {
 		return nil
 	}
-	schema, _ := p.RequestedSchema.(map[string]any)
-	props, ok := schema["properties"].(map[string]any)
-	if !ok { // a schema of the app's own types: read as the library sends it
-		schema, _ = toJSONValue(p.RequestedSchema).(map[string]any)
-		props, _ = schema["properties"].(map[string]any)
-	}
-	names := make([]string, 0, len(props))
-	for name := range props {
-		names = append(names, strings.ToValidUTF8(name, "\uFFFD")) // as JSON encoding sends it
-	}
-	slices.Sort(names)
-	for _, name := range names {
+	schema, _ := toJSONValue(p.RequestedSchema).(map[string]any) // as the library sends it
+	props, _ := schema["properties"].(map[string]any)
+	for _, name := range slices.Sorted(maps.Keys(props)) {
 		if len(out) == maxListItems {
 			break
 		}

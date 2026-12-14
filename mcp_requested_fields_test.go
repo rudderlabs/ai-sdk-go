@@ -92,6 +92,31 @@ func TestRequestedFieldsEdgeInputs(t *testing.T) {
 	}
 }
 
+// Calls waiting under one key (here the same requestState) can't tell their retries apart.
+func TestRequestedFieldsLeftOutForCallsWaitingUnderOneKey(t *testing.T) {
+	server := confirmServer("fields-overlap-mcp", 0)
+	r := wrap(t, server, Options{CaptureContent: true})
+	var cs *mcp.ClientSession
+	nested := false
+	cs = connect(t, server, "", &mcp.ClientOptions{ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+		if !nested {
+			nested = true
+			callTool(t, cs, "confirm", map[string]any{}, nil)
+		}
+		return &mcp.ElicitResult{Action: "decline"}, nil
+	}})
+	callTool(t, cs, "confirm", map[string]any{}, nil)
+	got := r.named("mcp_elicitation_completed")
+	if len(got) != 2 {
+		t.Fatalf("elicitations = %s", mustJSON(got))
+	}
+	for i, e := range got {
+		if _, ok := e.Properties["requested_fields"]; ok {
+			t.Errorf("elicitation %d: requested_fields of calls waiting under one key: %s", i, mustJSON(e))
+		}
+	}
+}
+
 // A rewrap that turns capture off stops names of questions already sent.
 func TestRequestedFieldsNotSentOnceRewrappedWithoutCapture(t *testing.T) {
 	for _, version := range []string{"2025-06-18", ""} {
