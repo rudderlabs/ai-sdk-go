@@ -160,7 +160,7 @@ func TestMessageWithInlineSystemInstructions(t *testing.T) {
 		},
 	})
 	if err := run(t, func(ctx context.Context) error {
-		_, err := client.Messages.New(ctx, anthropic.MessageNewParams{}, body(t, payload), option.WithHeader("anthropic-version", "2026-10-21"))
+		_, err := client.Messages.New(ctx, anthropic.MessageNewParams{}, body(t, payload))
 		return err
 	}); err != nil {
 		t.Fatal(err)
