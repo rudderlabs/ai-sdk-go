@@ -282,8 +282,9 @@ func TestStreamableHTTPStateless2026(t *testing.T) {
 	if len(calls) != 2 || calls[1].Properties["call_index"] != 1 || calls[1].Properties["retry_count"] != 1 {
 		t.Errorf("calls = %v", mustJSON(calls))
 	}
-	if _, ok := calls[0].Properties["mcp_session_id"]; ok {
-		t.Error("stateless call with a session ID")
+	// No transport session: the identity derives an inactivity one, shared by both calls.
+	if id := calls[0].Properties["mcp_session_id"]; !mintedSessionRE.MatchString(str(id)) || calls[1].Properties["mcp_session_id"] != id || calls[0].Properties["mcp_session_id_source"] != "inactivity" {
+		t.Errorf("stateless session = %v", calls[0].Properties)
 	}
 }
 
