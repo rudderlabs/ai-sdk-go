@@ -199,20 +199,33 @@ func newServerState() *serverState {
 // servers is the process-wide state by server name.
 var servers = struct {
 	sync.Mutex
-	m *boundedMap[*serverState]
+	m                       *boundedMap[*serverState]
+	suppressInputNamesUntil atomic.Pointer[time.Time]
 }{m: newBoundedMap[*serverState](maxServers)}
 
 func stateFor(name string) *serverState {
-	var notices []func()
-	defer func() { deliverMapNotices(notices) }()
+	var notice func()
+	defer func() {
+		if notice != nil {
+			notice()
+		}
+	}()
 	servers.Lock()
 	defer servers.Unlock()
 	st, ok := servers.m.get(name)
 	if !ok {
 		st = newServerState()
 	}
-	notices = append(notices, servers.m.setSilent(name, st))
+	if notice = servers.m.setSilent(name, st); notice != nil {
+		until := time.Now().Add(pendingInputTTL)
+		servers.suppressInputNamesUntil.Store(&until)
+	}
 	return st
+}
+
+func serverInputNamesSuppressed(now time.Time) bool {
+	until := servers.suppressInputNamesUntil.Load()
+	return until != nil && now.Before(*until)
 }
 
 // weakMap maps objects to values without keeping the objects alive.
@@ -276,6 +289,7 @@ type reqCtx struct {
 	client            *mcpbridge.Client
 	initializeClient  *mcpbridge.Client
 	received          time.Time
+	captureAnswers    bool
 	sequence          uint64
 	http              bool
 	meta              map[string]any
@@ -320,13 +334,19 @@ func (w *wrapped) Begin(r mcpbridge.Request) mcpbridge.Call { return w.begin(r) 
 
 func (w *wrapped) begin(r mcpbridge.Request) *reqCtx {
 	received := time.Now()
+	opts := w.opts.Load()
+	var captureInputAnswers bool
+	if r.CaptureInputAnswers != nil {
+		captureInputAnswers = *r.CaptureInputAnswers
+	} else {
+		captureInputAnswers = opts.capture().Fallback
+	}
 	sequence := requestSequence.Add(1)
 	// Before any app callback (Identify, ClientInfo, ClientInfoFallback) can change _meta.
 	caller := r.CallerModel
 	if !r.CallerModelRead {
 		caller = callerModel(r.Meta)
 	}
-	opts := w.opts.Load()
 	tok, _ := r.Token.(*auth.TokenInfo)
 	id := opts.identity(r.Ctx, tok)
 	st := stateFor(opts.name)
@@ -421,7 +441,7 @@ func (w *wrapped) begin(r mcpbridge.Request) *reqCtx {
 	rc := &reqCtx{interaction: FromContext(r.Ctx),
 		w: w, st: st, opts: opts, base: base, who: who{id.UserID, id.AnonymousID}, identity: id,
 		client: seenClient, requestID: safeRequestID(r.RequestID), rawID: r.RequestID, responses: r.Responses, http: r.HTTP, meta: map[string]any{}, start: time.Now(),
-		initializeClient: initializeClient, received: received, sequence: sequence, registeredTools: r.RegisteredTools, registeredPrompts: r.RegisteredPrompts,
+		initializeClient: initializeClient, received: received, captureAnswers: captureInputAnswers, sequence: sequence, registeredTools: r.RegisteredTools, registeredPrompts: r.RegisteredPrompts,
 	}
 	rc.callerModel = caller
 	// A copy: the SDK may remove the protocol keys from _meta while it handles the request.
@@ -1302,7 +1322,7 @@ func wireInputParams(value any) (mcpbridge.ElicitParams, bool) {
 func (rc *reqCtx) inputRequired(keys []string, params map[string]mcpbridge.ElicitParams, requestState string, responses *mcpbridge.Responses) {
 	var notices []func()
 	defer func() { deliverMapNotices(notices) }()
-	capture := (params != nil || responses != nil) && rc.opts.capture().Fallback
+	capture := (params != nil || responses != nil) && rc.w.CaptureRequestedFields(rc)
 	var fields map[string]*pendingInputFields
 	var position map[string]any
 	if t := rc.tool; t != nil {
@@ -1330,7 +1350,7 @@ func (rc *reqCtx) inputRequired(keys []string, params map[string]mcpbridge.Elici
 			}
 		}
 		pending := pendingInput{start: now, requestID: rc.requestID, position: position}
-		if capture && !ambiguous && !now.Before(rc.st.suppressInputNamesUntil) {
+		if capture && !ambiguous && !now.Before(rc.st.suppressInputNamesUntil) && !serverInputNamesSuppressed(now) {
 			if fields == nil {
 				fields = make(map[string]*pendingInputFields)
 			}
@@ -1392,9 +1412,11 @@ func (rc *reqCtx) inputResponses(answers []mcpbridge.Answer, requestState string
 			e.duration = time.Since(pending.start)
 			e.hasDuration = true
 			e.requestID = pending.requestID
-			if fields := pending.requestedFields; fields != nil && rc.opts.capture().Fallback {
+			if fields := pending.requestedFields; fields != nil && rc.captureAnswers {
 				<-fields.ready
-				e.requestedFields = fields.names
+				if !serverInputNamesSuppressed(time.Now()) {
+					e.requestedFields = fields.names
+				}
 			}
 			if position == nil {
 				position = pending.position
@@ -1434,18 +1456,16 @@ func (w *wrapped) Elicited(call mcpbridge.Call, e mcpbridge.Elicitation) {
 
 // RequestedFields are p's requested_fields when content capture's default is on for call now.
 func (w *wrapped) RequestedFields(call mcpbridge.Call, p mcpbridge.ElicitParams) []string {
-	if !w.captureRequestedFields(call) {
+	if !w.CaptureRequestedFields(call) {
 		return nil
 	}
 	return requestedFields(p)
 }
 
-func (w *wrapped) captureRequestedFields(call mcpbridge.Call) bool {
+func (w *wrapped) CaptureRequestedFields(call mcpbridge.Call) bool {
 	opts := w.opts.Load()
-	if rc, _ := call.(*reqCtx); rc != nil && rc.w == w {
-		opts = rc.opts
-	}
-	return opts.capture().Fallback
+	rc, _ := call.(*reqCtx)
+	return opts.capture().Fallback && (rc == nil || rc.w != w || rc.opts == opts || rc.opts.capture().Fallback)
 }
 
 func (w *wrapped) elicitationCompleted(rc *reqCtx, e elicitation) {

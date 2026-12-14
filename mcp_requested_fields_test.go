@@ -360,6 +360,37 @@ func TestRequestedFieldsSuppressedAfterPendingEviction(t *testing.T) {
 	}
 }
 
+func TestRequestedFieldsSuppressedAfterServerEviction(t *testing.T) {
+	setupAI(t, WithLimits(Limits{MaxMapEntries: 1}))
+	server := confirmServer(t.Name(), 0)
+	r := wrap(t, server, Options{CaptureContent: true})
+	tracked, _ := instances.get(server)
+	original := servers.m
+	servers.m = newBoundedMap[*serverState](1)
+	t.Cleanup(func() {
+		servers.m = original
+		servers.suppressInputNamesUntil.Store(nil)
+	})
+	const requestState = "same-state"
+	call := func(answers []mcpbridge.Answer) *reqCtx {
+		rc := tracked.begin(mcpbridge.Request{Ctx: context.Background(), Connection: "same"})
+		rc.ToolCall("confirm", nil, false, answers, requestState)
+		return rc
+	}
+	ask := func(params mcpbridge.ElicitParams) {
+		call(nil).ToolDone(mcpbridge.Outcome{InputRequired: true, InputKeys: []string{"answer"}, RequestState: requestState,
+			InputParams: map[string]mcpbridge.ElicitParams{"answer": params}})
+	}
+	ask(mcpbridge.ElicitParams{Mode: "url"})
+	stateFor(t.Name() + "-other")
+	ask(mcpbridge.ElicitParams{RequestedSchema: map[string]any{"properties": map[string]any{"form_field": map[string]any{}}}})
+	call([]mcpbridge.Answer{{Key: "answer", Action: "decline"}})
+	props := r.props(t, "mcp_elicitation_completed")
+	if props["elicitation_action"] != "decline" || props["requested_fields"] != nil {
+		t.Fatalf("URL decline must not carry the later form's names: %v", props)
+	}
+}
+
 func TestRequestedFieldsSuppressedAfterSharedKeyEviction(t *testing.T) {
 	setupAI(t, WithLimits(Limits{MaxMapEntries: 1}))
 	server := confirmServer(t.Name(), 0)
@@ -440,6 +471,58 @@ func TestRequestedFieldsOmittedOnUnacceptedInputRequired(t *testing.T) {
 			props := r.props(t, "mcp_elicitation_completed")
 			if props["elicitation_action"] != "cancel" || props["request_id"] != "1" || props["requested_fields"] != nil {
 				t.Fatalf("unaccepted question lost correlation or exposed names: %v", props)
+			}
+		})
+	}
+}
+
+type captureChangingError func()
+
+func (change captureChangingError) Error() string {
+	change()
+	return context.Canceled.Error()
+}
+
+func (captureChangingError) Unwrap() error { return context.Canceled }
+
+func TestRequestedFieldsNeedCaptureAtAnswerArrival(t *testing.T) {
+	for _, protocol := range []string{protocol2026, legacyProtocol} {
+		t.Run(protocol, func(t *testing.T) {
+			setupAI(t, WithCaptureContent(true))
+			server := confirmServer(t.Name(), 0)
+			r := wrap(t, server, Options{})
+			tracked, _ := instances.get(server)
+			setCapture := func(on bool) {
+				if err := Configure(WithCaptureContent(on)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			action := "decline"
+			if protocol == protocol2026 {
+				observer := mcpbridge.NewResponses()
+				t.Cleanup(observer.Close)
+				first := tracked.begin(mcpbridge.Request{Ctx: context.Background(), Connection: "same", RequestID: int64(1), Responses: observer})
+				first.ToolCall("confirm", nil, false, nil, "")
+				first.ToolDone(mcpbridge.Outcome{InputRequired: true, InputKeys: []string{"answer"}})
+				setCapture(false)
+				retry := tracked.begin(mcpbridge.Request{Ctx: context.Background(), Connection: "same", ClientFor: func(_, _, _ string) (*mcpbridge.Client, string) {
+					setCapture(true)
+					observer.DeliverJSON([]byte(`{"jsonrpc":"2.0","id":1,"result":{"inputRequests":{"answer":{"method":"elicitation/create","params":{"requestedSchema":{"properties":{"form_field":{}}}}}}}}`))
+					return nil, ""
+				}})
+				retry.ToolCall("confirm", nil, false, []mcpbridge.Answer{{Key: "answer", Action: action}}, "")
+			} else {
+				action = "cancel"
+				schema := map[string]any{"properties": map[string]any{"form_field": map[string]any{}}}
+				send := tracked.sending(func(context.Context, string, mcp.Request) (mcp.Result, error) {
+					setCapture(false)
+					return nil, captureChangingError(func() { setCapture(true) })
+				})
+				_, _ = send(context.Background(), "elicitation/create", &mcp.ServerRequest[*mcp.ElicitParams]{Params: &mcp.ElicitParams{RequestedSchema: schema}})
+			}
+			props := r.props(t, "mcp_elicitation_completed")
+			if props["elicitation_action"] != action || props["requested_fields"] != nil {
+				t.Fatalf("capture was off at answer arrival: %v", props)
 			}
 		})
 	}

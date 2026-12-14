@@ -222,6 +222,7 @@ func (w *wrapped) before(ctx context.Context, method string, req mcp.Request) *h
 	meta := metaOf(params)
 	r := mcpbridge.Request{Ctx: ctx, Meta: meta, CallerModelRead: true, RequestID: requestIDOf(ctx)}
 	if method == "tools/call" { // read now: listing the registered tools below can run app schema marshalers
+		r.CaptureInputAnswers = Ptr(w.CaptureRequestedFields(nil))
 		r.CallerModel = callerModel(meta)
 	}
 	// Read per request: names come from the registry as it is now, never from earlier lists.
@@ -527,7 +528,7 @@ func (w *wrapped) sending(next mcp.MethodHandler) mcp.MethodHandler {
 		p, _ := req.GetParams().(*mcp.ElicitParams)
 		params := elicitParams(p)
 		var observed *mcpbridge.ElicitationWrite
-		capture := w.captureRequestedFields(call)
+		capture := w.CaptureRequestedFields(call)
 		if form, ok := req.(*mcp.ServerRequest[mcp.Params]); ok && p != nil && params.Mode == "form" && p.RequestedSchema != nil {
 			if info, _ := sessions.get(form.Session); info.responses != nil {
 				observed = &mcpbridge.ElicitationWrite{Responses: info.responses, Schema: p.RequestedSchema}
@@ -548,10 +549,14 @@ func (w *wrapped) sending(next mcp.MethodHandler) mcp.MethodHandler {
 		}
 		start := time.Now()
 		res, err := next(ctx, method, req)
+		capture = capture && w.CaptureRequestedFields(call)
 		safely(func() {
 			if observed != nil {
 				fields = observed.Finish()
 			} else if err != nil && strings.HasPrefix(err.Error(), `calling "elicitation/create": marshaling call parameters:`) {
+				fields = nil
+			}
+			if !capture {
 				fields = nil
 			}
 			e := mcpbridge.Elicitation{Duration: time.Since(start), HasDuration: true, Action: "cancel", RequestedFields: fields}

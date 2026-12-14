@@ -449,6 +449,10 @@ func (t *tracked) before(ctx context.Context, id any, method string, message any
 	sequence := t.sequence.Add(1)
 	// Read before the copy below: marshaling runs app MarshalJSON methods in _meta.
 	var caller map[string]any
+	var captureInputAnswers *bool
+	if method == "tools/call" {
+		captureInputAnswers = rudderstackai.Ptr(t.srv.CaptureRequestedFields(nil))
+	}
 	if call, ok := message.(*mcp.CallToolRequest); ok && call.Params.Meta != nil {
 		caller = mcpbridge.CallerModel(call.Params.Meta.AdditionalFields)
 	}
@@ -465,7 +469,7 @@ func (t *tracked) before(ctx context.Context, id any, method string, message any
 	if method == "tools/call" {
 		identityCtx = mcpbridge.WithToolCall(ctx, env.Params.Name, env.Params.Arguments)
 	}
-	r := mcpbridge.Request{Ctx: identityCtx, Meta: env.Params.Meta, CallerModel: caller, CallerModelRead: true, RequestID: id, HTTP: len(header) > 0, UserAgent: header.Get("User-Agent"), Responses: mcpbridge.ResponsesFrom(ctx)}
+	r := mcpbridge.Request{Ctx: identityCtx, Meta: env.Params.Meta, CallerModel: caller, CallerModelRead: true, CaptureInputAnswers: captureInputAnswers, RequestID: id, HTTP: len(header) > 0, UserAgent: header.Get("User-Agent"), Responses: mcpbridge.ResponsesFrom(ctx)}
 	session := server.ClientSessionFromContext(ctx)
 	// Read per request: names come from the registry as it is now, never from earlier lists.
 	if (method == "tools/call" || method == "tools/list") && t.tools != nil {
@@ -872,18 +876,23 @@ func inputRequired(result *mcp.CallToolResult, outcome *mcpbridge.Outcome) {
 // input_required result for a pre-2026-07-28 client) are not seen.
 func RequestElicitation(ctx context.Context, s *server.MCPServer, request mcp.ElicitationRequest) (*mcp.ElicitationResult, error) {
 	c, _ := ctx.Value(callKey{}).(mcpbridge.Call)
+	var t *tracked
 	var fields []string
 	safely(func() {
-		if t := lookup(s); t != nil {
+		if t = lookup(s); t != nil {
 			fields = t.srv.RequestedFields(c, mcpbridge.ElicitParams{Mode: request.Params.Mode, RequestedSchema: request.Params.RequestedSchema})
 		}
 	})
 	start := time.Now()
 	res, err := s.RequestElicitation(ctx, request)
 	safely(func() {
-		t := lookup(s)
+		if len(fields) > 0 && !t.srv.CaptureRequestedFields(c) {
+			fields = nil
+		}
 		if t == nil {
-			return
+			if t = lookup(s); t == nil {
+				return
+			}
 		}
 		e := mcpbridge.Elicitation{Action: "cancel", Duration: time.Since(start), HasDuration: true, RequestedFields: fields}
 		switch {

@@ -64,6 +64,8 @@ type Request struct {
 	// did. Otherwise Begin reads Meta first.
 	CallerModel     map[string]any
 	CallerModelRead bool
+	// CaptureInputAnswers is the capture policy at tools/call arrival, before app code runs.
+	CaptureInputAnswers *bool
 	// Responses observes the final responses written for this request's connection or HTTP
 	// request; nil when the application did not opt in, and error_message stays out.
 	Responses *Responses
@@ -149,6 +151,7 @@ type Server interface {
 	RememberTemplates(templates []string)
 	// Elicited records an elicitation outside a tracked call (call is nil) or within one.
 	Elicited(call Call, e Elicitation)
+	CaptureRequestedFields(call Call) bool
 	// RequestedFields are an elicitation's requested_fields, nil unless content capture's
 	// default is on now. Read them when the question is sent.
 	RequestedFields(call Call, p ElicitParams) []string
