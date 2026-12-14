@@ -65,7 +65,7 @@ func TestMCPDerivedSessionSharedFixture(t *testing.T) {
 				}
 				id := Identity{
 					stateUserID: orEmpty(s.UserID), stateAnonymousID: orEmpty(s.AnonymousID),
-					stateAccountID: orEmpty(s.AccountID), OAuthClientID: orEmpty(s.OAuthClientID),
+					stateAccountID: orEmpty(s.AccountID), OAuthClientID: orEmpty(s.OAuthClientID), stateOAuthClientID: orEmpty(s.OAuthClientID),
 				}
 				got, source := st.sessionID(orEmpty(s.Issued), orEmpty(s.Header), orEmpty(s.ClientName), s.Meta, id, epoch.Add(time.Duration(s.AtMs)*time.Millisecond))
 				if source != orEmpty(s.ExpectedSource) {
@@ -227,11 +227,18 @@ func TestMCPDerivedSessionNoIdentityNoSession(t *testing.T) {
 // input, so the elicitation keeps its request_id and duration_ms.
 func TestMCPDerivedSessionRollsBetweenInputLegs(t *testing.T) {
 	server := confirmServer("derived-roll", 0)
+	server.AddTool(&mcp.Tool{Name: "plain", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+	})
 	r := wrap(t, server, Options{Identify: derivedIdentity})
 	ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true}))
 	defer ts.Close()
 	call := func(id int, params map[string]any) {
-		params["name"], params["arguments"] = "confirm", map[string]any{}
+		name := "confirm"
+		if n, ok := params["name"].(string); ok {
+			name = n
+		}
+		params["name"], params["arguments"] = name, map[string]any{}
 		params["_meta"] = map[string]any{
 			"io.modelcontextprotocol/clientInfo":         map[string]any{"name": "claude-code", "version": "1"},
 			"io.modelcontextprotocol/protocolVersion":    "2026-07-28",
@@ -243,7 +250,7 @@ func TestMCPDerivedSessionRollsBetweenInputLegs(t *testing.T) {
 		req.Header.Set("Accept", "application/json, text/event-stream")
 		req.Header.Set("Mcp-Protocol-Version", "2026-07-28")
 		req.Header.Set("Mcp-Method", "tools/call")
-		req.Header.Set("Mcp-Name", "confirm")
+		req.Header.Set("Mcp-Name", name)
 		res, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -262,7 +269,20 @@ func TestMCPDerivedSessionRollsBetweenInputLegs(t *testing.T) {
 		return false
 	})
 	st.Unlock()
-	call(2, map[string]any{"requestState": "state-1", "inputResponses": map[string]any{"ok": map[string]any{"action": "accept", "content": map[string]any{}}}})
+	answer := map[string]any{"requestState": "state-1", "inputResponses": map[string]any{"ok": map[string]any{"action": "accept", "content": map[string]any{}}}}
+	call(2, answer)
+	call(3, map[string]any{"name": "plain"})
+	calls := r.named("mcp_tool_called")
+	if len(calls) != 2 {
+		t.Fatalf("events = %v", r.names())
+	}
+	// The late answer takes the next position of the new session, without counting as a retry.
+	if _, ok := calls[0].Properties["retry_count"]; ok || calls[0].Properties["call_index"] != 0 {
+		t.Errorf("answer: call_index = %v retry_count = %v", calls[0].Properties["call_index"], calls[0].Properties["retry_count"])
+	}
+	if calls[1].Properties["call_index"] != 1 || calls[1].Properties["retry_count"] != 0 || calls[1].Properties["mcp_session_id"] != calls[0].Properties["mcp_session_id"] {
+		t.Errorf("next call: %v", calls[1].Properties)
+	}
 	done := r.named("mcp_elicitation_completed")
 	if len(done) != 1 {
 		t.Fatalf("events = %v", r.names())
@@ -271,5 +291,28 @@ func TestMCPDerivedSessionRollsBetweenInputLegs(t *testing.T) {
 		if _, ok := done[0].Properties[k]; !ok {
 			t.Errorf("elicitation lost %s: %v", k, done[0].Properties)
 		}
+	}
+}
+
+func TestMCPDerivedSessionBlankAndOAuthKeys(t *testing.T) {
+	st := newServerState()
+	now := time.Unix(1_700_000_000, 0)
+	session := func(id Identity) string {
+		got, _ := st.sessionID("", "", "claude-code", nil, id, now)
+		return got
+	}
+	blankUser := func(anon string) Identity { return Identity{stateUserID: " \u00a0", stateAnonymousID: anon} }
+	a, b := session(blankUser("anon-a")), session(blankUser("anon-b"))
+	if a == "" || a == b {
+		t.Errorf("blank user shares a session: %q %q", a, b)
+	}
+	if got := session(Identity{stateUserID: " "}); got != "" {
+		t.Errorf("blank user alone minted %q", got)
+	}
+	long := strings.Repeat("c", 256)
+	x := session(Identity{stateOAuthClientID: long + "x", OAuthClientID: long})
+	y := session(Identity{stateOAuthClientID: long + "y", OAuthClientID: long})
+	if x == "" || x == y {
+		t.Errorf("OAuth IDs differing at character 257 share a session: %q %q", x, y)
 	}
 }

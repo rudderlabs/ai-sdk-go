@@ -173,10 +173,21 @@ func (st *serverState) sessionID(issued, header, clientName string, meta map[str
 	if sessionID := conversationSessionID(clientName, meta); sessionID != "" {
 		return sessionID, "client_conversation"
 	}
-	if id.stateUserID == "" && id.stateAnonymousID == "" && id.OAuthClientID == "" {
+	// A blank value is absent; a present one keys raw and uncapped.
+	user, anonymous, oauthClient := id.stateUserID, id.stateAnonymousID, id.stateOAuthClientID
+	if blank(user) {
+		user = ""
+	}
+	if blank(anonymous) {
+		anonymous = ""
+	}
+	if blank(oauthClient) {
+		oauthClient = ""
+	}
+	if user == "" && anonymous == "" && oauthClient == "" {
 		return "", ""
 	}
-	key := callerStateKey(id.stateAccountID, id.stateUserID, id.stateAnonymousID, clientName, id.OAuthClientID)
+	key := callerStateKey(id.stateAccountID, user, anonymous, clientName, oauthClient)
 	return st.inactivitySessionID(key, now), "inactivity"
 }
 
@@ -218,6 +229,8 @@ type pendingInput struct {
 	// position is the input_required leg's call_index and ms_since_previous_call, which the
 	// retry that completes the call takes over: the leg sends no event, so it leaves no gap.
 	position map[string]any
+	// scope is the counter scope the leg counted in; position is reused only in the same one.
+	scope string
 	// requestedFields are kept instead of the schema, so the retry sends them.
 	requestedFields *pendingInputFields
 }
@@ -1418,7 +1431,7 @@ func (rc *reqCtx) inputRequired(keys []string, writtenParams map[string]mcpbridg
 				rc.st.suppressInputNamesUntil = now.Add(pendingInputTTL)
 			}
 		}
-		pending := pendingInput{start: now, requestID: rc.requestID, position: position}
+		pending := pendingInput{start: now, requestID: rc.requestID, position: position, scope: rc.scope}
 		if capture && !ambiguous && !now.Before(rc.st.suppressInputNamesUntil) && !serverInputNamesSuppressed(now) {
 			if fields == nil {
 				fields = make(map[string]*pendingInputFields)
@@ -1488,7 +1501,7 @@ func (rc *reqCtx) inputResponses(answers []mcpbridge.Answer, requestState string
 				}
 				rc.st.Unlock()
 			}
-			if position == nil {
+			if position == nil && pending.scope == rc.scope {
 				position = pending.position
 			}
 		}
