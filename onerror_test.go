@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -181,6 +182,37 @@ func TestPanickingMarshalJSONNeverReachesTheClient(t *testing.T) {
 	}
 	if got := seen.all(); len(got) != 1 || got[0] != (ErrorInfo{Kind: KindUserCallback, Where: "MarshalJSON"}) {
 		t.Fatalf("hook saw %+v", got)
+	}
+}
+
+// An unencodable value in action_details drops its key; the other details are sent.
+func TestUnencodableActionDetailDropsOnlyItsKey(t *testing.T) {
+	seen := &seenErrors{}
+	r := setupAI(t, WithOnError(seen.hook))
+	TrackAction(context.Background(), TrackActionOptions{UserID: "u", InteractionID: "i", ConversationID: "c", ActionType: ActionCopiedResponse,
+		ActionDetails: map[string]any{"keep": "x", "nan": math.NaN(), "bad": explodingJSON{}}})
+	details, _ := r.props(t, "ai_user_action")["action_details"].(map[string]any)
+	if len(details) != 1 || details["keep"] != "x" {
+		t.Fatalf("action_details = %v", details)
+	}
+	seen.wait(t, 1)
+	if got := seen.all(); got[0] != (ErrorInfo{Kind: KindUserCallback, Where: "MarshalJSON"}) {
+		t.Fatalf("hook saw %+v", got)
+	}
+}
+
+// An action the client or sampling drops runs no detail serializer, as before.
+func TestDroppedActionRunsNoDetailSerializer(t *testing.T) {
+	for name, opt := range map[string]ConfigOption{"sampled out": WithSampleRates(map[string]float64{"ai_user_action": 0}), "no client": WithAnalytics(nil)} {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			setupAI(t, opt)
+			TrackAction(context.Background(), TrackActionOptions{UserID: "u", InteractionID: "i", ConversationID: "c", ActionType: ActionCopiedResponse,
+				ActionDetails: map[string]any{"keep": appValueHappySerializer{&calls}, "nan": math.NaN()}})
+			if calls != 0 {
+				t.Fatalf("serializer calls = %d", calls)
+			}
+		})
 	}
 }
 

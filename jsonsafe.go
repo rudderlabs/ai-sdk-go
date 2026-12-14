@@ -32,6 +32,22 @@ func jsonSafeMap(m map[string]any) map[string]any {
 	return out
 }
 
+// jsonSafeProperties is jsonSafeMap with ai_user_action's action_details checked per key, so
+// one unencodable detail does not take the others with it.
+func jsonSafeProperties(event string, p map[string]any) map[string]any {
+	details, ok := p["action_details"].(map[string]any)
+	if event != "ai_user_action" || !ok {
+		return jsonSafeMap(p)
+	}
+	rest := maps.Clone(p)
+	delete(rest, "action_details")
+	out := jsonSafeMap(rest)
+	if details = jsonSafeMap(details); len(details) > 0 {
+		out["action_details"] = details
+	}
+	return out
+}
+
 var errUnencodable = errors.New("rudderstackai: a value could not be encoded as JSON; it was dropped")
 
 func jsonSafe(v any) (any, bool) {
