@@ -210,13 +210,23 @@ func wrap(t *testing.T, s *server.MCPServer, opts Options) *recorder {
 // connectStdio serves s over the stdio protocol on pipes and connects a real go-sdk client.
 func connectStdio(t *testing.T, s *server.MCPServer, protocol string, opts *sdk.ClientOptions) *sdk.ClientSession {
 	t.Helper()
+	return connectStdioWithObserver(t, s, protocol, opts, false)
+}
+
+func connectStdioWithObserver(t *testing.T, s *server.MCPServer, protocol string, opts *sdk.ClientOptions, observe bool) *sdk.ClientSession {
+	t.Helper()
 	serverIn, clientOut := io.Pipe()
 	clientIn, serverOut := io.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
+	var in io.Reader = serverIn
+	var out io.Writer = serverOut
+	if observe {
+		ctx, in, out = ObserveStdio(ctx, in, out)
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = server.NewStdioServer(s).Listen(ctx, serverIn, serverOut)
+		_ = server.NewStdioServer(s).Listen(ctx, in, out)
 	}()
 	cs, err := sdk.NewClient(testClient, opts).Connect(context.Background(),
 		&sdk.IOTransport{Reader: clientIn, Writer: clientOut}, &sdk.ClientSessionOptions{ProtocolVersion: protocol})

@@ -118,6 +118,8 @@ type Outcome struct {
 	InputKeys     []string
 	InputParams   map[string]ElicitParams
 	RequestState  string
+	// WireInputKeys keeps adapters that correlated from the wire using the written keys and state.
+	WireInputKeys bool
 }
 
 // ElicitParams are the parts of an elicitation's params that requested_fields reads.

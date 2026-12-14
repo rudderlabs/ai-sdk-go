@@ -5,11 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -548,14 +551,68 @@ func TestRequestElicitationRequestedFields(t *testing.T) {
 			}
 			for i, e := range got {
 				fields, present := e.Properties["requested_fields"]
-				if present != (tc.want != nil) || (present && !slices.Equal(fields.([]string), tc.want)) {
-					t.Errorf("elicitation %d: requested_fields = %v, want %q", i, fields, tc.want)
+				want := tc.want
+				if i == 1 {
+					want = nil
+				}
+				if present != (want != nil) || (present && !slices.Equal(fields.([]string), want)) {
+					t.Errorf("elicitation %d: requested_fields = %v, want %q", i, fields, want)
 				}
 			}
 			if strings.Contains(mustJSON(r.all()), "secret") {
 				t.Error("question leaked")
 			}
 		})
+	}
+}
+
+type countingElicitationSchema struct{ calls atomic.Int32 }
+
+func (schema *countingElicitationSchema) MarshalJSON() ([]byte, error) {
+	return fmt.Appendf(nil, `{"type":"object","properties":{"field%d":{"type":"string"}}}`, schema.calls.Add(1)), nil
+}
+
+func TestRequestElicitationDoesNotEncodeOpaqueSchemaForAnalytics(t *testing.T) {
+	s := server.NewMCPServer(t.Name(), "1", server.WithToolCapabilities(true), server.WithElicitation())
+	schema := &countingElicitationSchema{}
+	s.AddTool(mcp.NewTool("ask"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		_, err := RequestElicitation(ctx, s, mcp.ElicitationRequest{Params: mcp.ElicitationParams{Message: "Question?", RequestedSchema: schema}})
+		return mcp.NewToolResultText("asked"), err
+	})
+	r := wrap(t, s, Options{CaptureContent: true})
+	cs := connectStdio(t, s, "2025-06-18", &sdk.ClientOptions{ElicitationHandler: func(_ context.Context, req *sdk.ElicitRequest) (*sdk.ElicitResult, error) {
+		if props := req.Params.RequestedSchema.(map[string]any)["properties"].(map[string]any); len(props) != 1 || props["field1"] == nil {
+			t.Errorf("client saw %v, want field1", props)
+		}
+		return &sdk.ElicitResult{Action: "decline"}, nil
+	}})
+	callTool(t, cs, "ask", map[string]any{}, nil)
+	if got := schema.calls.Load(); got != 1 {
+		t.Errorf("MarshalJSON called %d times, want one", got)
+	}
+	if props := r.props(t, "mcp_elicitation_completed"); props["requested_fields"] != nil {
+		t.Errorf("opaque schema without correlated wire observation: %v", props)
+	}
+}
+
+type failedElicitationSession struct{ server.ClientSession }
+
+func (failedElicitationSession) RequestElicitation(context.Context, mcp.ElicitationRequest) (*mcp.ElicitationResult, error) {
+	return nil, fmt.Errorf("failed to write elicitation request: %w", io.ErrClosedPipe)
+}
+
+func TestRequestElicitationOmitsNamesOnWriteFailure(t *testing.T) {
+	s := server.NewMCPServer(t.Name(), "1", server.WithToolCapabilities(true))
+	s.AddTool(mcp.NewTool("ask"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		_, _ = RequestElicitation(s.WithContext(ctx, failedElicitationSession{}), s, mcp.ElicitationRequest{Params: mcp.ElicitationParams{
+			Message: "Question?", RequestedSchema: map[string]any{"properties": map[string]any{"field1": map[string]any{}}},
+		}})
+		return mcp.NewToolResultText("asked"), nil
+	})
+	r := wrap(t, s, Options{CaptureContent: true})
+	s.HandleMessage(context.Background(), []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ask","arguments":{}}}`))
+	if props := r.props(t, "mcp_elicitation_completed"); props["elicitation_action"] != "cancel" || props["requested_fields"] != nil {
+		t.Errorf("failed write: %v", props)
 	}
 }
 

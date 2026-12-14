@@ -684,6 +684,9 @@ func (t *tracked) succeeded(ctx context.Context, c *call, result any) {
 			return
 		}
 		o := mcpbridge.Outcome{Result: result, ContextCancelled: errors.Is(ctx.Err(), context.Canceled)}
+		if r, ok := result.(*mcp.CallToolResult); ok && r != nil {
+			inputRequired(r, &o)
+		}
 		if r, ok := result.(*mcp.CallToolResult); ok && r != nil && r.IsError && o.ContextCancelled {
 			o.Cancelled = true
 		}
@@ -840,6 +843,29 @@ func (t *tracked) toolsList(c *call, r *mcp.ListToolsResult) {
 	r.Tools = tools
 }
 
+func inputRequired(result *mcp.CallToolResult, outcome *mcpbridge.Outcome) {
+	// These fields exist only on mcp-go v1; reading them avoids encoding the app's schema.
+	value := reflect.ValueOf(result).Elem()
+	requests := value.FieldByName("InputRequests")
+	if requests.Kind() != reflect.Map || requests.Len() == 0 {
+		return
+	}
+	outcome.InputRequired, outcome.WireInputKeys = true, true
+	outcome.RequestState = value.FieldByName("RequestState").String()
+	outcome.InputParams = make(map[string]mcpbridge.ElicitParams)
+	for entries := requests.MapRange(); entries.Next(); {
+		request := entries.Value()
+		if request.FieldByName("Method").String() != "elicitation/create" {
+			continue
+		}
+		key := entries.Key().String()
+		outcome.InputKeys = append(outcome.InputKeys, key)
+		if params, ok := request.FieldByName("Elicitation").Interface().(*mcp.ElicitationParams); ok && params != nil {
+			outcome.InputParams[key] = mcpbridge.ElicitParams{Mode: params.Mode, RequestedSchema: params.RequestedSchema}
+		}
+	}
+}
+
 // RequestElicitation calls s.RequestElicitation and records the outcome as
 // mcp_elicitation_completed: the client's action, or cancel with an error_type. Call it from a
 // tool handler, with the handler's context. Elicitations mcp-go sends itself (answering an
@@ -863,8 +889,13 @@ func RequestElicitation(ctx context.Context, s *server.MCPServer, request mcp.El
 		switch {
 		case errors.Is(err, server.ErrElicitationNotSupported), errors.Is(err, server.ErrNoActiveSession):
 			e.ErrorType, e.HasDuration = "invalid_request", false
+			e.RequestedFields = nil
 		case err != nil:
 			e.ErrorType = errorType(context.Background(), err)
+			if request.Params.Validate() != nil || strings.HasPrefix(err.Error(), "failed to write elicitation request:") ||
+				strings.HasPrefix(err.Error(), "failed to marshal elicitation request:") || strings.HasPrefix(err.Error(), "elicitation request queue is full") {
+				e.RequestedFields = nil
+			}
 		case res != nil && validAction(string(res.Action)):
 			e.Action = string(res.Action)
 		default:

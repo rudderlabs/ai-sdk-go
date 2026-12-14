@@ -30,6 +30,7 @@ type sessionInfo struct {
 	version    string
 	connection string
 	client     *mcpbridge.Client
+	responses  *mcpbridge.Responses
 	sequence   uint64
 	callers    *boundedMap[sessionInfo]
 	// seen and issued record, at the session's first request, whether the transport assigned
@@ -246,6 +247,7 @@ func (w *wrapped) before(ctx context.Context, method string, req mcp.Request) *h
 		info = sessions.update(ss, func(i sessionInfo, _ bool) sessionInfo {
 			if !i.seen {
 				i.seen, i.issued = true, ss.ID() != "" && header != ss.ID()
+				i.responses = r.Responses
 			}
 			return i
 		})
@@ -522,14 +524,36 @@ func (w *wrapped) sending(next mcp.MethodHandler) mcp.MethodHandler {
 		if rc := fromContext(ctx); rc != nil {
 			call = rc
 		}
+		p, _ := req.GetParams().(*mcp.ElicitParams)
+		params := elicitParams(p)
+		var observed *mcpbridge.ElicitationWrite
+		capture := w.captureRequestedFields(call)
+		if form, ok := req.(*mcp.ServerRequest[mcp.Params]); ok && p != nil && params.Mode == "form" && p.RequestedSchema != nil {
+			if info, _ := sessions.get(form.Session); info.responses != nil {
+				observed = &mcpbridge.ElicitationWrite{Responses: info.responses, Schema: p.RequestedSchema}
+				if capture {
+					observed.Names = func(raw json.RawMessage) []string {
+						return requestedFields(mcpbridge.ElicitParams{RequestedSchema: raw})
+					}
+				}
+				copyParams, copyRequest := *p, *form
+				copyParams.RequestedSchema, copyRequest.Params = observed, &copyParams
+				req = &copyRequest
+				defer observed.Finish()
+			}
+		}
 		var fields []string
-		safely(func() {
-			p, _ := req.GetParams().(*mcp.ElicitParams)
-			fields = w.RequestedFields(call, elicitParams(p))
-		})
+		if observed == nil && capture {
+			safely(func() { fields = requestedFields(params) })
+		}
 		start := time.Now()
 		res, err := next(ctx, method, req)
 		safely(func() {
+			if observed != nil {
+				fields = observed.Finish()
+			} else if err != nil && strings.HasPrefix(err.Error(), `calling "elicitation/create": marshaling call parameters:`) {
+				fields = nil
+			}
 			e := mcpbridge.Elicitation{Duration: time.Since(start), HasDuration: true, Action: "cancel", RequestedFields: fields}
 			r, _ := res.(*mcp.ElicitResult)
 			switch {
@@ -556,8 +580,7 @@ func Elicit(ctx context.Context, session *mcp.ServerSession, params *mcp.ElicitP
 	if err != nil && !sent.Load() {
 		safely(func() {
 			if rc := fromContext(ctx); rc != nil {
-				rc.w.Elicited(rc, mcpbridge.Elicitation{Action: "cancel", ErrorType: "invalid_request",
-					RequestedFields: rc.w.RequestedFields(rc, elicitParams(params))})
+				rc.w.Elicited(rc, mcpbridge.Elicitation{Action: "cancel", ErrorType: "invalid_request"})
 			}
 		})
 	}

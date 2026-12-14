@@ -3,7 +3,9 @@ package mcpbridge
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -20,6 +22,7 @@ var ResponseTimeout = 10 * time.Second
 type Responses struct {
 	mu      sync.Mutex
 	waiting map[string]*waiter
+	forms   map[[sha256.Size]byte][]*ElicitationWrite
 	closed  bool
 	stop    func() bool // stops the CloseWhenDone callback
 }
@@ -104,7 +107,58 @@ func (r *Responses) pop(id any) *waiter {
 func (r *Responses) Waiting() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.waiting) > 0
+	return len(r.waiting) > 0 || len(r.forms) > 0
+}
+
+// ElicitationWrite matches the actual encoding of an outgoing form without altering its bytes.
+type ElicitationWrite struct {
+	Responses *Responses
+	Schema    any
+	Names     func(json.RawMessage) []string
+	key       [sha256.Size]byte
+	accepted  []string
+	watching  bool
+}
+
+func (w *ElicitationWrite) MarshalJSON() ([]byte, error) {
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(w.Schema); err != nil {
+		return nil, err
+	}
+	raw := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	r := w.Responses
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.closed && !w.watching && len(raw) <= MaxObserved {
+		if r.forms == nil {
+			r.forms = make(map[[sha256.Size]byte][]*ElicitationWrite)
+		}
+		w.key, w.watching = sha256.Sum256(raw), true
+		r.forms[w.key] = append(r.forms[w.key], w)
+	}
+	return raw, nil
+}
+
+// Finish takes the accepted names, if the write could be attributed to this call.
+func (w *ElicitationWrite) Finish() []string {
+	r := w.Responses
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if w.watching {
+		w.watching = false
+		forms := r.forms[w.key]
+		if index := slices.Index(forms, w); index >= 0 {
+			forms = slices.Delete(forms, index, index+1)
+		}
+		if len(forms) == 0 {
+			delete(r.forms, w.key)
+		} else {
+			r.forms[w.key] = forms
+		}
+	}
+	return w.accepted
 }
 
 // Deliver hands a decoded message to the request awaiting its id. Only responses (an id with a
@@ -181,8 +235,48 @@ func decodeMessage(data []byte) map[string]any {
 
 // DeliverJSON decodes one message or a batch and delivers each response in it.
 func (r *Responses) DeliverJSON(data []byte) {
+	r.deliverElicitation(data)
 	for _, msg := range decode(data) {
 		r.Deliver(msg)
+	}
+}
+
+func (r *Responses) deliverElicitation(data []byte) {
+	r.mu.Lock()
+	waiting := len(r.forms) > 0
+	r.mu.Unlock()
+	if !waiting {
+		return
+	}
+	var request struct {
+		Method string `json:"method"`
+		Params struct {
+			Mode   string          `json:"mode"`
+			Schema json.RawMessage `json:"requestedSchema"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(data, &request) != nil || request.Method != "elicitation/create" || request.Params.Mode != "form" {
+		return
+	}
+	key := sha256.Sum256(request.Params.Schema)
+	r.mu.Lock()
+	forms := r.forms[key]
+	// An identical concurrent form can't prove which write was accepted.
+	if len(forms) != 1 {
+		r.mu.Unlock()
+		return
+	}
+	form := forms[0]
+	form.watching = false
+	delete(r.forms, key)
+	r.mu.Unlock()
+	if form.Names != nil {
+		guard(func() {
+			names := form.Names(request.Params.Schema)
+			r.mu.Lock()
+			form.accepted = names
+			r.mu.Unlock()
+		})
 	}
 }
 
@@ -206,6 +300,7 @@ func (r *Responses) Close() {
 	r.closed = true
 	waiting := r.waiting
 	r.waiting = map[string]*waiter{}
+	r.forms = nil
 	stop := r.stop
 	r.mu.Unlock()
 	if stop != nil {
