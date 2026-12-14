@@ -174,10 +174,10 @@ func asciiLower(s string) string {
 	}, s)
 }
 
-// capID trims and caps an ID or name read off the wire or from Identify.
 // blank reports an identity value that is empty or only Unicode White_Space.
 func blank(s string) bool { return strings.TrimSpace(s) == "" }
 
+// capID trims and caps an ID or name read off the wire or from Identify.
 func capID(s string) string { return capText(strings.TrimSpace(s), maxMetaLength) }
 
 // capLabel trims and caps a short label, such as a protocol version or a delivery mode.
