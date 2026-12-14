@@ -32,6 +32,10 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read # actions/checkout
+    env:
+      # Bump both together, from the release's osv-scanner_SHA256SUMS.
+      OSV_SCANNER_VERSION: 2.7.1
+      OSV_SCANNER_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
@@ -53,6 +57,19 @@ jobs:
       # Reads .gitleaks.toml from the repo root; --redact keeps any match out of the log.
       - name: Scan for secrets
         run: '"${RUNNER_TEMP}/gitleaks" dir --redact --no-banner .'
+
+      - name: Install osv-scanner
+        run: |
+          dir="$RUNNER_TEMP/osv-scanner"
+          mkdir -p "$dir"
+          curl --fail --show-error --silent --location --output "$dir/osv-scanner" \
+            "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  $dir/osv-scanner" | sha256sum --check
+          chmod +x "$dir/osv-scanner"
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: Audit every lockfile
+        run: python3 .github/scripts/check_osv.py
 
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
