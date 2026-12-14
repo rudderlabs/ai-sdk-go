@@ -81,9 +81,16 @@ func TestInputRequired2026RequestedFields(t *testing.T) {
 				}).ToolResult(), nil
 			})
 			r := wrap(t, s, tc.opts)
-			cs := connectHTTP(t, s, "", &sdk.ClientOptions{ElicitationHandler: func(context.Context, *sdk.ElicitRequest) (*sdk.ElicitResult, error) {
+			ts := httptest.NewServer(ObserveHTTP(server.NewStreamableHTTPServer(s)))
+			t.Cleanup(ts.Close)
+			client := sdk.NewClient(testClient, &sdk.ClientOptions{ElicitationHandler: func(context.Context, *sdk.ElicitRequest) (*sdk.ElicitResult, error) {
 				return &sdk.ElicitResult{Action: "decline", Content: map[string]any{}}, nil
 			}})
+			cs, err := client.Connect(context.Background(), &sdk.StreamableClientTransport{Endpoint: ts.URL, DisableStandaloneSSE: true}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = cs.Close() })
 			callTool(t, cs, "confirm", map[string]any{}, nil)
 			fields, present := r.props(t, "mcp_elicitation_completed")["requested_fields"]
 			if present != (tc.want != nil) || (present && !slices.Equal(fields.([]string), tc.want)) {

@@ -115,10 +115,9 @@ type Outcome struct {
 	// ContextCancelled preserves the base cancellation check after decoding the result.
 	ContextCancelled bool
 	// InputRequired reports a 2026-07-28 input_required result; InputKeys are its elicitation
-	// keys, InputParams their params by key.
+	// keys.
 	InputRequired bool
 	InputKeys     []string
-	InputParams   map[string]ElicitParams
 	RequestState  string
 	// WireInputKeys keeps adapters that correlated from the wire using the written keys and state.
 	WireInputKeys bool

@@ -856,17 +856,12 @@ func inputRequired(result *mcp.CallToolResult, outcome *mcpbridge.Outcome) {
 	}
 	outcome.InputRequired, outcome.WireInputKeys = true, true
 	outcome.RequestState = value.FieldByName("RequestState").String()
-	outcome.InputParams = make(map[string]mcpbridge.ElicitParams)
 	for entries := requests.MapRange(); entries.Next(); {
 		request := entries.Value()
 		if request.FieldByName("Method").String() != "elicitation/create" {
 			continue
 		}
-		key := entries.Key().String()
-		outcome.InputKeys = append(outcome.InputKeys, key)
-		if params, ok := request.FieldByName("Elicitation").Interface().(*mcp.ElicitationParams); ok && params != nil {
-			outcome.InputParams[key] = mcpbridge.ElicitParams{Mode: params.Mode, RequestedSchema: params.RequestedSchema}
-		}
+		outcome.InputKeys = append(outcome.InputKeys, entries.Key().String())
 	}
 }
 

@@ -910,11 +910,12 @@ func (rc *reqCtx) toolWritten(o mcpbridge.Outcome, response map[string]any, fail
 		rc.toolDone(o)
 		return
 	}
-	original := o.Result
+	var original any
 	if result, present := response["result"]; present {
 		rc.wireResultSize, _ = strconv.Atoi(fmt.Sprint(response["_result_size"]))
 		// An oversized message keeps no body: the handler's result gives the rule inputs.
 		if response["_content_omitted"] != true {
+			original = o.Result
 			o.Result = result
 			o.InputRequired = false
 		}
@@ -961,12 +962,12 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 		status = "error"
 		extra["error_type"] = o.ErrorType
 	case o.InputRequired:
-		params, responses := o.InputParams, rc.responses
-		if o.WireInputKeys && responses != nil {
+		responses := rc.responses
+		if o.WireInputKeys {
 			// The write was not observed with a usable body, so only keep correlation.
-			params, responses = nil, nil
+			responses = nil
 		}
-		rc.inputRequired(o.InputKeys, params, o.RequestState, responses)
+		rc.inputRequired(o.InputKeys, nil, o.RequestState, responses)
 		return
 	case o.Result == nil:
 		status = "error"
@@ -994,11 +995,14 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 
 		if requests, ok := result["inputRequests"].(map[string]any); ok {
 			var keys []string
-			params := map[string]mcpbridge.ElicitParams{}
+			var params map[string]mcpbridge.ElicitParams
+			if original != nil && !failed {
+				params = make(map[string]mcpbridge.ElicitParams)
+			}
 			for key, value := range requests {
 				if p, ok := wireInputParams(value); ok {
 					keys = append(keys, key)
-					if !failed {
+					if params != nil {
 						params[key] = p
 					}
 				}
@@ -1319,10 +1323,10 @@ func wireInputParams(value any) (mcpbridge.ElicitParams, bool) {
 	return mcpbridge.ElicitParams{Mode: str(params["mode"]), RequestedSchema: params["requestedSchema"]}, request["method"] == "elicitation/create"
 }
 
-func (rc *reqCtx) inputRequired(keys []string, params map[string]mcpbridge.ElicitParams, requestState string, responses *mcpbridge.Responses) {
+func (rc *reqCtx) inputRequired(keys []string, writtenParams map[string]mcpbridge.ElicitParams, requestState string, responses *mcpbridge.Responses) {
 	var notices []func()
 	defer func() { deliverMapNotices(notices) }()
-	capture := (params != nil || responses != nil) && rc.w.CaptureRequestedFields(rc)
+	capture := (writtenParams != nil || responses != nil) && rc.w.CaptureRequestedFields(rc)
 	var fields map[string]*pendingInputFields
 	var position map[string]any
 	if t := rc.tool; t != nil {
@@ -1384,9 +1388,7 @@ func (rc *reqCtx) inputRequired(keys []string, params map[string]mcpbridge.Elici
 		return
 	}
 	for key, pending := range fields {
-		if responses == nil {
-			pending.names = requestedFields(params[key])
-		}
+		pending.names = requestedFields(writtenParams[key])
 		close(pending.ready)
 	}
 }
@@ -1414,9 +1416,12 @@ func (rc *reqCtx) inputResponses(answers []mcpbridge.Answer, requestState string
 			e.requestID = pending.requestID
 			if fields := pending.requestedFields; fields != nil && rc.captureAnswers {
 				<-fields.ready
-				if !serverInputNamesSuppressed(time.Now()) {
+				rc.st.Lock()
+				now := time.Now()
+				if !now.Before(rc.st.suppressInputNamesUntil) && !serverInputNamesSuppressed(now) {
 					e.requestedFields = fields.names
 				}
+				rc.st.Unlock()
 			}
 			if position == nil {
 				position = pending.position

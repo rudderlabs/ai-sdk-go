@@ -493,11 +493,9 @@ func (w *wrapped) after(h *handling, res mcp.Result, err, ctxErr error) mcp.Resu
 			}
 			if r.InputRequests != nil {
 				o.InputRequired, o.RequestState = true, r.RequestState
-				o.InputParams = map[string]mcpbridge.ElicitParams{}
 				for key, ir := range r.InputRequests {
-					if p, ok := ir.(*mcp.ElicitParams); ok {
+					if _, ok := ir.(*mcp.ElicitParams); ok {
 						o.InputKeys = append(o.InputKeys, key)
-						o.InputParams[key] = elicitParams(p)
 					}
 				}
 			}
@@ -525,40 +523,33 @@ func (w *wrapped) sending(next mcp.MethodHandler) mcp.MethodHandler {
 		if rc := fromContext(ctx); rc != nil {
 			call = rc
 		}
-		p, _ := req.GetParams().(*mcp.ElicitParams)
-		params := elicitParams(p)
-		var observed *mcpbridge.ElicitationWrite
-		capture := w.CaptureRequestedFields(call)
-		if form, ok := req.(*mcp.ServerRequest[mcp.Params]); ok && p != nil && params.Mode == "form" && p.RequestedSchema != nil {
-			if info, _ := sessions.get(form.Session); info.responses != nil {
-				observed = &mcpbridge.ElicitationWrite{Responses: info.responses, Schema: p.RequestedSchema}
-				if capture {
-					observed.Names = func(raw json.RawMessage) []string {
-						return requestedFields(mcpbridge.ElicitParams{RequestedSchema: raw})
-					}
+		var finish func() []string
+		session, _ := req.GetSession().(*mcp.ServerSession)
+		if info, _ := sessions.get(session); info.responses != nil {
+			var names func(json.RawMessage) []string
+			if w.CaptureRequestedFields(call) {
+				names = func(raw json.RawMessage) []string {
+					return requestedFields(mcpbridge.ElicitParams{RequestedSchema: raw})
 				}
-				copyParams, copyRequest := *p, *form
-				copyParams.RequestedSchema, copyRequest.Params = observed, &copyParams
-				req = &copyRequest
-				defer observed.Finish()
 			}
-		}
-		var fields []string
-		if observed == nil && capture {
-			safely(func() { fields = requestedFields(params) })
+			finish = info.responses.BeginElicitation(names)
+			defer func() {
+				if finish != nil {
+					finish()
+				}
+			}()
 		}
 		start := time.Now()
 		res, err := next(ctx, method, req)
-		capture = capture && w.CaptureRequestedFields(call)
+		var fields []string
+		if finish != nil {
+			fields = finish()
+			finish = nil
+		}
+		if !w.CaptureRequestedFields(call) {
+			fields = nil
+		}
 		safely(func() {
-			if observed != nil {
-				fields = observed.Finish()
-			} else if err != nil && strings.HasPrefix(err.Error(), `calling "elicitation/create": marshaling call parameters:`) {
-				fields = nil
-			}
-			if !capture {
-				fields = nil
-			}
 			e := mcpbridge.Elicitation{Duration: time.Since(start), HasDuration: true, Action: "cancel", RequestedFields: fields}
 			r, _ := res.(*mcp.ElicitResult)
 			switch {
@@ -590,18 +581,6 @@ func Elicit(ctx context.Context, session *mcp.ServerSession, params *mcp.ElicitP
 		})
 	}
 	return res, err
-}
-
-// elicitParams are the parts of go-sdk elicitation params that requested_fields reads.
-func elicitParams(p *mcp.ElicitParams) mcpbridge.ElicitParams {
-	if p == nil {
-		return mcpbridge.ElicitParams{}
-	}
-	mode := p.Mode
-	if mode == "" && (p.URL != "" || p.ElicitationID != "") {
-		mode = "url" // as the go-sdk infers it
-	}
-	return mcpbridge.ElicitParams{Mode: mode, RequestedSchema: p.RequestedSchema}
 }
 
 // toolsList adds request_context and the enabled injected tool to a copy of a tools/list page.

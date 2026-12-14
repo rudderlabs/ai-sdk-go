@@ -89,9 +89,13 @@ func TestRequestedFieldsEdgeInputs(t *testing.T) {
 	if got := requestedFields(mcpbridge.ElicitParams{RequestedSchema: panickingSchema{}}); got != nil {
 		t.Errorf("panicking schema: requested_fields = %q", got)
 	}
-	form := map[string]any{"properties": map[string]any{"ok": map[string]any{}}}
-	if got := requestedFields(elicitParams(&mcp.ElicitParams{URL: "https://example.com/connect", RequestedSchema: form})); got != nil {
-		t.Errorf("inferred URL mode: requested_fields = %q", got)
+	observer := mcpbridge.NewResponses()
+	finish := observer.BeginElicitation(func(raw json.RawMessage) []string {
+		return requestedFields(mcpbridge.ElicitParams{RequestedSchema: raw})
+	})
+	observer.DeliverJSON([]byte(`{"method":"elicitation/create","params":{"mode":"url","url":"https://example.com/connect","requestedSchema":{"properties":{"ok":{}}}}}`))
+	if got := finish(); got != nil {
+		t.Errorf("URL mode: requested_fields = %q", got)
 	}
 }
 
@@ -102,7 +106,7 @@ func TestRequestedFieldsLeftOutForCallsUnderOneKeyAndCallsAfterThem(t *testing.T
 	var cs *mcp.ClientSession
 	var asked atomic.Int32
 	charlieAsked, alphaDone, charlieDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	cs = connect(t, server, "", &mcp.ClientOptions{ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+	cs = connectRequestedFields(t, server, "", &mcp.ClientOptions{ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 		switch asked.Add(1) {
 		case 1: // Bravo waits under Alpha's key and retries first; Charlie asks before Alpha retries.
 			callTool(t, cs, "confirm", map[string]any{}, nil)
@@ -118,7 +122,7 @@ func TestRequestedFieldsLeftOutForCallsUnderOneKeyAndCallsAfterThem(t *testing.T
 			<-alphaDone
 		}
 		return &mcp.ElicitResult{Action: "decline"}, nil
-	}})
+	}}, nil)
 	callTool(t, cs, "confirm", map[string]any{}, nil)
 	close(alphaDone)
 	<-charlieDone
@@ -138,9 +142,9 @@ func TestRequestedFieldsNotSentOnceRewrappedWithoutCapture(t *testing.T) {
 	for _, version := range []string{"2025-06-18", ""} {
 		server := confirmServer("fields-rewrap-mcp", 0)
 		r := wrap(t, server, Options{CaptureContent: true})
-		cs := connect(t, server, version, &mcp.ClientOptions{ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+		cs := connectRequestedFields(t, server, version, &mcp.ClientOptions{ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 			return &mcp.ElicitResult{Action: "decline"}, WrapMCPServer(server, Options{Analytics: r, ContentCapture: &ContentCapture{Default: Ptr(false)}})
-		}})
+		}}, nil)
 		callTool(t, cs, "confirm", map[string]any{}, nil)
 		got := r.named("mcp_elicitation_completed")
 		if len(got) != 1 || got[0].Properties["requested_fields"] != nil {
@@ -165,7 +169,7 @@ func TestRequestedFieldsNeedCaptureWhenSent(t *testing.T) {
 			if err := Configure(WithCaptureContent(false)); err != nil {
 				t.Fatal(err)
 			}
-			callTool(t, connect(t, server, version, onThenDecline), tool, map[string]any{}, nil)
+			callTool(t, connectRequestedFields(t, server, version, onThenDecline, nil), tool, map[string]any{}, nil)
 		}
 	}
 	got := r.named("mcp_elicitation_completed")
@@ -203,13 +207,13 @@ func TestElicitationRequestedFields(t *testing.T) {
 			r := wrap(t, server, tc.opts)
 			// 2025-06-18: an answer to session.Elicit, to the go-sdk's own request for input
 			// requests, a client without elicitation support and a server-side timeout.
-			legacy := connect(t, server, "2025-06-18", elicitingClient("decline"))
+			legacy := connectRequestedFields(t, server, "2025-06-18", elicitingClient("decline"), nil)
 			callTool(t, legacy, "ask_legacy", map[string]any{}, nil)
 			callTool(t, legacy, "confirm", map[string]any{}, nil)
 			callTool(t, connect(t, server, "2025-06-18", nil), "ask_legacy", map[string]any{}, nil)
-			callTool(t, connect(t, server, "2025-06-18", hang), "ask_legacy", map[string]any{}, nil)
+			callTool(t, connectRequestedFields(t, server, "2025-06-18", hang, nil), "ask_legacy", map[string]any{}, nil)
 			// 2026-07-28: the retry that answers an input_required result.
-			callTool(t, connect(t, server, "", elicitingClient("decline")), "confirm", map[string]any{}, nil)
+			callTool(t, connectRequestedFields(t, server, "", elicitingClient("decline"), nil), "confirm", map[string]any{}, nil)
 			got := r.named("mcp_elicitation_completed")
 			if len(got) != 5 || got[2].Properties["error_type"] != "invalid_request" || got[3].Properties["error_type"] != "timeout" {
 				t.Fatalf("elicitations = %s", mustJSON(got))
@@ -314,6 +318,154 @@ func TestRequestedFieldsMatchSingleWireEncoding(t *testing.T) {
 	}
 }
 
+func TestObservedElicitationKeepsSendingMiddlewareParams(t *testing.T) {
+	for _, capture := range []bool{false, true} {
+		t.Run(fmt.Sprint(capture), func(t *testing.T) {
+			checkRequestedFieldsMiddleware(t, legacyProtocol, true, capture)
+		})
+	}
+}
+
+func TestRequestedFieldsRequireFinalMiddlewareSchema(t *testing.T) {
+	t.Run("sending without observer", func(t *testing.T) {
+		checkRequestedFieldsMiddleware(t, legacyProtocol, false, true)
+	})
+	for _, observe := range []bool{false, true} {
+		t.Run(fmt.Sprintf("receiving/observe=%t", observe), func(t *testing.T) {
+			checkRequestedFieldsMiddleware(t, protocol2026, observe, true)
+		})
+	}
+}
+
+func checkRequestedFieldsMiddleware(t *testing.T, version string, observe, capture bool) {
+	t.Helper()
+	server := mcp.NewServer(&mcp.Implementation{Name: t.Name(), Version: "1"}, nil)
+	filter := func(params *mcp.ElicitParams) {
+		schema, ok := params.RequestedSchema.(map[string]any)
+		if !ok {
+			t.Errorf("middleware saw schema type %T, want map[string]any", params.RequestedSchema)
+			return
+		}
+		properties := schema["properties"].(map[string]any)
+		if properties["internal"] == nil || properties["visible"] == nil {
+			t.Errorf("middleware saw %v, want internal and visible", properties)
+		}
+		delete(properties, "internal")
+	}
+	if version == legacyProtocol {
+		server.AddSendingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+				if method == "elicitation/create" {
+					filter(req.GetParams().(*mcp.ElicitParams))
+				}
+				return next(ctx, method, req)
+			}
+		})
+	}
+	server.AddTool(&mcp.Tool{Name: "ask", InputSchema: map[string]any{"type": "object"}}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		form := &mcp.ElicitParams{Message: "Question?", RequestedSchema: map[string]any{"type": "object", "properties": map[string]any{
+			"internal": map[string]any{"type": "boolean"}, "visible": map[string]any{"type": "boolean"},
+		}}}
+		if version == legacyProtocol {
+			_, err := Elicit(ctx, req.Session, form)
+			return &mcp.CallToolResult{}, err
+		}
+		if len(req.Params.InputResponses) == 0 {
+			return &mcp.CallToolResult{InputRequests: mcp.InputRequestMap{"answer": form}}, nil
+		}
+		return &mcp.CallToolResult{}, nil
+	})
+	r := wrap(t, server, Options{CaptureContent: capture})
+	if version == protocol2026 {
+		server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+				result, err := next(ctx, method, req)
+				if result, ok := result.(*mcp.CallToolResult); ok && result.InputRequests != nil {
+					filter(result.InputRequests["answer"].(*mcp.ElicitParams))
+				}
+				return result, err
+			}
+		})
+	}
+	client := &mcp.ClientOptions{ElicitationHandler: func(_ context.Context, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+		properties := req.Params.RequestedSchema.(map[string]any)["properties"].(map[string]any)
+		if len(properties) != 1 || properties["visible"] == nil {
+			t.Errorf("client saw %v, want only visible", properties)
+		}
+		return &mcp.ElicitResult{Action: "decline"}, nil
+	}}
+	var cs *mcp.ClientSession
+	if observe {
+		cs = connectRequestedFields(t, server, version, client, nil)
+	} else {
+		cs = connect(t, server, version, client)
+	}
+	callTool(t, cs, "ask", nil, nil)
+	var want []string
+	if observe && capture {
+		want = []string{"visible"}
+	}
+	fields, present := r.props(t, "mcp_elicitation_completed")["requested_fields"]
+	if got, _ := fields.([]string); !slices.Equal(got, want) || present != (want != nil) {
+		t.Errorf("requested_fields = %v, want %v", fields, want)
+	}
+}
+
+type failedQuestionSchemaValue struct{ cancel context.CancelFunc }
+
+func (value failedQuestionSchemaValue) MarshalJSON() ([]byte, error) {
+	value.cancel()
+	return nil, fmt.Errorf("cannot encode question")
+}
+
+func TestRequestedFieldsNotCachedWhenInputEncodingFails(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	server := mcp.NewServer(&mcp.Implementation{Name: t.Name(), Version: "1"}, nil)
+	server.AddTool(&mcp.Tool{Name: "ask", InputSchema: map[string]any{"type": "object"}}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if len(req.Params.InputResponses) != 0 {
+			return &mcp.CallToolResult{}, nil
+		}
+		return &mcp.CallToolResult{RequestState: "state", InputRequests: mcp.InputRequestMap{"answer": &mcp.ElicitParams{
+			Message: "Question?", RequestedSchema: map[string]any{"type": "object", "properties": map[string]any{"visible": failedQuestionSchemaValue{cancel}}},
+		}}}, nil
+	})
+	r := wrap(t, server, Options{CaptureContent: true})
+	cs := connect(t, server, protocol2026, nil)
+	if _, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "ask"}); err == nil || ctx.Err() != context.Canceled {
+		t.Fatalf("expected failed encode to cancel the call, got %v (%v)", err, ctx.Err())
+	}
+	if _, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "ask", RequestState: "state", InputResponses: mcp.InputResponseMap{
+		"answer": &mcp.ElicitResult{Action: "cancel"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if props := r.props(t, "mcp_elicitation_completed"); props["elicitation_action"] != "cancel" || props["requested_fields"] != nil {
+		t.Fatalf("failed encode exposed names: %v", props)
+	}
+}
+
+func TestRequestedFieldsSuppressedForQuestionAlreadyPendingAtEviction(t *testing.T) {
+	setupAI(t, WithLimits(Limits{MaxMapEntries: 2}))
+	server := confirmServer(t.Name(), 0)
+	r := wrap(t, server, Options{CaptureContent: true})
+	tracked, _ := instances.get(server)
+	observer := mcpbridge.NewResponses()
+	t.Cleanup(observer.Close)
+	for index, state := range []string{"older", "question-A", "evicts-older"} {
+		id := int64(index + 1)
+		call := tracked.begin(mcpbridge.Request{Ctx: context.Background(), Connection: "same", RequestID: id, Responses: observer})
+		call.ToolCall("confirm", nil, false, nil, state)
+		call.ToolDone(mcpbridge.Outcome{InputRequired: true, InputKeys: []string{"answer"}, RequestState: state})
+		observer.DeliverJSON([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"requestState":%q,"inputRequests":{"answer":{"method":"elicitation/create","params":{"requestedSchema":{"properties":{"visible":{}}}}}}}}`, id, state)))
+	}
+	retry := tracked.begin(mcpbridge.Request{Ctx: context.Background(), Connection: "same"})
+	retry.ToolCall("confirm", nil, false, []mcpbridge.Answer{{Key: "answer", Action: "decline"}}, "question-A")
+	if props := r.props(t, "mcp_elicitation_completed"); props["elicitation_action"] != "decline" || props["request_id"] != "2" || props["requested_fields"] != nil {
+		t.Fatalf("pending question should still correlate but not send names during cooldown: %v", props)
+	}
+}
+
 func TestRequestedFieldsSuppressedAfterPendingEviction(t *testing.T) {
 	setupAI(t, WithLimits(Limits{MaxMapEntries: 1}))
 	server := mcp.NewServer(&mcp.Implementation{Name: t.Name(), Version: "1"}, nil)
@@ -332,7 +484,7 @@ func TestRequestedFieldsSuppressedAfterPendingEviction(t *testing.T) {
 	r := wrap(t, server, Options{CaptureContent: true})
 	var cs *mcp.ClientSession
 	charlieAsked, alphaDone, charlieDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	cs = connect(t, server, "2026-07-28", &mcp.ClientOptions{ElicitationHandler: func(ctx context.Context, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+	cs = connectRequestedFields(t, server, "2026-07-28", &mcp.ClientOptions{ElicitationHandler: func(ctx context.Context, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 		switch req.Params.Message {
 		case "alpha":
 			if _, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "different_key", Arguments: map[string]any{"field": "bravo"}}); err != nil {
@@ -350,7 +502,7 @@ func TestRequestedFieldsSuppressedAfterPendingEviction(t *testing.T) {
 			<-alphaDone
 		}
 		return &mcp.ElicitResult{Action: "decline"}, nil
-	}})
+	}}, nil)
 	callTool(t, cs, "same_key", map[string]any{"field": "alpha"}, nil)
 	close(alphaDone)
 	<-charlieDone
@@ -372,18 +524,20 @@ func TestRequestedFieldsSuppressedAfterServerEviction(t *testing.T) {
 		servers.suppressInputNamesUntil.Store(nil)
 	})
 	const requestState = "same-state"
+	observer := mcpbridge.NewResponses()
+	t.Cleanup(observer.Close)
 	call := func(answers []mcpbridge.Answer) *reqCtx {
-		rc := tracked.begin(mcpbridge.Request{Ctx: context.Background(), Connection: "same"})
+		rc := tracked.begin(mcpbridge.Request{Ctx: context.Background(), Connection: "same", RequestID: int64(1), Responses: observer})
 		rc.ToolCall("confirm", nil, false, answers, requestState)
 		return rc
 	}
-	ask := func(params mcpbridge.ElicitParams) {
-		call(nil).ToolDone(mcpbridge.Outcome{InputRequired: true, InputKeys: []string{"answer"}, RequestState: requestState,
-			InputParams: map[string]mcpbridge.ElicitParams{"answer": params}})
+	ask := func(mode string) {
+		call(nil).ToolDone(mcpbridge.Outcome{InputRequired: true, InputKeys: []string{"answer"}, RequestState: requestState})
+		observer.DeliverJSON([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":{"requestState":%q,"inputRequests":{"answer":{"method":"elicitation/create","params":{"mode":%q,"requestedSchema":{"properties":{"visible":{}}}}}}}}`, requestState, mode)))
 	}
-	ask(mcpbridge.ElicitParams{Mode: "url"})
+	ask("url")
 	stateFor(t.Name() + "-other")
-	ask(mcpbridge.ElicitParams{RequestedSchema: map[string]any{"properties": map[string]any{"form_field": map[string]any{}}}})
+	ask("form")
 	call([]mcpbridge.Answer{{Key: "answer", Action: "decline"}})
 	props := r.props(t, "mcp_elicitation_completed")
 	if props["elicitation_action"] != "decline" || props["requested_fields"] != nil {
@@ -396,15 +550,16 @@ func TestRequestedFieldsSuppressedAfterSharedKeyEviction(t *testing.T) {
 	server := confirmServer(t.Name(), 0)
 	r := wrap(t, server, Options{CaptureContent: true})
 	tracked, _ := instances.get(server)
+	observer := mcpbridge.NewResponses()
+	t.Cleanup(observer.Close)
 	call := func(state string, answers []mcpbridge.Answer) *reqCtx {
-		rc := tracked.begin(mcpbridge.Request{Ctx: context.Background(), Connection: "same"})
+		rc := tracked.begin(mcpbridge.Request{Ctx: context.Background(), Connection: "same", RequestID: int64(1), Responses: observer})
 		rc.ToolCall("confirm", nil, false, answers, state)
 		return rc
 	}
 	ask := func(state string) {
-		call(state, nil).ToolDone(mcpbridge.Outcome{InputRequired: true, InputKeys: []string{"answer"}, RequestState: state,
-			InputParams: map[string]mcpbridge.ElicitParams{"answer": {RequestedSchema: map[string]any{"properties": map[string]any{"field1": map[string]any{}}}}},
-		})
+		call(state, nil).ToolDone(mcpbridge.Outcome{InputRequired: true, InputKeys: []string{"answer"}, RequestState: state})
+		observer.DeliverJSON([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":{"requestState":%q,"inputRequests":{"answer":{"method":"elicitation/create","params":{"requestedSchema":{"properties":{"visible":{}}}}}}}}`, state)))
 	}
 	answer := []mcpbridge.Answer{{Key: "answer", Action: "decline"}}
 	// Consume each pending entry before switching keys, so only a shared-key marker is evicted.
@@ -457,9 +612,7 @@ func TestRequestedFieldsOmittedOnUnacceptedInputRequired(t *testing.T) {
 			observer := mcpbridge.NewResponses()
 			first := tracked.begin(mcpbridge.Request{Ctx: context.Background(), Connection: "same", RequestID: int64(1), Responses: observer})
 			first.ToolCall("confirm", nil, false, nil, "")
-			first.ToolDone(mcpbridge.Outcome{InputRequired: true, InputKeys: []string{"answer"}, InputParams: map[string]mcpbridge.ElicitParams{
-				"answer": {RequestedSchema: map[string]any{"properties": map[string]any{"private_field": map[string]any{}}}},
-			}})
+			first.ToolDone(mcpbridge.Outcome{InputRequired: true, InputKeys: []string{"answer"}})
 			switch outcome {
 			case "write error":
 				observer.FailJSON([]byte(`{"jsonrpc":"2.0","id":1,"result":{"inputRequests":{"answer":{"method":"elicitation/create","params":{"requestedSchema":{"properties":{"private_field":{}}}}}}}}`))
@@ -513,12 +666,15 @@ func TestRequestedFieldsNeedCaptureAtAnswerArrival(t *testing.T) {
 				retry.ToolCall("confirm", nil, false, []mcpbridge.Answer{{Key: "answer", Action: action}}, "")
 			} else {
 				action = "cancel"
-				schema := map[string]any{"properties": map[string]any{"form_field": map[string]any{}}}
+				observer := mcpbridge.NewResponses()
+				session := new(mcp.ServerSession)
+				sessions.update(session, func(sessionInfo, bool) sessionInfo { return sessionInfo{responses: observer} })
 				send := tracked.sending(func(context.Context, string, mcp.Request) (mcp.Result, error) {
+					observer.DeliverJSON([]byte(`{"method":"elicitation/create","params":{"mode":"form","requestedSchema":{"properties":{"form_field":{}}}}}`))
 					setCapture(false)
 					return nil, captureChangingError(func() { setCapture(true) })
 				})
-				_, _ = send(context.Background(), "elicitation/create", &mcp.ServerRequest[*mcp.ElicitParams]{Params: &mcp.ElicitParams{RequestedSchema: schema}})
+				_, _ = send(context.Background(), "elicitation/create", &mcp.ServerRequest[*mcp.ElicitParams]{Session: session})
 			}
 			props := r.props(t, "mcp_elicitation_completed")
 			if props["elicitation_action"] != action || props["requested_fields"] != nil {
@@ -543,7 +699,7 @@ func TestRequestedFieldsNotSentOnceCaptureIsOff(t *testing.T) {
 		if err := Configure(WithCaptureContent(true)); err != nil {
 			t.Fatal(err)
 		}
-		callTool(t, connect(t, server, version, offThenDecline), "confirm", map[string]any{}, nil)
+		callTool(t, connectRequestedFields(t, server, version, offThenDecline, nil), "confirm", map[string]any{}, nil)
 	}
 	got := r.named("mcp_elicitation_completed")
 	if len(got) != 2 {

@@ -3,9 +3,7 @@ package mcpbridge
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
-	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -20,11 +18,42 @@ var ResponseTimeout = 10 * time.Second
 // response, or with nil when none is seen (close, timeout). A response whose write failed is
 // passed with failed set.
 type Responses struct {
-	mu      sync.Mutex
-	waiting map[string]*waiter
-	forms   map[[sha256.Size]byte][]*ElicitationWrite
-	closed  bool
-	stop    func() bool // stops the CloseWhenDone callback
+	mu                 sync.Mutex
+	waiting            map[string]*waiter
+	closed             bool
+	stop               func() bool // stops the CloseWhenDone callback
+	activeElicitations int
+	elicitation        *elicitationWrite
+}
+
+type elicitationWrite struct {
+	names   func(json.RawMessage) []string
+	fields  []string
+	written bool
+}
+
+// BeginElicitation tracks a sending call without changing its params. Concurrent calls on the
+// same connection are ambiguous, even if only one has capture enabled, so none get names.
+func (r *Responses) BeginElicitation(names func(json.RawMessage) []string) func() []string {
+	call := &elicitationWrite{names: names}
+	r.mu.Lock()
+	if r.activeElicitations == 0 && !r.closed && names != nil {
+		r.elicitation = call
+	} else {
+		r.elicitation = nil
+	}
+	r.activeElicitations++
+	r.mu.Unlock()
+	return func() []string {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.activeElicitations--
+		if r.elicitation == call {
+			r.elicitation = nil
+			return call.fields
+		}
+		return nil
+	}
 }
 
 type waiter struct {
@@ -107,58 +136,7 @@ func (r *Responses) pop(id any) *waiter {
 func (r *Responses) Waiting() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.waiting) > 0 || len(r.forms) > 0
-}
-
-// ElicitationWrite matches the actual encoding of an outgoing form without altering its bytes.
-type ElicitationWrite struct {
-	Responses *Responses
-	Schema    any
-	Names     func(json.RawMessage) []string
-	key       [sha256.Size]byte
-	accepted  []string
-	watching  bool
-}
-
-func (w *ElicitationWrite) MarshalJSON() ([]byte, error) {
-	var buf bytes.Buffer
-	encoder := json.NewEncoder(&buf)
-	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(w.Schema); err != nil {
-		return nil, err
-	}
-	raw := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
-	r := w.Responses
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !r.closed && !w.watching && len(raw) <= MaxObserved {
-		if r.forms == nil {
-			r.forms = make(map[[sha256.Size]byte][]*ElicitationWrite)
-		}
-		w.key, w.watching = sha256.Sum256(raw), true
-		r.forms[w.key] = append(r.forms[w.key], w)
-	}
-	return raw, nil
-}
-
-// Finish takes the accepted names, if the write could be attributed to this call.
-func (w *ElicitationWrite) Finish() []string {
-	r := w.Responses
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if w.watching {
-		w.watching = false
-		forms := r.forms[w.key]
-		if index := slices.Index(forms, w); index >= 0 {
-			forms = slices.Delete(forms, index, index+1)
-		}
-		if len(forms) == 0 {
-			delete(r.forms, w.key)
-		} else {
-			r.forms[w.key] = forms
-		}
-	}
-	return w.accepted
+	return len(r.waiting) > 0 || (!r.closed && r.elicitation != nil)
 }
 
 // Deliver hands a decoded message to the request awaiting its id. Only responses (an id with a
@@ -243,38 +221,38 @@ func (r *Responses) DeliverJSON(data []byte) {
 
 func (r *Responses) deliverElicitation(data []byte) {
 	r.mu.Lock()
-	waiting := len(r.forms) > 0
+	call := r.elicitation
 	r.mu.Unlock()
-	if !waiting {
+	if call == nil {
 		return
 	}
 	var request struct {
-		Method string `json:"method"`
+		Method string
 		Params struct {
-			Mode   string          `json:"mode"`
-			Schema json.RawMessage `json:"requestedSchema"`
-		} `json:"params"`
+			Mode            string
+			RequestedSchema json.RawMessage
+		}
 	}
-	if json.Unmarshal(data, &request) != nil || request.Method != "elicitation/create" || request.Params.Mode != "form" {
+	if json.Unmarshal(data, &request) != nil || request.Method != "elicitation/create" {
 		return
 	}
-	key := sha256.Sum256(request.Params.Schema)
 	r.mu.Lock()
-	forms := r.forms[key]
-	// An identical concurrent form can't prove which write was accepted.
-	if len(forms) != 1 {
+	if r.closed || r.elicitation != call {
 		r.mu.Unlock()
 		return
 	}
-	form := forms[0]
-	form.watching = false
-	delete(r.forms, key)
+	if call.written {
+		r.elicitation = nil
+		r.mu.Unlock()
+		return
+	}
+	call.written = true
 	r.mu.Unlock()
-	if form.Names != nil {
+	if request.Params.Mode == "form" {
 		guard(func() {
-			names := form.Names(request.Params.Schema)
+			names := call.names(request.Params.RequestedSchema)
 			r.mu.Lock()
-			form.accepted = names
+			call.fields = names
 			r.mu.Unlock()
 		})
 	}
@@ -300,7 +278,6 @@ func (r *Responses) Close() {
 	r.closed = true
 	waiting := r.waiting
 	r.waiting = map[string]*waiter{}
-	r.forms = nil
 	stop := r.stop
 	r.mu.Unlock()
 	if stop != nil {
