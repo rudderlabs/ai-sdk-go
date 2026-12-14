@@ -65,7 +65,6 @@
   ],
   "packages": {
     ".": {
-      "package-name": "ai-sdk-go",
       "changelog-path": "CHANGELOG.md",
       "extra-files": [
         {
