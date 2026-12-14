@@ -67,7 +67,7 @@ var sentiments = []string{"negative", "neutral", "positive"}
 // owned are the properties the integration sets; a declared tool rule cannot override them.
 var owned = map[string]bool{
 	"sample_rate":    true,
-	"mcp_session_id": true, "server_name": true, "server_version": true, "account_id": true, "client_name": true,
+	"mcp_session_id": true, "mcp_session_id_source": true, "server_name": true, "server_version": true, "account_id": true, "client_name": true,
 	"client_version": true, "protocol_version": true, "interaction_id": true, "trace_id": true,
 	"oauth_client_id": true, "auth_method": true,
 	"tool_name": true, "tool_status": true,
@@ -123,6 +123,7 @@ type serverState struct {
 	resources               *boundedMap[string]
 	templates               *boundedMap[func(string) bool]
 	clientSeen              *boundedMap[time.Time]
+	inactivity              *boundedMap[inactivitySession]
 	clients                 *keyedBoundedMap[rememberedClientKey, rememberedClient]
 	scopes                  *boundedMap[*scopeState]
 	retries                 *boundedMap[int]
@@ -130,6 +131,64 @@ type serverState struct {
 	sharedInput             *boundedMap[time.Time] // when calls last waited under one inputRequired key at once
 	suppressInputNamesUntil time.Time
 	expiries                *boundedMap[*time.Timer]
+}
+
+// inactivityWindow is the gap that ends a derived inactivity session.
+const inactivityWindow = 30 * time.Minute
+
+type inactivitySession struct {
+	id   string
+	last time.Time
+}
+
+// inactivitySessionID is the minted ID for key, replaced when the key's last request is a
+// window or more old (spec/fixtures/mcp-derived-session-v0.1.json).
+func (st *serverState) inactivitySessionID(key string, now time.Time) string {
+	st.Lock()
+	s, ok := st.inactivity.get(key)
+	if !ok || now.Sub(s.last) >= inactivityWindow {
+		s.id = mintID()
+	}
+	if now.After(s.last) {
+		s.last = now
+	}
+	notice := st.inactivity.setSilent(key, s)
+	st.Unlock()
+	deliverMapNotices([]func(){notice})
+	return s.id
+}
+
+// sessionID is the mcp_session_id to send and its source: the transport's, the client's
+// header, else one derived from the conversation ID or inactivity.
+func (st *serverState) sessionID(issued, header, clientName string, meta map[string]any, id Identity, now time.Time) (string, string) {
+	if sessionID := reportedSessionID(issued, header); sessionID != "" {
+		if capID(issued) == "" {
+			return sessionID, "client_header"
+		}
+		return sessionID, "transport"
+	}
+	if capID(issued) != "" || strings.TrimSpace(header) != "" {
+		return "", ""
+	}
+	if sessionID := conversationSessionID(clientName, meta); sessionID != "" {
+		return sessionID, "client_conversation"
+	}
+	// A blank value is absent; a present one keys raw and uncapped.
+	user, anonymous, oauthClient := id.stateUserID, id.stateAnonymousID, id.stateOAuthClientID
+	if blank(user) {
+		user = ""
+	}
+	if blank(anonymous) {
+		anonymous = ""
+	}
+	if blank(oauthClient) {
+		oauthClient = ""
+	}
+	if user == "" && anonymous == "" && oauthClient == "" {
+		return "", ""
+	}
+	key := callerStateKey(id.stateAccountID, user, anonymous, clientName, oauthClient)
+	return st.inactivitySessionID(key, now), "inactivity"
 }
 
 type scopeState struct {
@@ -170,6 +229,8 @@ type pendingInput struct {
 	// position is the input_required leg's call_index and ms_since_previous_call, which the
 	// retry that completes the call takes over: the leg sends no event, so it leaves no gap.
 	position map[string]any
+	// scope is the counter scope the leg counted in; position is reused only in the same one.
+	scope string
 	// requestedFields are kept instead of the schema, so the retry sends them.
 	requestedFields *pendingInputFields
 }
@@ -185,6 +246,7 @@ func newServerState() *serverState {
 		resources:     newBoundedMap[string](maxEntries),
 		templates:     newBoundedMap[func(string) bool](maxTemplates),
 		clientSeen:    newBoundedMap[time.Time](maxEntries),
+		inactivity:    newBoundedMap[inactivitySession](maxEntries),
 		clients:       newKeyedBoundedMap[rememberedClientKey, rememberedClient](maxEntries),
 		scopes:        newBoundedMap[*scopeState](maxEntries),
 		retries:       newBoundedMap[int](maxEntries),
@@ -280,7 +342,10 @@ type reqCtx struct {
 	requestID   string
 	// scopeParts are the raw ["session"|"interaction"|"connection", id]; nil when there is none.
 	// scope is their caller-scoped state key.
-	scopeParts        []string
+	scopeParts []string
+	// counterParts are scopeParts, else the derived session: only counters use the derived one,
+	// so a retry after the session rolled still finds its pending input.
+	counterParts      []string
 	scope             string
 	toolName          string
 	rawToolName       string
@@ -343,6 +408,7 @@ func (w *wrapped) begin(r mcpbridge.Request) *reqCtx {
 	}
 	sequence := requestSequence.Add(1)
 	// Before any app callback (Identify, ClientInfo, ClientInfoFallback) can change _meta.
+	conversationMeta := maps.Clone(r.Meta)
 	caller := r.CallerModel
 	if !r.CallerModelRead {
 		caller = callerModel(r.Meta)
@@ -418,7 +484,14 @@ func (w *wrapped) begin(r mcpbridge.Request) *reqCtx {
 	}
 	interactionID, traceID := joinIDs(r.Meta)
 	base := map[string]any{}
-	put(base, "mcp_session_id", reportedSessionID(r.IssuedSessionID, r.ClientSessionID))
+	name := ""
+	if client != nil {
+		name = client.Name
+	}
+	sessionID, sessionSource := st.sessionID(r.IssuedSessionID, r.ClientSessionID, name, conversationMeta, id, received)
+	derivedSession := sessionSource == "client_conversation" || sessionSource == "inactivity"
+	put(base, "mcp_session_id", sessionID)
+	put(base, "mcp_session_id_source", sessionSource)
 	base["server_name"] = opts.name
 	put(base, "server_version", opts.version)
 	put(base, "account_id", id.AccountID)
@@ -460,14 +533,35 @@ func (w *wrapped) begin(r mcpbridge.Request) *reqCtx {
 	case r.Connection != "":
 		rc.scopeParts = []string{"connection", r.Connection}
 	}
-	if rc.scopeParts != nil {
-		rc.scope = rc.CallerKey(rc.scopeParts...)
+	rc.counterParts = rc.scopeParts
+	if rc.counterParts == nil && derivedSession {
+		rc.counterParts = []string{"derived", sessionID}
+	}
+	if rc.counterParts != nil {
+		rc.scope = rc.counterKey(rc.counterParts...)
 	}
 	return rc
 }
 
 func (rc *reqCtx) CallerKey(parts ...string) string {
 	return callerStateKey(rc.identity.stateAccountID, rc.identity.stateUserID, rc.identity.stateAnonymousID, parts...)
+}
+
+// counterKey is CallerKey for counters. A derived session ignores a blank user or anonymous ID,
+// as the session key does, so callers that differ only by a blank one share counters.
+func (rc *reqCtx) counterKey(parts ...string) string {
+	if rc.scopeParts != nil {
+		return rc.CallerKey(parts...)
+	}
+	id := rc.identity
+	user, anonymous := id.stateUserID, id.stateAnonymousID
+	if blank(user) {
+		user = ""
+	}
+	if blank(anonymous) {
+		anonymous = ""
+	}
+	return callerStateKey(id.stateAccountID, user, anonymous, parts...)
 }
 
 func (rc *reqCtx) Started()          { rc.start = time.Now() }
@@ -539,6 +633,7 @@ func (rc *reqCtx) clientSeen(client *mcpbridge.Client, caps []string) {
 	rc.st.Unlock()
 	p := map[string]any{}
 	put(p, "mcp_session_id", str(rc.base["mcp_session_id"]))
+	put(p, "mcp_session_id_source", str(rc.base["mcp_session_id_source"]))
 	p["server_name"] = rc.opts.name
 	put(p, "server_version", rc.opts.version)
 	put(p, "client_name", name)
@@ -647,7 +742,7 @@ func (rc *reqCtx) ToolCall(name string, args map[string]json.RawMessage, progres
 	}
 	s.last = start
 	if !t.answered {
-		key := rc.CallerKey(append(slices.Clone(rc.scopeParts), argumentsHash(rc.rawToolName, t.args))...)
+		key := rc.counterKey(append(slices.Clone(rc.counterParts), argumentsHash(rc.rawToolName, t.args))...)
 		n, _ := rc.st.retries.get(key)
 		t.props["retry_count"] = n
 		notices = append(notices, rc.st.retries.setSilent(key, n+1))
@@ -1353,7 +1448,7 @@ func (rc *reqCtx) inputRequired(keys []string, writtenParams map[string]mcpbridg
 				rc.st.suppressInputNamesUntil = now.Add(pendingInputTTL)
 			}
 		}
-		pending := pendingInput{start: now, requestID: rc.requestID, position: position}
+		pending := pendingInput{start: now, requestID: rc.requestID, position: position, scope: rc.scope}
 		if capture && !ambiguous && !now.Before(rc.st.suppressInputNamesUntil) && !serverInputNamesSuppressed(now) {
 			if fields == nil {
 				fields = make(map[string]*pendingInputFields)
@@ -1423,7 +1518,7 @@ func (rc *reqCtx) inputResponses(answers []mcpbridge.Answer, requestState string
 				}
 				rc.st.Unlock()
 			}
-			if position == nil {
+			if position == nil && pending.scope == rc.scope {
 				position = pending.position
 			}
 		}

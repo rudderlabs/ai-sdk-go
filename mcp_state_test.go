@@ -106,7 +106,8 @@ func TestPerRequestServersKeepCounting(t *testing.T) {
 		if c.Properties["client_name"] != testClientInfo.Name || c.Properties["client_version"] != testClientInfo.Version || c.Properties["oauth_client_id"] != "app" || c.Properties["auth_method"] != "oauth" {
 			t.Errorf("call %d client identity = %v", i, c.Properties)
 		}
-		if _, ok := c.Properties["mcp_session_id"]; ok {
+		// No transport session: the identity derives one inactivity session shared by the calls.
+		if !mintedSessionRE.MatchString(str(c.Properties["mcp_session_id"])) || c.Properties["mcp_session_id"] != calls[0].Properties["mcp_session_id"] || c.Properties["mcp_session_id_source"] != "inactivity" {
 			t.Errorf("stateless session = %v", c.Properties)
 		}
 	}

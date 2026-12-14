@@ -14,6 +14,7 @@ import (
 
 	rudderstackai "github.com/rudderlabs/ai-sdk-go"
 	"github.com/rudderlabs/ai-sdk-go/internal/hook"
+	"github.com/rudderlabs/ai-sdk-go/internal/testkit"
 )
 
 // Dispatch without a ClientSession: initialize and subsequent calls have no state key.
@@ -80,10 +81,11 @@ func TestStatelessClientAndIdentity(t *testing.T) {
 				if p["account_id"] != workspace || calls[i].UserId != "user_"+workspace {
 					t.Errorf("identity = %v", calls[i])
 				}
-				if _, ok := p["mcp_session_id"]; ok {
+				// No transport session: the identity derives an inactivity one, which scopes the counters.
+				if !testkit.MintedUUID(p["mcp_session_id"]) || p["mcp_session_id_source"] != "inactivity" {
 					t.Errorf("session = %v", p)
 				}
-				if _, ok := p["retry_count"]; ok {
+				if _, ok := p["retry_count"]; !ok {
 					t.Errorf("retries = %v", p)
 				}
 				want := ""

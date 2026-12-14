@@ -117,6 +117,66 @@ func reportedSessionID(issued, clientSent string) string {
 	return clientID(clientSent)
 }
 
+// conversationKeys maps a lowercased client_name to the _meta key that client sends its
+// conversation ID in (spec/fixtures/mcp-derived-session-v0.1.json); uuid marks keys whose value must be a UUID.
+var conversationKeys = map[string]struct {
+	key  string
+	uuid bool
+}{
+	"openai-mcp":                    {"openai/session", false},
+	"codex-mcp-client":              {"sessionId", true},
+	"visual studio code":            {"vscode.conversationId", true},
+	"visual studio code - insiders": {"vscode.conversationId", true},
+	"claude-code":                   {"com.anthropic/session", false},
+	"anthropic/claudeai":            {"com.anthropic/session", false},
+	"cursor":                        {"gen_ai.conversation.id", false},
+	"cursor-vscode":                 {"gen_ai.conversation.id", false},
+}
+
+var uuidPattern = regexp.MustCompile(`^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$`)
+
+const maxConversationChars = 128
+
+// conversationSessionID derives mcp_session_id from the conversation ID the client sends in
+// _meta: sha256: and 16 hex digits of the hash of "<key>:<value>", so the raw value is never
+// sent. "" when the client has no known key or the value fails.
+func conversationSessionID(clientName string, meta map[string]any) string {
+	k, ok := conversationKeys[asciiLower(clientName)]
+	if !ok {
+		return ""
+	}
+	v, _ := meta[k.key].(string)
+	v = strings.TrimSpace(v)
+	if v == "" || len(v) > maxConversationChars {
+		return ""
+	}
+	for _, c := range []byte(v) {
+		if c < 0x20 || c > 0x7e {
+			return ""
+		}
+	}
+	if k.uuid {
+		if !uuidPattern.MatchString(v) || strings.Trim(v, "0-") == "" {
+			return ""
+		}
+		v = strings.ToLower(v)
+	}
+	sum := sha256.Sum256([]byte(k.key + ":" + v))
+	return "sha256:" + hex.EncodeToString(sum[:8])
+}
+
+func asciiLower(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= 'A' && r <= 'Z' {
+			return r + 'a' - 'A'
+		}
+		return r
+	}, s)
+}
+
+// blank reports an identity value that is empty or only Unicode White_Space.
+func blank(s string) bool { return strings.TrimSpace(s) == "" }
+
 // capID trims and caps an ID or name read off the wire or from Identify.
 func capID(s string) string { return capText(strings.TrimSpace(s), maxMetaLength) }
 
