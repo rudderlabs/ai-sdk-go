@@ -310,9 +310,9 @@ Each module requires the oldest version it supports; Go may upgrade a dependency
 | All modules                                   | Go 1.26.12                                                      | Go 1.26, 1.27    |
 | `github.com/rudderlabs/ai-sdk-go`             | `analytics-go/v4` v4.5.1, MCP `go-sdk` v1.8.0, `mcp-go` v0.55.1 | `go-sdk` v1.9.1, `mcp-go` v1.8.0 |
 | `.../rudderopenai`                            | `github.com/openai/openai-go/v3` v3.70.0                        | v3.111.0         |
-| `.../rudderopenaiv4`                          | `github.com/openai/openai-go/v4` v4.0.0                         | —                |
+| `.../rudderopenaiv4`                          | `github.com/openai/openai-go/v4` v4.0.0                         | v4.7.0           |
 | `.../rudderanthropic`                         | `github.com/anthropics/anthropic-sdk-go` v1.30.0                | v1.84.0          |
-| `.../rudderanthropicv2`                       | `github.com/anthropics/anthropic-sdk-go/v2` v2.0.0               | —                |
+| `.../rudderanthropicv2`                       | `github.com/anthropics/anthropic-sdk-go/v2` v2.0.0               | v2.21.0          |
 | `.../ruddergenai`                             | `google.golang.org/genai` v1.67.0                               | v1.81.0          |
 | `.../rudderbedrock`                           | `github.com/aws/aws-sdk-go-v2/service/bedrockruntime` v1.63.1   | v1.64.4          |
 | `.../rudderotel`                              | `go.opentelemetry.io/otel` / `trace` / `sdk` v1.47.0           | v1.48.0          |
