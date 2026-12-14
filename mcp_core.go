@@ -126,6 +126,7 @@ type serverState struct {
 	scopes        *boundedMap[*scopeState]
 	retries       *boundedMap[int]
 	inputRequired *boundedMap[pendingInput]
+	sharedInput   *boundedMap[time.Time] // when calls last waited under one inputRequired key at once
 	expiries      *boundedMap[*time.Timer]
 }
 
@@ -181,6 +182,7 @@ func newServerState() *serverState {
 		scopes:        newBoundedMap[*scopeState](maxEntries),
 		retries:       newBoundedMap[int](maxEntries),
 		inputRequired: newBoundedMap[pendingInput](maxEntries),
+		sharedInput:   newBoundedMap[time.Time](maxEntries),
 		expiries:      newBoundedMap[*time.Timer](maxEntries),
 	}
 	st.expiries.evicted = func(t *time.Timer) { t.Stop() }
@@ -1301,13 +1303,17 @@ func (rc *reqCtx) inputRequired(keys []string, params map[string]mcpbridge.Elici
 	rc.st.Lock()
 	defer rc.st.Unlock()
 	for i, key := range keys {
-		k := rc.inputKey(key, requestState)
-		// Calls waiting under one key can't tell their retries apart: no names, not another call's.
-		if waiting, ok := rc.st.inputRequired.get(k); ok && time.Since(waiting.start) <= pendingInputTTL {
+		k, now := rc.inputKey(key, requestState), time.Now()
+		// Calls waiting under one key can't tell their retries apart, nor can later calls while one
+		// of them may still retry: no names, not another call's.
+		waiting, ok := rc.st.inputRequired.get(k)
+		sharedAt, shared := rc.st.sharedInput.get(k)
+		if ok && now.Sub(waiting.start) <= pendingInputTTL || shared && now.Sub(sharedAt) <= pendingInputTTL {
 			fields[i] = nil
+			notices = append(notices, rc.st.sharedInput.setSilent(k, now))
 		}
 		notices = append(notices, rc.st.inputRequired.setSilent(k, pendingInput{
-			start: time.Now(), requestID: rc.requestID, position: position, requestedFields: fields[i],
+			start: now, requestID: rc.requestID, position: position, requestedFields: fields[i],
 		}))
 	}
 }

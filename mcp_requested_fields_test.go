@@ -6,6 +6,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -93,21 +94,34 @@ func TestRequestedFieldsEdgeInputs(t *testing.T) {
 }
 
 // Calls waiting under one key (here the same requestState) can't tell their retries apart.
-func TestRequestedFieldsLeftOutForCallsWaitingUnderOneKey(t *testing.T) {
+func TestRequestedFieldsLeftOutForCallsUnderOneKeyAndCallsAfterThem(t *testing.T) {
 	server := confirmServer("fields-overlap-mcp", 0)
 	r := wrap(t, server, Options{CaptureContent: true})
 	var cs *mcp.ClientSession
-	nested := false
+	var asked atomic.Int32
+	charlieAsked, alphaDone, charlieDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	cs = connect(t, server, "", &mcp.ClientOptions{ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
-		if !nested {
-			nested = true
+		switch asked.Add(1) {
+		case 1: // Bravo waits under Alpha's key and retries first; Charlie asks before Alpha retries.
 			callTool(t, cs, "confirm", map[string]any{}, nil)
+			go func() {
+				defer close(charlieDone)
+				if _, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "confirm", Arguments: map[string]any{}}); err != nil {
+					t.Errorf("charlie: %v", err)
+				}
+			}()
+			<-charlieAsked
+		case 3:
+			close(charlieAsked)
+			<-alphaDone
 		}
 		return &mcp.ElicitResult{Action: "decline"}, nil
 	}})
 	callTool(t, cs, "confirm", map[string]any{}, nil)
+	close(alphaDone)
+	<-charlieDone
 	got := r.named("mcp_elicitation_completed")
-	if len(got) != 2 {
+	if len(got) != 3 {
 		t.Fatalf("elicitations = %s", mustJSON(got))
 	}
 	for i, e := range got {
