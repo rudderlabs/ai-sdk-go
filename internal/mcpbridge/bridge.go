@@ -131,7 +131,8 @@ type Elicitation struct {
 	Action, ErrorType string
 	Duration          time.Duration
 	HasDuration       bool
-	Params            ElicitParams
+	// RequestedFields are from RequestedFields when the question was sent.
+	RequestedFields []string
 }
 
 type Server interface {
@@ -146,6 +147,9 @@ type Server interface {
 	RememberTemplates(templates []string)
 	// Elicited records an elicitation outside a tracked call (call is nil) or within one.
 	Elicited(call Call, e Elicitation)
+	// RequestedFields are an elicitation's requested_fields, nil unless content capture's
+	// default is on now. Read them when the question is sent.
+	RequestedFields(call Call, p ElicitParams) []string
 	// TrackSubscription and DeliveryDone back the MCP Events helpers; change is a
 	// rudderstackai.SubscriptionChange, d a rudderstackai.EventDelivery and outcome a
 	// rudderstackai.DeliveryOutcome.

@@ -518,11 +518,19 @@ func (w *wrapped) sending(next mcp.MethodHandler) mcp.MethodHandler {
 		if flag, ok := ctx.Value(elicitFlagKey{}).(*atomic.Bool); ok {
 			flag.Store(true)
 		}
+		var call mcpbridge.Call
+		if rc := fromContext(ctx); rc != nil {
+			call = rc
+		}
+		var fields []string
+		safely(func() {
+			p, _ := req.GetParams().(*mcp.ElicitParams)
+			fields = w.RequestedFields(call, elicitParams(p))
+		})
 		start := time.Now()
 		res, err := next(ctx, method, req)
 		safely(func() {
-			p, _ := req.GetParams().(*mcp.ElicitParams)
-			e := mcpbridge.Elicitation{Duration: time.Since(start), HasDuration: true, Action: "cancel", Params: elicitParams(p)}
+			e := mcpbridge.Elicitation{Duration: time.Since(start), HasDuration: true, Action: "cancel", RequestedFields: fields}
 			r, _ := res.(*mcp.ElicitResult)
 			switch {
 			case err != nil:
@@ -531,10 +539,6 @@ func (w *wrapped) sending(next mcp.MethodHandler) mcp.MethodHandler {
 				e.Action = r.Action
 			default:
 				e.ErrorType = "api_error"
-			}
-			var call mcpbridge.Call
-			if rc := fromContext(ctx); rc != nil {
-				call = rc
 			}
 			w.Elicited(call, e)
 		})
@@ -552,7 +556,8 @@ func Elicit(ctx context.Context, session *mcp.ServerSession, params *mcp.ElicitP
 	if err != nil && !sent.Load() {
 		safely(func() {
 			if rc := fromContext(ctx); rc != nil {
-				rc.w.Elicited(rc, mcpbridge.Elicitation{Action: "cancel", ErrorType: "invalid_request", Params: elicitParams(params)})
+				rc.w.Elicited(rc, mcpbridge.Elicitation{Action: "cancel", ErrorType: "invalid_request",
+					RequestedFields: rc.w.RequestedFields(rc, elicitParams(params))})
 			}
 		})
 	}
@@ -564,7 +569,11 @@ func elicitParams(p *mcp.ElicitParams) mcpbridge.ElicitParams {
 	if p == nil {
 		return mcpbridge.ElicitParams{}
 	}
-	return mcpbridge.ElicitParams{Mode: p.Mode, RequestedSchema: p.RequestedSchema}
+	mode := p.Mode
+	if mode == "" && (p.URL != "" || p.ElicitationID != "") {
+		mode = "url" // as the go-sdk infers it
+	}
+	return mcpbridge.ElicitParams{Mode: mode, RequestedSchema: p.RequestedSchema}
 }
 
 // toolsList adds request_context and the enabled injected tool to a copy of a tools/list page.

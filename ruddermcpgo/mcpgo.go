@@ -845,6 +845,13 @@ func (t *tracked) toolsList(c *call, r *mcp.ListToolsResult) {
 // tool handler, with the handler's context. Elicitations mcp-go sends itself (answering an
 // input_required result for a pre-2026-07-28 client) are not seen.
 func RequestElicitation(ctx context.Context, s *server.MCPServer, request mcp.ElicitationRequest) (*mcp.ElicitationResult, error) {
+	c, _ := ctx.Value(callKey{}).(mcpbridge.Call)
+	var fields []string
+	safely(func() {
+		if t := lookup(s); t != nil {
+			fields = t.srv.RequestedFields(c, mcpbridge.ElicitParams{Mode: request.Params.Mode, RequestedSchema: request.Params.RequestedSchema})
+		}
+	})
 	start := time.Now()
 	res, err := s.RequestElicitation(ctx, request)
 	safely(func() {
@@ -852,9 +859,7 @@ func RequestElicitation(ctx context.Context, s *server.MCPServer, request mcp.El
 		if t == nil {
 			return
 		}
-		c, _ := ctx.Value(callKey{}).(mcpbridge.Call)
-		e := mcpbridge.Elicitation{Action: "cancel", Duration: time.Since(start), HasDuration: true,
-			Params: mcpbridge.ElicitParams{Mode: request.Params.Mode, RequestedSchema: request.Params.RequestedSchema}}
+		e := mcpbridge.Elicitation{Action: "cancel", Duration: time.Since(start), HasDuration: true, RequestedFields: fields}
 		switch {
 		case errors.Is(err, server.ErrElicitationNotSupported), errors.Is(err, server.ErrNoActiveSession):
 			e.ErrorType, e.HasDuration = "invalid_request", false

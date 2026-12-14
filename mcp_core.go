@@ -1357,16 +1357,24 @@ func (w *wrapped) Elicited(call mcpbridge.Call, e mcpbridge.Elicitation) {
 	if rc != nil && rc.w != w {
 		rc = nil
 	}
-	el := elicitation{action: e.Action, errorType: e.ErrorType, duration: e.Duration, hasDuration: e.HasDuration}
-	opts := w.opts.Load()
+	el := elicitation{action: e.Action, errorType: e.ErrorType, duration: e.Duration, hasDuration: e.HasDuration,
+		requestedFields: e.RequestedFields}
 	if rc != nil {
 		el.toolName, el.requestID = rc.toolName, rc.requestID
-		opts = rc.opts
-	}
-	if opts.capture().Fallback {
-		el.requestedFields = requestedFields(e.Params)
 	}
 	w.elicitationCompleted(rc, el)
+}
+
+// RequestedFields are p's requested_fields when content capture's default is on for call now.
+func (w *wrapped) RequestedFields(call mcpbridge.Call, p mcpbridge.ElicitParams) []string {
+	opts := w.opts.Load()
+	if rc, _ := call.(*reqCtx); rc != nil && rc.w == w {
+		opts = rc.opts
+	}
+	if !opts.capture().Fallback {
+		return nil
+	}
+	return requestedFields(p)
 }
 
 func (w *wrapped) elicitationCompleted(rc *reqCtx, e elicitation) {
@@ -1391,7 +1399,8 @@ func (w *wrapped) elicitationCompleted(rc *reqCtx, e elicitation) {
 	}
 	put(p, "error_type", e.errorType)
 	// Names kept while capture was on are not sent once it is off.
-	if len(e.requestedFields) > 0 && opts.capture().Fallback {
+	// Names kept while capture was on are not sent once it is off, here or by a rewrap.
+	if len(e.requestedFields) > 0 && opts.capture().Fallback && w.opts.Load().capture().Fallback {
 		p["requested_fields"] = e.requestedFields
 	}
 	emit(opts.Analytics, "mcp_elicitation_completed", whom, p)
@@ -1686,7 +1695,12 @@ func registeredArgumentNames(schema map[string]any, list []string) []string {
 // the top-level property names of its requestedSchema in code point order, each cut to maxLabelLength
 // code points, deduplicated, at most maxListItems. The server builds this schema at call time, so a
 // name the built-in rules would mask, whole or cut, is left out. nil when none is left.
-func requestedFields(p mcpbridge.ElicitParams) []string {
+func requestedFields(p mcpbridge.ElicitParams) (out []string) {
+	defer func() {
+		if recover() != nil {
+			out = nil // a schema of the app's that fails to encode costs the names, not the event
+		}
+	}()
 	if p.Mode == "url" {
 		return nil
 	}
@@ -1696,16 +1710,23 @@ func requestedFields(p mcpbridge.ElicitParams) []string {
 		schema, _ = toJSONValue(p.RequestedSchema).(map[string]any)
 		props, _ = schema["properties"].(map[string]any)
 	}
-	var out []string
-	for _, name := range slices.Sorted(maps.Keys(props)) {
+	names := make([]string, 0, len(props))
+	for name := range props {
+		names = append(names, strings.ToValidUTF8(name, "\uFFFD")) // as JSON encoding sends it
+	}
+	slices.Sort(names)
+	for _, name := range names {
 		if len(out) == maxListItems {
 			break
 		}
-		cut := capText(name, maxLabelLength)
-		if masked, ok := MaskText(name); !ok || masked != name || hasSensitive(cut) || (len(out) > 0 && cut == out[len(out)-1]) {
+		if masked, ok := MaskText(name); !ok || masked != name {
 			continue
 		}
-		out = append(out, cut)
+		cut := capText(name, maxLabelLength)
+		if hasSensitive(cut) || (len(out) > 0 && cut == out[len(out)-1]) {
+			continue
+		}
+		out = append(out, strings.Clone(cut)) // not the whole key's memory, kept until the retry
 	}
 	return out
 }

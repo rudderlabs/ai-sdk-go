@@ -72,6 +72,72 @@ func TestRequestedFieldsTypedSchemas(t *testing.T) {
 	}
 }
 
+type panickingSchema struct{}
+
+func (panickingSchema) MarshalJSON() ([]byte, error) { panic("app marshaler") }
+
+// Names are sent as JSON encoding sends them; a schema that fails to encode, or an inferred
+// URL-mode elicitation, gives none.
+func TestRequestedFieldsEdgeInputs(t *testing.T) {
+	invalid := map[string]any{"properties": map[string]any{"\xff": map[string]any{}, "\xfe": map[string]any{}, "ok": map[string]any{}}}
+	if got := requestedFields(mcpbridge.ElicitParams{RequestedSchema: invalid}); !slices.Equal(got, []string{"ok", "\uFFFD"}) {
+		t.Errorf("invalid UTF-8: requested_fields = %q", got)
+	}
+	if got := requestedFields(mcpbridge.ElicitParams{RequestedSchema: panickingSchema{}}); got != nil {
+		t.Errorf("panicking schema: requested_fields = %q", got)
+	}
+	form := map[string]any{"properties": map[string]any{"ok": map[string]any{}}}
+	if got := requestedFields(elicitParams(&mcp.ElicitParams{URL: "https://example.com/connect", RequestedSchema: form})); got != nil {
+		t.Errorf("inferred URL mode: requested_fields = %q", got)
+	}
+}
+
+// A rewrap that turns capture off stops names of questions already sent.
+func TestRequestedFieldsNotSentOnceRewrappedWithoutCapture(t *testing.T) {
+	for _, version := range []string{"2025-06-18", ""} {
+		server := confirmServer("fields-rewrap-mcp", 0)
+		r := wrap(t, server, Options{CaptureContent: true})
+		cs := connect(t, server, version, &mcp.ClientOptions{ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+			return &mcp.ElicitResult{Action: "decline"}, WrapMCPServer(server, Options{Analytics: r, ContentCapture: &ContentCapture{Default: Ptr(false)}})
+		}})
+		callTool(t, cs, "confirm", map[string]any{}, nil)
+		got := r.named("mcp_elicitation_completed")
+		if len(got) != 1 || got[0].Properties["requested_fields"] != nil {
+			t.Errorf("%q: elicitations = %s", version, mustJSON(got))
+		}
+	}
+}
+
+// Capture turned on after the question was sent gives no names.
+func TestRequestedFieldsNeedCaptureWhenSent(t *testing.T) {
+	server := confirmServer("fields-late-mcp", 0)
+	r := wrap(t, server, Options{})
+	t.Cleanup(func() { _ = Configure(WithCaptureContent(false)) })
+	onThenDecline := &mcp.ClientOptions{ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+		if err := Configure(WithCaptureContent(true)); err != nil {
+			return nil, err
+		}
+		return &mcp.ElicitResult{Action: "decline"}, nil
+	}}
+	for _, tool := range []string{"ask_legacy", "confirm"} {
+		for _, version := range []string{"2025-06-18", ""} {
+			if err := Configure(WithCaptureContent(false)); err != nil {
+				t.Fatal(err)
+			}
+			callTool(t, connect(t, server, version, onThenDecline), tool, map[string]any{}, nil)
+		}
+	}
+	got := r.named("mcp_elicitation_completed")
+	if len(got) != 4 {
+		t.Fatalf("elicitations = %s", mustJSON(got))
+	}
+	for i, e := range got {
+		if _, ok := e.Properties["requested_fields"]; ok {
+			t.Errorf("elicitation %d: requested_fields of a question sent with capture off: %s", i, mustJSON(e))
+		}
+	}
+}
+
 // requested_fields follows content capture's default only, on every elicitation path of the go-sdk.
 func TestElicitationRequestedFields(t *testing.T) {
 	hang := &mcp.ClientOptions{ElicitationHandler: func(ctx context.Context, _ *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
