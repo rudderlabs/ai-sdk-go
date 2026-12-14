@@ -156,6 +156,16 @@ func keyValueStarts(chars []rune, from int) int {
 	return -1
 }
 
+// afterLoneUnderscore: a match begins right after a '_' that follows none of [A-Za-z0-9_-].
+func afterLoneUnderscore(chars []rune, from int) int {
+	for p := max(from, 1); p < len(chars); p++ {
+		if chars[p-1] == '_' && (p == 1 || !isWordChar(chars[p-2])) {
+			return p
+		}
+	}
+	return -1
+}
+
 // digitRunStarts: a card match begins with a digit after a non-digit.
 func digitRunStarts(chars []rune, from int) int {
 	for p := from; p < len(chars); p++ {

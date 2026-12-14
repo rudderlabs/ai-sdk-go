@@ -51,7 +51,7 @@ var redactRules = []redactRule{
 	{name: "github_token", pattern: `(?<![A-Za-z0-9_-])gh[pousr]_[A-Za-z0-9]{20,}`, token: "secret", starts: literalAt("gh", 0)},
 	{name: "aws_access_key", pattern: `(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])`, token: "secret", starts: literalAt("IA", 2)},
 	{name: "url_password", pattern: `((?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://[^ \t\r\n:/@]*:)[^ \t\r\n/@]+(?=@)`, token: "secret", keep: true, starts: runBefore("://", isSchemeChar, 1, -1)},
-	{name: "key_value_secret", pattern: `((?<![A-Za-z0-9_-])(?:[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Aa][Cc][Cc][Ee][Ss][Ss][_-]?[Tt][Oo][Kk][Ee][Nn]|[Aa][Uu][Tt][Hh][_-]?[Tt][Oo][Kk][Ee][Nn]|[Cc][Ll][Ii][Ee][Nn][Tt][_-]?[Ss][Ee][Cc][Rr][Ee][Tt]|[Ss][Ee][Cc][Rr][Ee][Tt][_-]?[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Pp][Ww][Dd])["']?[ \t]*[:=][ \t]*["']?)[^ \t\r\n"'&,;]{4,}`, token: "secret", keep: true, starts: starter{any: ":=", next: keyValueStarts}},
+	{name: "key_value_secret", pattern: `((?<![A-Za-z0-9_-])(?:[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Aa][Cc][Cc][Ee][Ss][Ss][_-]?[Tt][Oo][Kk][Ee][Nn]|[Aa][Uu][Tt][Hh][_-]?[Tt][Oo][Kk][Ee][Nn]|[Cc][Ll][Ii][Ee][Nn][Tt][_-]?[Ss][Ee][Cc][Rr][Ee][Tt]|[Ss][Ee][Cc][Rr][Ee][Tt][_-]?[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Pp][Ww][Dd])["']?[ \t]*[:=][ \t]*["']?)(?:[\uD800-\uDBFF][\uDC00-\uDFFF]|[^ \t\r\n"'&,;\uD800-\uDFFF]){4,}`, token: "secret", keep: true, starts: starter{any: ":=", next: keyValueStarts}},
 	{name: "email", pattern: `(?<![A-Za-z0-9._%+\u00C0-\uD7FF-])[A-Za-z0-9._%+\u00C0-\uD7FF-]+@[A-Za-z0-9\u00C0-\uD7FF-]+(?:\.[A-Za-z0-9\u00C0-\uD7FF-]+)*\.[A-Za-z\u00C0-\uD7FF]{2,}`, token: "email", starts: runBefore("@", isEmailLocalChar, 1, -1)},
 	{name: "ipv4", pattern: `(?<![A-Za-z0-9.])(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?![0-9]|\.[0-9])`, token: "ip", starts: runBefore(".", isDigit, 1, 3).withAny(anyDigit)},
 	{name: "ipv6", pattern: `(?<![A-Za-z0-9:.])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![A-Za-z0-9:])`, token: "ip", check: checkIPv6, starts: runBefore(":", isHex, 0, 4)},
@@ -67,6 +67,9 @@ var redactRules = []redactRule{
 	{name: "groq_api_key", pattern: `(?<![A-Za-z0-9_-])gsk_[A-Za-z0-9]{52,}`, token: "secret", starts: literalAt("gsk_", 0)},
 	{name: "xai_api_key", pattern: `(?<![A-Za-z0-9_-])xai-[A-Za-z0-9_]{80,}`, token: "secret", starts: literalAt("xai-", 0)},
 	{name: "huggingface_token", pattern: `(?<![A-Za-z0-9_-])hf_[A-Za-z0-9]{34,}`, token: "secret", starts: literalAt("hf_", 0)},
+	// The key rules above, after one '_' that follows none of [A-Za-z0-9_-] (a key in Markdown emphasis).
+	// Last, so nothing the rules above mask changes.
+	{name: "key_after_underscore", pattern: `(?<=_)(?<![A-Za-z0-9_-]_)(?:[Bb]earer[ \t]+[A-Za-z0-9._~+/-]{16,}=*|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{16,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])|ya29\.[0-9A-Za-z_-]{20,}|xox[abposr]-[A-Za-z0-9-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{52,}|xai-[A-Za-z0-9_]{80,}|hf_[A-Za-z0-9]{34,})`, token: "secret", starts: starter{all: "_", next: afterLoneUnderscore}},
 }
 
 func compileRules() []*regexp2.Regexp {
