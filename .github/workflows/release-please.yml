@@ -46,6 +46,51 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
+  verify:
+    name: Verify the published release
+    if: ${{ needs.release-please.outputs.releases_created == 'true' }}
+    needs: [release-please]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        path: ${{ fromJSON(fromJSON(needs.release-please.outputs.release_outputs).paths_released) }}
+    env:
+      GOPROXY: https://proxy.golang.org
+      GOWORK: 'off'
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Build against the published module
+        env:
+          MODULE_PATH: ${{ matrix.path }}
+          TAG: ${{ fromJSON(needs.release-please.outputs.release_outputs)[matrix.path == '.' && 'tag_name' || format('{0}--tag_name', matrix.path)] }}
+        run: |
+          module=github.com/rudderlabs/ai-sdk-go
+          if [[ "$MODULE_PATH" != . ]]; then
+            module="$module/$MODULE_PATH"
+          fi
+          # Every package of the module at this tag, so the read-only build below cannot pick another version.
+          release="$module/...@${TAG##*/}"
+          cd "$(mktemp -d "$RUNNER_TEMP/release-verify.XXXXXX")"
+          go mod init consumer
+          if ! timeout 600 bash -c "until go get \"\$1\"; do sleep 20; done" _ "$release"; then
+            echo "::error::The Go module proxy did not serve $release within 10 minutes"
+            exit 1
+          fi
+
+          go build "$module/..."
+
   notify-slack:
     name: Notify Slack
     if: ${{ !cancelled() && needs.release-please.outputs.releases_created == 'true' }}
