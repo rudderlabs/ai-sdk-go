@@ -24,6 +24,7 @@ test('merged release PRs tag exactly the changed modules, including core-only re
   for (const { files, paths } of [
     { files: ['cmd/aicheck/main.go'], paths: ['cmd/aicheck'] },
     { files: ['ai_emit.go', 'rudderopenai/openai.go'], paths: ['.', 'rudderopenai'] },
+    { files: ['rudderopenaiv4/openai.go', 'rudderanthropicv2/anthropic.go'], paths: ['rudderopenaiv4', 'rudderanthropicv2'] },
     { files: ['ai_emit.go'], paths: ['.'] },
   ]) {
     let manifestJson = JSON.stringify(versions);
@@ -41,9 +42,10 @@ test('merged release PRs tag exactly the changed modules, including core-only re
           yield { tagName: tag(path, version), sha: previousSha };
         }
       },
+      async *tagIterator() {},
       async *mergeCommitIterator() {
         yield { sha: changeSha, message: 'fix: regression fixture', files };
-        yield { sha: previousSha, pullRequest: { number: 1 } };
+        yield { sha: previousSha, message: 'chore: previous release', files: ['CHANGELOG.md'], pullRequest: { number: 1, body: '' } };
       },
       async *pullRequestIterator(branch, state) {
         assert.equal(branch, 'main');
@@ -78,7 +80,7 @@ test('merged release PRs tag exactly the changed modules, including core-only re
 
     const afterMerge = await Manifest.fromManifest(github, 'main');
     await afterMerge.createReleases();
-    const expectedTags = paths.map(path => tag(path, nextPatch(versions[path])));
+    const expectedTags = paths.map(path => tag(path, versions[path] ? nextPatch(versions[path]) : '0.1.0'));
     assert.deepEqual(requestedTags.sort(), expectedTags.sort(), `tags for ${paths.join(', ')}`);
   }
 });

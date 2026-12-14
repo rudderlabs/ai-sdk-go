@@ -29,7 +29,9 @@ updates:
     directories:
       - '/'
       - '/rudderopenai'
+      - '/rudderopenaiv4'
       - '/rudderanthropic'
+      - '/rudderanthropicv2'
       - '/ruddergenai'
       - '/rudderbedrock'
       - '/rudderotel'
