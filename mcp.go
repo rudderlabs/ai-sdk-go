@@ -490,9 +490,11 @@ func (w *wrapped) after(h *handling, res mcp.Result, err, ctxErr error) mcp.Resu
 			}
 			if r.InputRequests != nil {
 				o.InputRequired, o.RequestState = true, r.RequestState
+				o.InputParams = map[string]mcpbridge.ElicitParams{}
 				for key, ir := range r.InputRequests {
-					if _, ok := ir.(*mcp.ElicitParams); ok {
+					if p, ok := ir.(*mcp.ElicitParams); ok {
 						o.InputKeys = append(o.InputKeys, key)
+						o.InputParams[key] = elicitParams(p)
 					}
 				}
 			}
@@ -519,7 +521,8 @@ func (w *wrapped) sending(next mcp.MethodHandler) mcp.MethodHandler {
 		start := time.Now()
 		res, err := next(ctx, method, req)
 		safely(func() {
-			e := mcpbridge.Elicitation{Duration: time.Since(start), HasDuration: true, Action: "cancel"}
+			p, _ := req.GetParams().(*mcp.ElicitParams)
+			e := mcpbridge.Elicitation{Duration: time.Since(start), HasDuration: true, Action: "cancel", Params: elicitParams(p)}
 			r, _ := res.(*mcp.ElicitResult)
 			switch {
 			case err != nil:
@@ -549,11 +552,19 @@ func Elicit(ctx context.Context, session *mcp.ServerSession, params *mcp.ElicitP
 	if err != nil && !sent.Load() {
 		safely(func() {
 			if rc := fromContext(ctx); rc != nil {
-				rc.w.Elicited(rc, mcpbridge.Elicitation{Action: "cancel", ErrorType: "invalid_request"})
+				rc.w.Elicited(rc, mcpbridge.Elicitation{Action: "cancel", ErrorType: "invalid_request", Params: elicitParams(params)})
 			}
 		})
 	}
 	return res, err
+}
+
+// elicitParams are the parts of go-sdk elicitation params that requested_fields reads.
+func elicitParams(p *mcp.ElicitParams) mcpbridge.ElicitParams {
+	if p == nil {
+		return mcpbridge.ElicitParams{}
+	}
+	return mcpbridge.ElicitParams{Mode: p.Mode, RequestedSchema: p.RequestedSchema}
 }
 
 // toolsList adds request_context and the enabled injected tool to a copy of a tools/list page.

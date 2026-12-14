@@ -496,6 +496,69 @@ func TestRequestElicitation(t *testing.T) {
 	}
 }
 
+// requested_fields follows content capture's default only: on an answer, a request mcp-go rejects
+// before sending it, and a server-side timeout.
+func TestRequestElicitationRequestedFields(t *testing.T) {
+	// One client: mcp-go's stdio session is shared by the process. It stalls only the slow question.
+	client := &sdk.ClientOptions{ElicitationHandler: func(ctx context.Context, req *sdk.ElicitRequest) (*sdk.ElicitResult, error) {
+		if req.Params.Message == "Your secret answer, slowly?" {
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+			}
+		}
+		return &sdk.ElicitResult{Action: "decline"}, nil
+	}}
+	for _, tc := range []struct {
+		name string
+		opts Options
+		want []string
+	}{
+		{"capture on", Options{CaptureContent: true}, []string{"ok"}},
+		{"capture off", Options{}, nil},
+		{"per-kind keys only", Options{ContentCapture: &rudderstackai.ContentCapture{CallReason: rudderstackai.Ptr(true), ErrorMessage: rudderstackai.Ptr(true)}}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := server.NewMCPServer("fields-mcp-"+tc.name, "1", server.WithToolCapabilities(true), server.WithElicitation())
+			ask := func(ctx context.Context, message string) *mcp.CallToolResult {
+				_, _ = RequestElicitation(ctx, s, mcp.ElicitationRequest{Params: mcp.ElicitationParams{
+					Message: message, RequestedSchema: map[string]any{"type": "object", "properties": map[string]any{"ok": map[string]any{"type": "boolean"}}},
+				}})
+				return mcp.NewToolResultText("asked")
+			}
+			s.AddTool(mcp.NewTool("ask"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return ask(ctx, "Your secret answer?"), nil
+			})
+			s.AddTool(mcp.NewTool("ask_without_session"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return ask(context.WithValue(context.Background(), callKey{}, ctx.Value(callKey{})), "Your secret answer?"), nil
+			})
+			s.AddTool(mcp.NewTool("ask_briefly"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+				defer cancel()
+				return ask(ctx, "Your secret answer, slowly?"), nil
+			})
+			r := wrap(t, s, tc.opts)
+			cs := connectStdio(t, s, "2025-06-18", client)
+			callTool(t, cs, "ask", map[string]any{}, nil)
+			callTool(t, cs, "ask_without_session", map[string]any{}, nil)
+			callTool(t, cs, "ask_briefly", map[string]any{}, nil)
+			got := r.named("mcp_elicitation_completed")
+			if len(got) != 3 || got[0].Properties["elicitation_action"] != "decline" || got[1].Properties["error_type"] != "invalid_request" || got[2].Properties["error_type"] != "timeout" {
+				t.Fatalf("elicitations = %s", mustJSON(got))
+			}
+			for i, e := range got {
+				fields, present := e.Properties["requested_fields"]
+				if present != (tc.want != nil) || (present && !slices.Equal(fields.([]string), tc.want)) {
+					t.Errorf("elicitation %d: requested_fields = %v, want %q", i, fields, tc.want)
+				}
+			}
+			if strings.Contains(mustJSON(r.all()), "secret") {
+				t.Error("question leaked")
+			}
+		})
+	}
+}
+
 func TestMCPEventsHelpers(t *testing.T) {
 	s := workspaceServer("events-mcp", nil)
 	r := wrap(t, s, Options{MCPEvents: true})

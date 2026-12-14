@@ -9,11 +9,15 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	rudderstackai "github.com/rudderlabs/ai-sdk-go"
 )
 
 // A 2026-07-28 tool that needs confirmation returns input_required; the client's retry answers.
@@ -51,6 +55,43 @@ func TestInputRequired2026(t *testing.T) {
 	}
 	if p["request_id"] == nil || p["request_id"] == calls[0].Properties["request_id"] {
 		t.Errorf("request_id = %v, want the original request's", p["request_id"])
+	}
+}
+
+// The retry carries the input_required elicitation's requested_fields only with content capture's default on.
+func TestInputRequired2026RequestedFields(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts Options
+		want []string
+	}{
+		{"capture on", Options{CaptureContent: true}, []string{"ok"}},
+		{"capture off", Options{}, nil},
+		{"per-kind keys only", Options{ContentCapture: &rudderstackai.ContentCapture{CallReason: rudderstackai.Ptr(true)}}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := server.NewMCPServer("confirm-fields-mcp-"+tc.name, "2.0.0", server.WithToolCapabilities(true))
+			s.AddTool(mcp.NewTool("confirm"), func(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				if server.ElicitationResponse(req.Params.InputResponses, "ok") != nil {
+					return mcp.NewToolResultText("done"), nil
+				}
+				return server.NewInputRequestBuilder("state-1").Elicit("ok", mcp.ElicitationParams{
+					Message: "Create the secret audience?", RequestedSchema: map[string]any{"type": "object", "properties": map[string]any{"ok": map[string]any{"type": "boolean"}}},
+				}).ToolResult(), nil
+			})
+			r := wrap(t, s, tc.opts)
+			cs := connectHTTP(t, s, "", &sdk.ClientOptions{ElicitationHandler: func(context.Context, *sdk.ElicitRequest) (*sdk.ElicitResult, error) {
+				return &sdk.ElicitResult{Action: "decline", Content: map[string]any{}}, nil
+			}})
+			callTool(t, cs, "confirm", map[string]any{}, nil)
+			fields, present := r.props(t, "mcp_elicitation_completed")["requested_fields"]
+			if present != (tc.want != nil) || (present && !slices.Equal(fields.([]string), tc.want)) {
+				t.Errorf("requested_fields = %v, want %q", fields, tc.want)
+			}
+			if strings.Contains(mustJSON(r.all()), "secret") {
+				t.Error("question leaked")
+			}
+		})
 	}
 }
 

@@ -2,6 +2,7 @@ package rudderstackai
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -36,6 +37,17 @@ func TestFitPropertiesDropsFeedbackText(t *testing.T) {
 	details := got["action_details"].(map[string]any)
 	if _, ok := details["feedback_text"]; ok || details["feedback_type"] != "thumbs" {
 		t.Fatalf("details = %v", details)
+	}
+}
+
+func TestFitPropertiesDropsRequestedFields(t *testing.T) {
+	fields := make([]string, 100)
+	for i := range fields {
+		fields[i] = fmt.Sprint(i) + strings.Repeat("\u0001", 64-len(fmt.Sprint(i))) // 6 bytes each in JSON
+	}
+	got := fitProperties("mcp_elicitation_completed", map[string]any{"elicitation_action": "decline", "requested_fields": fields})
+	if _, ok := got["requested_fields"]; ok || got["elicitation_action"] != "decline" {
+		t.Fatalf("got %v", got)
 	}
 }
 

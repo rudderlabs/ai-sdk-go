@@ -279,6 +279,10 @@ func check(messages []*Object, sch *schemas, opts options, out io.Writer) (int, 
 			if opts.capture.intentSummaryOff() && props.Has("intent_summary") {
 				leaked = append(leaked, "intent_summary")
 			}
+			// Only the default chain sends it; scoped to the event, so app properties of that name elsewhere pass.
+			if !opts.capture.key("default") && name == "mcp_elicitation_completed" && props.Has("requested_fields") {
+				leaked = append(leaked, "requested_fields")
+			}
 			if len(leaked) > 0 {
 				fail("%s: content sent with capture off: %s", where, reprList(sortedSet(leaked)))
 			}

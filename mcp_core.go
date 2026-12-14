@@ -167,6 +167,8 @@ type pendingInput struct {
 	// position is the input_required leg's call_index and ms_since_previous_call, which the
 	// retry that completes the call takes over: the leg sends no event, so it leaves no gap.
 	position map[string]any
+	// requestedFields are kept instead of the schema, so the retry sends them.
+	requestedFields []string
 }
 
 func newServerState() *serverState {
@@ -930,7 +932,7 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 		extra["error_type"] = o.ErrorType
 	case o.InputRequired:
 		// A 2026-07-28 input_required leg: the call goes on in the client's retry.
-		rc.inputRequired(o.InputKeys, o.RequestState)
+		rc.inputRequired(o.InputKeys, o.InputParams, o.RequestState)
 		return
 	case o.Result == nil:
 		status = "error"
@@ -958,12 +960,15 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 
 		if requests, ok := result["inputRequests"].(map[string]any); ok {
 			var keys []string
+			params := map[string]mcpbridge.ElicitParams{}
 			for key, value := range requests {
 				if m, _ := value.(map[string]any); m["method"] == "elicitation/create" {
 					keys = append(keys, key)
+					p, _ := m["params"].(map[string]any)
+					params[key] = mcpbridge.ElicitParams{Mode: str(p["mode"]), RequestedSchema: p["requestedSchema"]}
 				}
 			}
-			rc.inputRequired(keys, str(result["requestState"]))
+			rc.inputRequired(keys, params, str(result["requestState"]))
 			return
 		}
 		for k, v := range resultStats(result, size) {
@@ -1273,9 +1278,15 @@ func (rc *reqCtx) inputKey(key, requestState string) string {
 	return rc.CallerKey(append(slices.Clone(scope), rc.rawToolName, key)...)
 }
 
-func (rc *reqCtx) inputRequired(keys []string, requestState string) {
+func (rc *reqCtx) inputRequired(keys []string, params map[string]mcpbridge.ElicitParams, requestState string) {
 	var notices []func()
 	defer func() { deliverMapNotices(notices) }()
+	fields := make([][]string, len(keys))
+	if rc.opts.capture().Fallback {
+		for i, key := range keys {
+			fields[i] = requestedFields(params[key])
+		}
+	}
 	var position map[string]any
 	if t := rc.tool; t != nil {
 		for _, k := range []string{"call_index", "ms_since_previous_call"} {
@@ -1289,9 +1300,9 @@ func (rc *reqCtx) inputRequired(keys []string, requestState string) {
 	}
 	rc.st.Lock()
 	defer rc.st.Unlock()
-	for _, key := range keys {
+	for i, key := range keys {
 		notices = append(notices, rc.st.inputRequired.setSilent(rc.inputKey(key, requestState), pendingInput{
-			start: time.Now(), requestID: rc.requestID, position: position,
+			start: time.Now(), requestID: rc.requestID, position: position, requestedFields: fields[i],
 		}))
 	}
 }
@@ -1317,6 +1328,7 @@ func (rc *reqCtx) inputResponses(answers []mcpbridge.Answer, requestState string
 			e.duration = time.Since(pending.start)
 			e.hasDuration = true
 			e.requestID = pending.requestID
+			e.requestedFields = pending.requestedFields
 			if position == nil {
 				position = pending.position
 			}
@@ -1335,6 +1347,8 @@ type elicitation struct {
 	hasDuration bool
 	toolName    string
 	requestID   string
+	// requestedFields is nil unless content capture's default is on.
+	requestedFields []string
 }
 
 // Elicited records an elicitation that reached the client, or one rejected before sending.
@@ -1344,8 +1358,13 @@ func (w *wrapped) Elicited(call mcpbridge.Call, e mcpbridge.Elicitation) {
 		rc = nil
 	}
 	el := elicitation{action: e.Action, errorType: e.ErrorType, duration: e.Duration, hasDuration: e.HasDuration}
+	opts := w.opts.Load()
 	if rc != nil {
 		el.toolName, el.requestID = rc.toolName, rc.requestID
+		opts = rc.opts
+	}
+	if opts.capture().Fallback {
+		el.requestedFields = requestedFields(e.Params)
 	}
 	w.elicitationCompleted(rc, el)
 }
@@ -1371,6 +1390,9 @@ func (w *wrapped) elicitationCompleted(rc *reqCtx, e elicitation) {
 		p["duration_ms"] = e.duration.Milliseconds()
 	}
 	put(p, "error_type", e.errorType)
+	if len(e.requestedFields) > 0 {
+		p["requested_fields"] = e.requestedFields
+	}
 	emit(opts.Analytics, "mcp_elicitation_completed", whom, p)
 }
 
@@ -1657,6 +1679,34 @@ func registeredArgumentNames(schema map[string]any, list []string) []string {
 		}
 	}
 	return out[:min(len(out), maxListItems)]
+}
+
+// requestedFields is requested_fields of a form elicitation (spec/fixtures/mcp-requested-fields-v0.1.json):
+// the top-level property names of its requestedSchema in code point order, each cut to maxLabelLength
+// code points, deduplicated, at most maxListItems. The server builds this schema at call time, so a
+// name the built-in rules would mask, whole or cut, is left out. nil when none is left.
+func requestedFields(p mcpbridge.ElicitParams) []string {
+	if p.Mode == "url" {
+		return nil
+	}
+	schema, _ := p.RequestedSchema.(map[string]any)
+	props, ok := schema["properties"].(map[string]any)
+	if !ok { // a schema of the app's own types: read as the library sends it
+		schema, _ = toJSONValue(p.RequestedSchema).(map[string]any)
+		props, _ = schema["properties"].(map[string]any)
+	}
+	var out []string
+	for _, name := range slices.Sorted(maps.Keys(props)) {
+		if len(out) == maxListItems {
+			break
+		}
+		cut := capText(name, maxLabelLength)
+		if masked, ok := MaskText(name); !ok || masked != name || hasSensitive(cut) || (len(out) > 0 && cut == out[len(out)-1]) {
+			continue
+		}
+		out = append(out, cut)
+	}
+	return out
 }
 
 // protocolVersion keeps a YYYY-MM-DD version and maps any other text to "unknown".

@@ -853,7 +853,8 @@ func RequestElicitation(ctx context.Context, s *server.MCPServer, request mcp.El
 			return
 		}
 		c, _ := ctx.Value(callKey{}).(mcpbridge.Call)
-		e := mcpbridge.Elicitation{Action: "cancel", Duration: time.Since(start), HasDuration: true}
+		e := mcpbridge.Elicitation{Action: "cancel", Duration: time.Since(start), HasDuration: true,
+			Params: mcpbridge.ElicitParams{Mode: request.Params.Mode, RequestedSchema: request.Params.RequestedSchema}}
 		switch {
 		case errors.Is(err, server.ErrElicitationNotSupported), errors.Is(err, server.ErrNoActiveSession):
 			e.ErrorType, e.HasDuration = "invalid_request", false

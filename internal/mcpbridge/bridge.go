@@ -113,10 +113,17 @@ type Outcome struct {
 	// ContextCancelled preserves the base cancellation check after decoding the result.
 	ContextCancelled bool
 	// InputRequired reports a 2026-07-28 input_required result; InputKeys are its elicitation
-	// keys.
+	// keys, InputParams their params by key.
 	InputRequired bool
 	InputKeys     []string
+	InputParams   map[string]ElicitParams
 	RequestState  string
+}
+
+// ElicitParams are the parts of an elicitation's params that requested_fields reads.
+type ElicitParams struct {
+	Mode            string
+	RequestedSchema any
 }
 
 // Elicitation is one finished server-to-client elicitation.
@@ -124,6 +131,7 @@ type Elicitation struct {
 	Action, ErrorType string
 	Duration          time.Duration
 	HasDuration       bool
+	Params            ElicitParams
 }
 
 type Server interface {
