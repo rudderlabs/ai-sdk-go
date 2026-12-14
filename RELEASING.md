@@ -23,3 +23,22 @@ The repository holds several Go modules (see `go.work`): the core `github.com/ru
 Each integration's `go.mod` requires a core release and replaces it with `../` for development; consumers ignore the replace. Each of those `require` lines carries an `x-release-please-version` marker, and the core package lists the integration `go.mod` files in `extra-files`. Every release PR that bumps the core therefore also raises each integration's core requirement to the new core version, so both tags point at a commit where the integrations require the core they were built against. The replace means the release PR builds before the core tag exists, and `go.sum` needs no change because a replaced module has no checksum entry. The untagged `examples` and `internal/conformance` modules carry the same marker, because `go mod tidy` raises their direct core requirement to match the integrations they use. Keep the marker on any new module's core `require` line and add its `go.mod` to the core's `extra-files`.
 
 If release-please ever starts from the wrong commit, set `"bootstrap-sha"` in `release-please-config.json` to the commit of the last release and remove it after the next release PR.
+
+## Test release tagging locally
+
+From the repository root, use Node.js 24 and npm to install the release-please action's locked dependencies in a temporary directory. The test itself runs offline and does not create GitHub releases or tags.
+
+```sh
+(
+  set -eu
+  action_sha=$(sed -n 's/.*uses: googleapis\/release-please-action@\([0-9a-f]\{40\}\).*/\1/p' .github/workflows/release-please.yml)
+  test -n "$action_sha"
+  deps=$(mktemp -d)
+  trap 'rm -rf "$deps"' EXIT
+  for file in package.json package-lock.json; do
+    curl -fsSL "https://raw.githubusercontent.com/googleapis/release-please-action/$action_sha/$file" -o "$deps/$file"
+  done
+  (cd "$deps" && npm ci --ignore-scripts --omit=dev --no-audit --no-fund --cache ./cache)
+  NODE_PATH="$deps/node_modules" node --test .github/scripts/release-please_test.cjs
+)
+```
