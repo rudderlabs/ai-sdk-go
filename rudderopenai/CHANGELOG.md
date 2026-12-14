@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.6](https://github.com/rudderlabs/ai-sdk-go/compare/rudderopenai/v0.6.5...rudderopenai/v0.6.6) (2026-12-14)
+
+
+### Miscellaneous
+
+* release main ([#160](https://github.com/rudderlabs/ai-sdk-go/issues/160)) ([d38959b](https://github.com/rudderlabs/ai-sdk-go/commit/d38959bf44c62cc435d796a857db04a35c640529))
+
 ## [0.6.5](https://github.com/rudderlabs/ai-sdk-go/compare/rudderopenai/v0.6.4...rudderopenai/v0.6.5) (2026-12-11)
 
 
