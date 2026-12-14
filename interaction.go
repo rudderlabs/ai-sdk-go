@@ -2518,7 +2518,8 @@ func evaluateToolRule(rule ToolEventRule, t recordedTool, capture capture.Resolv
 			}
 		}
 	}
-	// Rule callbacks see the originals above. Encoding sees their detached report snapshots.
+	// Rule callbacks see the originals above. Encoding reads what they returned, reusing the
+	// reports' serializer output.
 	properties := captureProperties(custom, captureSeed{memo: t.argsContent.memo, layouts: t.argsContent.layouts}, captureSeed{memo: t.resultContent.memo, layouts: t.resultContent.layouts})
 	resultSize := -1
 	if t.hasResult {

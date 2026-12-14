@@ -264,6 +264,10 @@ type walk struct {
 	usedSerializer bool
 	incomplete     bool
 	memo           map[visit]any
+	// Rule properties: the memos of the reports a rule's inputs came from, and 1 + the index of
+	// the one that copied the container being walked (0 outside any).
+	seeds  []map[visit]any
+	seedAt int
 
 	budget bool // the walk keeps at most maxWalkNodes values of each captured value
 	fields bool // the root map holds separate captured values, each with its own budget
@@ -626,8 +630,13 @@ func resolveCapture(v any, seeds []captureSeed, budget, fields bool) (any, *walk
 		if len(seed.memo) > 0 {
 			w.usedSerializer = true
 		}
+		// Only serializer output is reused: it runs once per report. A plain container is
+		// captured as returned, since the app may have changed it since the report.
+		w.seeds = append(w.seeds, seed.memo)
 		for key, value := range seed.memo {
-			w.memo[key] = value
+			if serializes(key.typ) {
+				w.memo[key] = value
+			}
 		}
 		for p, lay := range seed.layouts {
 			if w.layouts == nil {
@@ -1392,12 +1401,36 @@ func (w *walk) seed(rv reflect.Value, captured any, depth int) {
 			}
 		}
 	case reflect.Slice, reflect.Array:
-		if list, ok := captured.([]any); ok {
-			for n := 0; n < min(rv.Len(), len(list)); n++ {
+		// A copy that left an item out no longer lines up with the original by position.
+		if list, ok := captured.([]any); ok && len(list) == rv.Len() {
+			for n := range list {
 				w.seed(rv.Index(n), list[n], depth+1)
 			}
 		}
 	}
+}
+
+func serializes(t reflect.Type) bool { return t.Implements(marshalerType) || t.Implements(textType) }
+
+// within looks up the serializer values under a container in the last report that copied it
+// first: a value two reports serialized keeps the output of the one its container came from.
+func (w *walk) within(key visit) (restore func()) {
+	at := w.seedAt
+	for n := len(w.seeds); n > 0; n-- {
+		if _, ok := w.seeds[n-1][key]; ok {
+			w.seedAt = n
+			break
+		}
+	}
+	return func() { w.seedAt = at }
+}
+
+func (w *walk) seeded(key visit) (any, bool) {
+	if w.seedAt == 0 || !serializes(key.typ) {
+		return nil, false
+	}
+	value, ok := w.seeds[w.seedAt-1][key]
+	return value, ok
 }
 
 func serializerIdentity(rv reflect.Value) (visit, bool) {
@@ -1517,6 +1550,10 @@ func (w *walk) custom(rv reflect.Value) (any, bool) {
 	}
 	key, stable := serializerMemoIdentity(rv, target)
 	if stable {
+		if value, seen := w.seeded(key); seen {
+			w.memoHits++
+			return value, true
+		}
 		if value, seen := w.memo[key]; seen {
 			w.memoHits++
 			return value, true
@@ -1650,6 +1687,10 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 	w.written = nil
 	if w.serializers && w.decoded == 0 {
 		if key, stable := serializerIdentity(rv); stable {
+			if value, seen := w.seeded(key); seen {
+				w.memoHits++
+				return value, true
+			}
 			if value, seen := w.memo[key]; seen {
 				w.memoHits++
 				return value, true
@@ -1723,6 +1764,9 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		return nil, false
 	}
 	defer w.leave(key)
+	if w.seeds != nil && key.ptr != nil {
+		defer w.within(key)()
+	}
 	cacheKey := key
 	if cacheKey.ptr == nil && rv.Kind() == reflect.Slice && rv.Cap() > 0 {
 		cacheKey = visit{ptr: rv.UnsafePointer(), typ: t} // an empty list can still carry a layout
