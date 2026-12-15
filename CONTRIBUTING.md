@@ -69,7 +69,7 @@ Module minimums and dependency resolution: [Compatibility](docs/integrations.md#
 ## Tooling choices
 
 - **golangci-lint v2** with the standard linter set plus revive and misspell, and gofmt/goimports as formatters (`.golangci.yml`).
-- **govulncheck** reports only vulnerabilities in code paths the module actually calls.
+- **govulncheck** reports only vulnerabilities in code paths the module actually calls. CI also runs **osv-scanner** across every lockfile and blocks high, critical or unrated advisories unless explicitly skipped.
 - **release-please** (manifest mode, `go` release type) for versioning and changelogs, as in `ai-sdk-node` and `ai-sdk-python`.
 
 ## Commits and pull requests

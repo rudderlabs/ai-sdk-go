@@ -1,5 +1,7 @@
 # RudderStack AI SDK for Go
 
+[![CI](https://github.com/rudderlabs/ai-sdk-go/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/rudderlabs/ai-sdk-go/actions/workflows/ci.yml) [![Go Reference](https://pkg.go.dev/badge/github.com/rudderlabs/ai-sdk-go.svg)](https://pkg.go.dev/github.com/rudderlabs/ai-sdk-go)
+
 ## What it is
 
 AI product events for Go services, sent through your RudderStack Go client using the
