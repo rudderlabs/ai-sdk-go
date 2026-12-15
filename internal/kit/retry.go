@@ -230,7 +230,7 @@ func (a *attempt) contextDone() {
 	if a.closed.Load() {
 		a.mu.Lock()
 		if a.grace == nil {
-			a.grace = time.AfterFunc(a.retryGrace(), a.settleIfTaken)
+			a.grace = time.AfterFunc(retryGrace, a.settleIfTaken)
 		}
 		a.mu.Unlock()
 		return
