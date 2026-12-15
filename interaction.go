@@ -2088,7 +2088,7 @@ func mergeCallTwin(kept, later *recordedCall, preferRegisteredPrices bool) {
 	if later.finishReason != "" && finishErrors[kept.finishReason] != "length" {
 		kept.finishReason = later.finishReason
 	}
-	keepRegistered := preferRegisteredPrices && kept.costSource == costRegistered
+	keepRegistered := preferRegisteredPrices && kept.costSource == costRegistered && (kept.inputTokens > 0 || kept.outputTokens > 0)
 	if kept.errorType != "" {
 		kept.costReplaced = kept.errorType != "cancelled" && replacedCost != nil
 		if kept.costReplaced {

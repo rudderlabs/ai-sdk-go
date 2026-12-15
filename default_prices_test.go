@@ -225,22 +225,25 @@ func TestPreferRegisteredPricesTwins(t *testing.T) {
 		errorType  string
 		spanCost   *float64
 		wrapCost   *float64
+		wrapInput  int
 		wantCost   *float64
 		wantSource string
 	}{
-		{"success span first", true, true, "", Ptr(0.5), nil, Ptr(3.0), costRegistered},
-		{"success wrapper first", true, false, "", Ptr(0.5), nil, Ptr(3.0), costRegistered},
-		{"success off", false, true, "", Ptr(0.5), nil, Ptr(0.5), costReported},
-		{"failure span first", true, true, "api_error", Ptr(0.5), Ptr(0.5), Ptr(3.0), costRegistered},
-		{"failure wrapper first", true, false, "api_error", Ptr(0.5), Ptr(0.5), Ptr(3.0), costRegistered},
-		{"failure off", false, true, "api_error", nil, Ptr(0.5), Ptr(0.5), costReported},
-		{"failure without reported cost", true, true, "api_error", nil, nil, nil, ""},
+		{"success span first", true, true, "", Ptr(0.5), nil, 1_000_000, Ptr(3.0), costRegistered},
+		{"success wrapper first", true, false, "", Ptr(0.5), nil, 1_000_000, Ptr(3.0), costRegistered},
+		{"success off", false, true, "", Ptr(0.5), nil, 1_000_000, Ptr(0.5), costReported},
+		{"zero tokens span first", true, true, "", Ptr(0.5), nil, 0, Ptr(0.5), costReported},
+		{"zero tokens wrapper first", true, false, "", Ptr(0.5), nil, 0, Ptr(0.5), costReported},
+		{"failure span first", true, true, "api_error", Ptr(0.5), Ptr(0.5), 1_000_000, Ptr(3.0), costRegistered},
+		{"failure wrapper first", true, false, "api_error", Ptr(0.5), Ptr(0.5), 1_000_000, Ptr(3.0), costRegistered},
+		{"failure off", false, true, "api_error", nil, Ptr(0.5), 1_000_000, Ptr(0.5), costReported},
+		{"failure without reported cost", true, true, "api_error", nil, nil, 1_000_000, nil, ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			r := setupAI(t, WithPreferRegisteredPrices(test.prefer))
 			mustPrice(t, "m", rate(3, 0))
 			span := LLMCall{Provider: "openai", Model: "m", Integration: "tracing", ResponseID: "twin", UsageUnknown: true, CostUSD: test.spanCost}
-			wrapper := LLMCall{Provider: "openai", Model: "m", Integration: "openai", ResponseID: "twin", InputTokens: 1_000_000, ErrorType: test.errorType, CostUSD: test.wrapCost}
+			wrapper := LLMCall{Provider: "openai", Model: "m", Integration: "openai", ResponseID: "twin", InputTokens: test.wrapInput, ErrorType: test.errorType, CostUSD: test.wrapCost}
 			if test.wantCost == nil {
 				span.UsageUnknown, span.InputTokens = false, 1_000_000
 			}
@@ -270,6 +273,7 @@ func TestPreferRegisteredPricesRestoreFailedPendingCall(t *testing.T) {
 		t.Fatal("pause did not capture the pending call")
 	}
 	auditAssertSubset(t, snapshot.PendingCalls[0], map[string]any{"cost_usd": 3.0, "cost_source": costRegistered, "cost_explicit": nil})
+	snapshot.PendingCalls[0]["cost_explicit"] = false
 	var stored PausedInteraction
 	if err := json.Unmarshal([]byte(mustJSON(snapshot)), &stored); err != nil {
 		t.Fatal(err)
