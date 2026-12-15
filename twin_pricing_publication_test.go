@@ -51,21 +51,21 @@ func TestPauseCaptureClosesBeforeTwinPricingSettles(t *testing.T) {
 			<-releaseCapture
 		}
 		return text, nil
-	}), WithCredits(func(call CreditCall) (*float64, error) {
-		if call.InputTokens == 100 {
+	}), WithPrices(map[string]ModelPrice{"m": rate(10_000, 0)}), WithCredits(func(call CreditCall) (*float64, error) {
+		if call.InputTokens == 100 && *call.CostUSD == 0.5 {
 			close(pricing)
 			<-releasePricing
 		}
-		return Ptr(float64(call.InputTokens)), nil
+		return Ptr(100 * *call.CostUSD), nil
 	}))
 	_, turn := StartInteraction(t.Context(), InteractionOptions{UserID: "u"})
-	span := sdk6111TwinWindow(LLMCall{Provider: "openai", Model: "m", ResponseID: "twin", Integration: "tracing", InputTokens: 10})
+	span := sdk6111TwinWindow(LLMCall{Provider: "openai", Model: "m", ResponseID: "twin", Integration: "tracing", InputTokens: 10, CostUSD: Ptr(0.5)})
 	turn.RecordCall(span)
 	paused, recorded := make(chan bool, 1), make(chan bool, 1)
 	go func() { _, ok := turn.Pause(PauseOptions{ResponseText: "paused answer"}); paused <- ok }()
 	<-capturing
 	wrapper := span
-	wrapper.Integration, wrapper.InputTokens = IntegrationOpenAI, 100
+	wrapper.Integration, wrapper.InputTokens, wrapper.CostUSD = IntegrationOpenAI, 100, nil
 	go func() { recorded <- turn.RecordCall(wrapper) }()
 	<-pricing
 	close(releaseCapture)
@@ -76,14 +76,14 @@ func TestPauseCaptureClosesBeforeTwinPricingSettles(t *testing.T) {
 		t.Fatalf("pause=%t admitted=%t", pauseOK, admitted)
 	}
 	turn.End(EndOptions{})
-	auditAssertSubset(t, pausedResponse, map[string]any{"llm_call_count": 1, "total_input_tokens": 10, "total_credits": 10})
-	auditAssertSubset(t, lastResponse(t, recorder), map[string]any{"llm_call_count": 1, "total_input_tokens": 100, "total_credits": 100})
+	auditAssertSubset(t, pausedResponse, map[string]any{"llm_call_count": 1, "total_input_tokens": 10, "total_cost_usd": 0.5, "total_credits": 50})
+	auditAssertSubset(t, lastResponse(t, recorder), map[string]any{"llm_call_count": 1, "total_input_tokens": 100, "total_cost_usd": 1, "total_credits": 100})
 	calls := recorder.named("ai_llm_response_received")
 	if len(calls) != 2 {
 		t.Fatalf("got %d call events, want one per segment", len(calls))
 	}
-	auditAssertSubset(t, calls[0].Properties, map[string]any{"input_tokens": 10, "credits": 10})
-	auditAssertSubset(t, calls[1].Properties, map[string]any{"input_tokens": 100, "credits": 100})
+	auditAssertSubset(t, calls[0].Properties, map[string]any{"input_tokens": 10, "cost_usd": 0.5, "credits": 50})
+	auditAssertSubset(t, calls[1].Properties, map[string]any{"input_tokens": 100, "cost_usd": 1, "credits": 100})
 }
 
 func TestTerminalTwinDoesNotPublishDiscardedIndexOrAnswer(t *testing.T) {

@@ -1692,7 +1692,10 @@ func (i *Interaction) priceTwinLocked(twin, later *recordedCall, c config) bool 
 	if merged != twin {
 		twin.pricingStaged = nil
 		if !slices.Contains(i.calls, twin) {
-			later.credits = merged.credits
+			i.priceCallCreditsLocked(later, c.credits)
+			if i.ended {
+				return false
+			}
 			i.prepareCallLocked(later)
 			i.admitCallLocked(later, c)
 			return true
