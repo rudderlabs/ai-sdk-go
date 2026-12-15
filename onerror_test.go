@@ -201,6 +201,27 @@ func TestUnencodableActionDetailDropsOnlyItsKey(t *testing.T) {
 	}
 }
 
+// cyclingJSON fails after making m refer to itself, as a serializer with side effects could.
+type cyclingJSON struct{ m map[string]any }
+
+func (c cyclingJSON) MarshalJSON() ([]byte, error) {
+	c.m["self"] = c.m
+	return nil, errors.New("fails")
+}
+
+// A detail a failing serializer made cyclic is dropped, not copied until the stack runs out.
+func TestDetailMadeCyclicIsDropped(t *testing.T) {
+	r := setupAI(t)
+	for range 16 {
+		detail := map[string]any{"v": "ok"}
+		TrackAction(context.Background(), TrackActionOptions{UserID: "u", InteractionID: "i", ConversationID: "c", ActionType: ActionCopiedResponse,
+			ActionDetails: map[string]any{"detail": detail, "bad": cyclingJSON{detail}}})
+	}
+	if n := len(r.named("ai_user_action")); n != 16 {
+		t.Fatalf("actions sent = %d", n)
+	}
+}
+
 // An action the client or sampling drops runs no detail serializer, as before.
 func TestDroppedActionRunsNoDetailSerializer(t *testing.T) {
 	for name, opt := range map[string]ConfigOption{"sampled out": WithSampleRates(map[string]float64{"ai_user_action": 0}), "no client": WithAnalytics(nil)} {
