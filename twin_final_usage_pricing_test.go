@@ -44,7 +44,7 @@ func TestFailedSpanSuccessfulWrapperPricesFinalUsage(t *testing.T) {
 
 func TestTwinLateReportedCostRepricesWrapperUsage(t *testing.T) {
 	t.Run("derived", func(t *testing.T) { testTwinLateReportedCost(t, nil, nil, 100) })
-	t.Run("explicit-during-retry", func(t *testing.T) { testTwinLateReportedCost(t, nil, Ptr(7.0), 7) })
+	t.Run("explicit-during-merged-hook", func(t *testing.T) { testTwinLateReportedCost(t, nil, Ptr(7.0), 7) })
 	t.Run("explicit-zero-with-both-costs", func(t *testing.T) { testTwinLateReportedCost(t, Ptr(0.5), Ptr(0.0), 0) })
 }
 
@@ -71,7 +71,7 @@ func TestTwinSpanHookOverlapsWrapper(t *testing.T) {
 			turn.RecordCall(span)
 			turn.End(EndOptions{})
 
-			wantCredits, wantAttempts := 100.0, 3
+			wantCredits, wantAttempts := 100.0, 2
 			if explicit {
 				wantCredits, wantAttempts = 0, 1
 			}
@@ -86,10 +86,9 @@ func TestTwinSpanHookOverlapsWrapper(t *testing.T) {
 				t.Fatalf("pricing inputs = %+v, want %d attempts", priced, wantAttempts)
 			}
 			if !explicit {
-				want := priced[1]
-				want.CostUSD, want.CostSource = span.CostUSD, costReported
-				if !reflect.DeepEqual(priced[2], want) {
-					t.Fatalf("retried basis = %+v, want %+v", priced[2], want)
+				basis := priced[1]
+				if basis.InputTokens != 100 || basis.CostSource != costReported || basis.CostUSD == nil || *basis.CostUSD != 0.5 || basis.CallPurpose != wrapper.CallPurpose {
+					t.Fatalf("merged basis = %+v, want wrapper usage and purpose with span cost", basis)
 				}
 			}
 		})
@@ -147,7 +146,7 @@ func testTwinLateReportedCost(t *testing.T, wrapperCost, explicit *float64, want
 		if len(priced) == 1 {
 			turn.RecordCall(span)
 		}
-		if len(priced) == 3 && explicit != nil {
+		if len(priced) == 2 && explicit != nil {
 			span.Credits = explicit
 			turn.RecordCall(span)
 		}
@@ -167,12 +166,12 @@ func testTwinLateReportedCost(t *testing.T, wrapperCost, explicit *float64, want
 	want := map[string]any{"input_tokens": 100, "cost_usd": 0.5, "cost_source": costReported, "credits": wantCredits}
 	auditAssertSubset(t, events[0].Properties, want)
 	auditAssertSubset(t, rows[0], want)
-	if len(priced) != 3 || priced[2].InputTokens != 100 || priced[2].CostSource != costReported || priced[2].CostUSD == nil || *priced[2].CostUSD != 0.5 || priced[2].CallPurpose != span.CallPurpose {
-		t.Fatalf("pricing inputs = %+v, want a retry with wrapper usage and span purpose", priced)
+	if len(priced) != 2 || priced[1].InputTokens != 100 || priced[1].CostSource != costReported || priced[1].CostUSD == nil || *priced[1].CostUSD != 0.5 || priced[1].CallPurpose != span.CallPurpose {
+		t.Fatalf("pricing inputs = %+v, want one merged attempt with wrapper usage and span purpose", priced)
 	}
 }
 
-func TestTwinFailedRetryMatchesSequential(t *testing.T) {
+func TestTwinFailedMergedPricingMatchesSequential(t *testing.T) {
 	for _, failure := range []string{"error", "panic", "invalid"} {
 		t.Run(failure, func(t *testing.T) {
 			var sequentialBasis CreditCall
@@ -211,18 +210,14 @@ func TestTwinFailedRetryMatchesSequential(t *testing.T) {
 					turn.RecordCall(wrapper)
 					turn.End(EndOptions{})
 
-					wantAttempts := 2
-					if overlap {
-						wantAttempts = 3
-					}
-					if len(priced) != wantAttempts || len(notices) != 1 || notices[0].Kind != KindUserCallback || notices[0].Where != "credits" {
-						t.Fatalf("pricing inputs=%+v notices=%+v; want %d attempts and one credits error", priced, notices, wantAttempts)
+					if len(priced) != 2 || len(notices) != 1 || notices[0].Kind != KindUserCallback || notices[0].Where != "credits" {
+						t.Fatalf("pricing inputs=%+v notices=%+v; want two attempts and one credits error", priced, notices)
 					}
 					basis := priced[len(priced)-1]
 					if !overlap {
 						sequentialBasis = basis
 					} else if !reflect.DeepEqual(basis, sequentialBasis) {
-						t.Fatalf("retried basis=%+v; want sequential basis=%+v", basis, sequentialBasis)
+						t.Fatalf("merged basis=%+v; want sequential basis=%+v", basis, sequentialBasis)
 					}
 					response := r.response(t)
 					auditAssertSubset(t, response, map[string]any{"llm_call_count": 1, "total_input_tokens": 100, "total_cost_usd": 0.5, "total_cost_source": costReported})

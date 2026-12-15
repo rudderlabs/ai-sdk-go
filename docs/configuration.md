@@ -257,9 +257,13 @@ See [Product trace ID](tracing.md#product-trace-id).
 
 When `CreditCall.CostUSD` is set, `CreditCall.CostSource` is `reported`, `registered` or `default`; otherwise it is empty. For example, return nil for `default` if you don't want to convert a list-price estimate to credits.
 
-Credits retries preserve the newest retained call usage and metadata when a hook re-enters and matches a twin. The published credits belong to that same usage and metadata.
+When a wrapper report and tracing span describe the same call, the SDK merges them before pricing the merged usage, metadata, and reported cost. The merge discards earlier hook-calculated credits and ignores any in-flight result for the old input. Explicit credits from either report, including zero, take precedence.
 
-The credits hook must be side-effect free and idempotent. It may run again if usage or pricing metadata changes during the hook, through re-entry or concurrent enrichment. After 3 attempts, continued changes omit credits and report `credits_unstable` with `where: credits`. A failing hook instead reports `user_callback`.
+While a first report's credits hook runs, the report is available for twin matching but does not count toward usage or call limits unless its twin arrives. End does not wait for pricing: results from hooks already running when End starts are discarded. Reports submitted by response capture can still be priced.
+
+The credits hook must be side-effect free and idempotent. It may run again if usage or pricing metadata changes, through re-entry or concurrent enrichment. Each unsettled pricing episode has three attempts. A twin arriving during pricing shares the in-flight episode's budget; a twin or enrichment arriving after pricing settles gets a fresh budget. If pricing input changes after the budget is spent, the SDK omits calculated credits and reports `credits_unstable` with `where: credits`. A failing hook reports `user_callback`.
+
+Known limit: a same-source duplicate whose hook started before the twin merge can update `BYOK` or `FallbackUsed` after merging without triggering repricing. Calculated credits may then reflect the earlier metadata.
 
 The SDK ships default list prices from [genai-prices](https://github.com/pydantic/genai-prices) (MIT; see `THIRD-PARTY-NOTICES`). They refresh about monthly and ship in regular releases, so models released since your SDK version may have no default price. A provider, gateway or framework-reported cost wins. Next come your registered prices, then the defaults. Use `RegisterPrice` to override a default at runtime, for example for a negotiated rate. Unpriced calls retain tokens and have no cost ([rules](events.md#cost)).
 
