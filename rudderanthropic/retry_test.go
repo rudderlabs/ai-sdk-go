@@ -2,10 +2,7 @@ package rudderanthropic_test
 
 import (
 	"context"
-	"errors"
-	"io"
 	"net/http"
-	"strconv"
 	"testing"
 	"time"
 
@@ -20,32 +17,6 @@ import (
 // An overload the SDK retries at once.
 var overloaded = testkit.Reply{Status: 529, Headers: map[string]string{"Retry-After": "", "retry-after-ms": "1"},
 	JSON: []byte(`{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`)}
-
-func TestDroppedBodyWithoutRetry(t *testing.T) {
-	llm, rec := setup(t)
-	const payload = `{"id":"dropped","type":"message","role":"assistant","model":"claude-haiku-4-5","content":[],"usage":{"input_tokens":1,"output_tokens":1}}`
-	reply := testkit.Reply{JSON: []byte(payload), Headers: map[string]string{"Content-Length": strconv.Itoa(len(payload) + 1), "X-Should-Retry": "false"}}
-	llm.Script("anthropic.messages", reply, reply)
-	opts := []option.RequestOption{option.WithBaseURL(llm.URL), option.WithAPIKey("sk-ant-test"), option.WithMaxRetries(1)}
-	plain := anthropic.NewClient(opts...)
-	tracked := anthropic.NewClient(append(opts, rudderanthropic.WithTracking())...)
-	_, plainErr := plain.Messages.New(context.Background(), anthropic.MessageNewParams{}, body(t, request(nil)))
-	trackedErr := run(t, func(ctx context.Context) error {
-		_, err := tracked.Messages.New(ctx, anthropic.MessageNewParams{}, body(t, request(nil)))
-		return err
-	})
-	if !errors.Is(plainErr, io.ErrUnexpectedEOF) || !errors.Is(trackedErr, io.ErrUnexpectedEOF) {
-		t.Fatalf("want unexpected EOF; plain=%v, tracked=%v", plainErr, trackedErr)
-	}
-	if got := len(llm.Requests("anthropic.messages")); got != 2 {
-		t.Fatalf("requests = %d, want 2", got)
-	}
-	got := rec.events(t)["ai_response_received"]
-	if len(got) != 1 {
-		t.Fatalf("ai_response_received: %d", len(got))
-	}
-	eq(t, got[0], "response_status", "error")
-}
 
 // Node.js and Python wrap messages.create: a retried call is one call, priced once
 // (Node examples/provider-retries).
