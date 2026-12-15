@@ -9,7 +9,7 @@ base=$1
 head=$2
 
 # The published modules; internal/conformance and examples are not published.
-modules=(. rudderopenai rudderanthropic ruddergenai rudderbedrock rudderotel cmd/aicheck)
+modules=(. rudderopenai rudderopenaiv4 rudderanthropic rudderanthropicv2 ruddergenai rudderbedrock rudderotel cmd/aicheck)
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

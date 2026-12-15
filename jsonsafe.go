@@ -32,9 +32,32 @@ func jsonSafeMap(m map[string]any) map[string]any {
 	return out
 }
 
+// jsonSafeProperties is jsonSafeMap with ai_user_action's action_details checked per key, so
+// one unencodable detail does not take the others with it.
+func jsonSafeProperties(event string, p map[string]any) map[string]any {
+	details, ok := p["action_details"].(map[string]any)
+	if event != "ai_user_action" || !ok {
+		return jsonSafeMap(p)
+	}
+	rest := maps.Clone(p)
+	delete(rest, "action_details")
+	out := jsonSafeMap(rest)
+	if details = jsonSafeMap(details); len(details) > 0 {
+		out["action_details"] = details
+	}
+	return out
+}
+
 var errUnencodable = errors.New("rudderstackai: a value could not be encoded as JSON; it was dropped")
 
-func jsonSafe(v any) (any, bool) {
+func jsonSafe(v any) (any, bool) { return jsonSafeAt(v, 0) }
+
+// jsonSafeAt encodes what lies past maxWalkDepth instead of copying it: a map an app serializer
+// made cyclic while encoding fails there as a cycle, rather than recursing until the stack runs out.
+func jsonSafeAt(v any, depth int) (any, bool) {
+	if depth >= maxWalkDepth {
+		return encodeNow(v)
+	}
 	switch x := v.(type) {
 	case nil, string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
 		return x, true
@@ -49,7 +72,7 @@ func jsonSafe(v any) (any, bool) {
 	case map[string]any:
 		out := make(map[string]any, len(x))
 		for k, e := range x {
-			c, ok := jsonSafe(e)
+			c, ok := jsonSafeAt(e, depth+1)
 			if !ok {
 				return nil, false
 			}
@@ -59,7 +82,7 @@ func jsonSafe(v any) (any, bool) {
 	case []any:
 		out := make([]any, len(x))
 		for n, e := range x {
-			c, ok := jsonSafe(e)
+			c, ok := jsonSafeAt(e, depth+1)
 			if !ok {
 				return nil, false
 			}
@@ -67,9 +90,12 @@ func jsonSafe(v any) (any, bool) {
 		}
 		return out, true
 	case []map[string]any:
+		if depth+1 >= maxWalkDepth {
+			return encodeNow(x)
+		}
 		out := make([]map[string]any, len(x))
 		for n, e := range x {
-			c, ok := jsonSafe(e)
+			c, ok := jsonSafeAt(e, depth+1)
 			if !ok {
 				return nil, false
 			}

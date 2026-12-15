@@ -20,8 +20,10 @@ version.go              SDK version, bumped by release-please
 ruddermcpgo/            mcp-go support, in the root module
 ruddertest/             Recorder: an analytics-go client that records to JSONL for the migration check, in the root module
 cmd/aicheck/            module of the aicheck migration check command, with its own copy of the schemas
-rudderopenai/ rudderanthropic/ ruddergenai/ rudderbedrock/ rudderotel/
-                        one Go module per provider integration, plus the OpenTelemetry trace_id helper
+rudderopenai/ rudderopenaiv4/ rudderanthropic/ rudderanthropicv2/ ruddergenai/ rudderbedrock/ rudderotel/
+                        one Go module per supported provider SDK major, plus the OpenTelemetry trace_id helper
+internal/openaiwire/ internal/anthropicwire/
+                        shared HTTP request, response, and stream parsing across provider SDK majors
 internal/kit/           shared HTTP interception, stream and retry handling of the integrations
 internal/hook/          the link between the integrations and the interaction internals
 internal/testkit/       mock LLM server, cassettes, schema validation for tests
@@ -34,6 +36,8 @@ examples/               module of runnable examples; each runs end to end in CI 
 Install aicheck with the [pinned migration command](docs/migration.md#checking-a-migration).
 
 `go.work` ties the modules together for development; every module also builds alone (`GOWORK=off`), as users build it.
+
+Edit OpenAI and Anthropic adapter tests in `rudderopenai/` and `rudderanthropic/`, then run `make generate-provider-tests`. CI checks that the generated v4 and v2 suites match.
 
 ## Everyday commands
 
@@ -69,7 +73,7 @@ Module minimums and dependency resolution: [Compatibility](docs/integrations.md#
 ## Tooling choices
 
 - **golangci-lint v2** with the standard linter set plus revive and misspell, and gofmt/goimports as formatters (`.golangci.yml`).
-- **govulncheck** reports only vulnerabilities in code paths the module actually calls.
+- **govulncheck** reports only vulnerabilities in code paths the module actually calls. CI also runs **osv-scanner** across every lockfile and blocks high, critical or unrated advisories unless explicitly skipped.
 - **release-please** (manifest mode, `go` release type) for versioning and changelogs, as in `ai-sdk-node` and `ai-sdk-python`.
 
 ## Commits and pull requests

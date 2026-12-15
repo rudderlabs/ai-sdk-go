@@ -320,20 +320,22 @@ func TestMCPDerivedSessionBlankAndOAuthKeys(t *testing.T) {
 // A blank Identify override is not replaced by the token's subject in events, so the key doesn't
 // borrow it either: the identity is absent and no inactivity session is derived.
 func TestMCPDerivedSessionBlankOverrideNoTokenFallback(t *testing.T) {
-	opts, err := normalizeOptions(Options{Analytics: newRecorder(t), Identify: func(context.Context, *auth.TokenInfo) (Identity, error) {
-		return Identity{UserID: " ", OAuthClientID: " "}, nil
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	st := newServerState()
-	for _, sub := range []string{"app-a", "app-b"} {
-		id := opts.identity(context.Background(), &auth.TokenInfo{UserID: sub})
-		if id.UserID != "" {
-			t.Errorf("event user = %q, want none", id.UserID)
+	for _, blank := range []string{"", " \t "} {
+		opts, err := normalizeOptions(Options{Analytics: newRecorder(t), Identify: func(context.Context, *auth.TokenInfo) (Identity, error) {
+			return Identity{UserID: " ", OAuthClientID: blank}, nil
+		}})
+		if err != nil {
+			t.Fatal(err)
 		}
-		if got, _ := st.sessionID("", "", "claude-code", nil, id, time.Unix(1_700_000_000, 0)); got != "" {
-			t.Errorf("token %s: derived session %q", sub, got)
+		st := newServerState()
+		for _, sub := range []string{"app-a", "app-b"} {
+			id := opts.identity(context.Background(), &auth.TokenInfo{UserID: sub, Extra: map[string]any{"client_id": sub}})
+			if id.UserID != "" || id.OAuthClientID != "" {
+				t.Errorf("%q: event user = %q, OAuth client = %q, want none", blank, id.UserID, id.OAuthClientID)
+			}
+			if got, _ := st.sessionID("", "", "claude-code", nil, id, time.Unix(1_700_000_000, 0)); got != "" {
+				t.Errorf("%q, token %s: derived session %q", blank, sub, got)
+			}
 		}
 	}
 }

@@ -16,7 +16,7 @@ Releases are automated with [release-please](https://github.com/googleapis/relea
 
 ## Modules
 
-The repository holds several Go modules (see `go.work`): the core `github.com/rudderlabs/ai-sdk-go` (tags `vX.Y.Z`; it includes `ruddermcpgo`), one per integration, `rudderopenai`, `rudderanthropic`, `ruddergenai`, `rudderbedrock` and `rudderotel`, and the `cmd/aicheck` command (tags `<dir>/vX.Y.Z`, as Go requires for a module in a subdirectory; the command's release-please component is therefore `cmd/aicheck`, and its first release is 0.1.0 through `initial-version`). release-please versions each from the commits under its directory. `internal/conformance` and `examples` are never tagged.
+The repository holds several Go modules (see `go.work`): the core `github.com/rudderlabs/ai-sdk-go` (tags `vX.Y.Z`; it includes `ruddermcpgo`), the integration modules `rudderopenai`, `rudderopenaiv4`, `rudderanthropic`, `rudderanthropicv2`, `ruddergenai`, `rudderbedrock` and `rudderotel`, and the `cmd/aicheck` command. Subdirectory modules use tags `<dir>/vX.Y.Z`, as Go requires. `cmd/aicheck`, `rudderopenaiv4`, and `rudderanthropicv2` start at 0.1.0 through `initial-version`. release-please versions each from the commits under its directory. `internal/conformance` and `examples` are never tagged.
 
 `cmd/aicheck` depends on no core package (`go install` cannot follow a replace), so it releases on its own; its bundled schemas are copies of `spec/`, checked by its tests.
 

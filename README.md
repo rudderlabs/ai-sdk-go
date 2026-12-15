@@ -1,5 +1,7 @@
 # RudderStack AI SDK for Go
 
+[![CI](https://github.com/rudderlabs/ai-sdk-go/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/rudderlabs/ai-sdk-go/actions/workflows/ci.yml) [![Go Reference](https://pkg.go.dev/badge/github.com/rudderlabs/ai-sdk-go.svg)](https://pkg.go.dev/github.com/rudderlabs/ai-sdk-go)
+
 ## What it is
 
 AI product events for Go services, sent through your RudderStack Go client using the
@@ -23,6 +25,13 @@ Other language SDKs: [Node.js](https://github.com/rudderlabs/ai-sdk-node), [Pyth
 ```sh
 go get github.com/rudderlabs/ai-sdk-go github.com/rudderlabs/analytics-go/v4
 go get github.com/rudderlabs/ai-sdk-go/rudderopenai # plus the integration module for each provider SDK you use
+```
+
+For the newer provider SDK majors, install the matching adapter:
+
+```sh
+go get github.com/rudderlabs/ai-sdk-go/rudderopenaiv4   # openai-go/v4
+go get github.com/rudderlabs/ai-sdk-go/rudderanthropicv2 # anthropic-sdk-go/v2
 ```
 
 See [module dependencies and tested versions](docs/integrations.md#compatibility).
@@ -88,7 +97,9 @@ See [event fields](docs/events.md) and [feedback](docs/events.md#ai_user_action)
 | Integration | Entry point | Page |
 | --- | --- | --- |
 | OpenAI | `openai.NewClient(rudderopenai.WithTracking())` | [OpenAI](docs/integrations.md#openai) |
+| OpenAI v4 | `openai.NewClient(rudderopenaiv4.WithTracking())` | [OpenAI](docs/integrations.md#openai) |
 | Anthropic | `anthropic.NewClient(rudderanthropic.WithTracking())` | [Anthropic](docs/integrations.md#anthropic) |
+| Anthropic v2 | `anthropic.NewClient(rudderanthropicv2.WithTracking())` | [Anthropic](docs/integrations.md#anthropic) |
 | Google Gen AI | `genai.ClientConfig{HTTPClient: ruddergenai.HTTPClient(nil)}` | [Google Gen AI](docs/integrations.md#google-gen-ai) |
 | Amazon Bedrock | `bedrockruntime.NewFromConfig(cfg, rudderbedrock.WithTracking())` | [Amazon Bedrock](docs/integrations.md#amazon-bedrock) |
 | Manual | `in.RecordCall(...)` | [Manual recording](docs/integrations.md#manual) |
@@ -112,7 +123,7 @@ See [event fields](docs/events.md) and [feedback](docs/events.md#ai_user_action)
 
 ## Compatibility
 
-Go 1.26.12 or later. `rudderopenai` supports `openai-go/v3` and `rudderanthropic` supports `anthropic-sdk-go` v1; `openai-go/v4` and `anthropic-sdk-go/v2` are not supported yet.
+Go 1.26.12 or later. Use `rudderopenai` for `openai-go/v3`, `rudderopenaiv4` for `openai-go/v4`, `rudderanthropic` for `anthropic-sdk-go` v1, or `rudderanthropicv2` for `anthropic-sdk-go/v2`.
 See [module dependencies, minimums and CI-tested versions](docs/integrations.md#compatibility), [provider limits](docs/integrations.md#go-platform-limits) and [MCP limits](docs/mcp.md#limits).
 
 ## Contributing, security and license

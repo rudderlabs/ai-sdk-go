@@ -75,6 +75,14 @@ type observedWriter struct {
 
 func (o *observedWriter) Unwrap() http.ResponseWriter { return o.ResponseWriter }
 
+func (o *observedWriter) WriteHeader(status int) {
+	if status == http.StatusAccepted {
+		// Legacy SSE sends 202 before dispatching the call; its response goes to the GET stream.
+		o.responses.Close()
+	}
+	o.ResponseWriter.WriteHeader(status)
+}
+
 func (o *observedWriter) Write(p []byte) (int, error) {
 	safely(o.snapshot)
 	n, err := o.ResponseWriter.Write(p)

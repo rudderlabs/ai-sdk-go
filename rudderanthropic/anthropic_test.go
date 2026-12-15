@@ -143,6 +143,44 @@ func TestMessageOutsideInteraction(t *testing.T) {
 	eq(t, p, "finish_reason", "end_turn")
 }
 
+func TestMessageWithInlineSystemInstructions(t *testing.T) {
+	llm, rec := setup(t, rudderstackai.WithLLMCallEvents(true), rudderstackai.WithCaptureContent(true))
+	llm.Script("anthropic.messages", jsonReply(t, map[string]any{
+		"id": "msg_1", "model": "claude-haiku-4-5", "stop_reason": "end_turn",
+		"content": []any{map[string]any{"type": "text", "text": "Done"}},
+	}))
+	client := newClient(llm)
+	payload := request(map[string]any{
+		"system": "Answer briefly.",
+		"messages": []any{
+			map[string]any{"role": "user", "content": "Hello"},
+			map[string]any{"role": "assistant", "content": "Hi"},
+			map[string]any{"role": "system", "content": []any{map[string]any{"type": "text", "text": "Use plain language."}}},
+			map[string]any{"role": "user", "content": "Summarize this."},
+		},
+	})
+	if err := run(t, func(ctx context.Context) error {
+		_, err := client.Messages.New(ctx, anthropic.MessageNewParams{}, body(t, payload))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	calls := rec.events(t)["ai_llm_response_received"]
+	if len(calls) != 1 {
+		t.Fatalf("ai_llm_response_received: %d", len(calls))
+	}
+	message := func(role, text string) map[string]any {
+		return map[string]any{"role": role, "parts": []any{map[string]any{"type": "text", "content": text}}}
+	}
+	eq(t, calls[0], "input_messages", []any{
+		message("system", "Answer briefly."),
+		message("user", "Hello"),
+		message("assistant", "Hi"),
+		message("system", "Use plain language."),
+		message("user", "Summarize this."),
+	})
+}
+
 func TestMessageUsageAndTools(t *testing.T) {
 	llm, rec := setup(t, rudderstackai.WithLLMCallEvents(true), rudderstackai.WithToolBreakdown(true), rudderstackai.WithCaptureContent(true))
 	llm.Script("anthropic.messages",
