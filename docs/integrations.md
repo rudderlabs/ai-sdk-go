@@ -211,7 +211,9 @@ openai-go and anthropic-sdk-go retry inside the client, below the tracking middl
 
 With `WithEmitSpans(true)`, Google GenAI retries and connection-error retries also retain one
 invocation span. Failed attempts settle after a bounded one-second retry grace even if their
-context never ends; a retry arriving later can start another span.
+context never ends; a retry arriving later can start another span. genai's default retry options
+wait one second or more between attempts, with up to a second of jitter, so under them a retry
+more than one second after a failed attempt is recorded as a separate failed call and span.
 
 A failed attempt counts as retried when the client sends it again or closes its response unread, which is how both clients behave. With spans disabled, a connection error (no response) outside an interaction is recorded per attempt. A retried failed response that a middleware added before `WithTracking` (outside it) reads is also recorded per attempt.
 
