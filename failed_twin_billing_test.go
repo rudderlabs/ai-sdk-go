@@ -11,7 +11,7 @@ import (
 func TestFailedTwinKeepsOnlyProviderAmounts(t *testing.T) {
 	for _, failure := range []string{"api_error", "timeout", "rate_limit", "cancelled"} {
 		for _, spanFirst := range []bool{false, true} {
-			for _, explicit := range []string{"", "wrapper", "span"} {
+			for _, explicit := range []string{"", "wrapper", "span", "span-cost-wrapper-zero", "wrapper-cost-span-credits"} {
 				for _, known := range []bool{false, true} {
 					t.Run(fmt.Sprintf("%s/span-first=%t/explicit=%s/known=%t", failure, spanFirst, explicit, known), func(t *testing.T) {
 						r := setupAI(t, WithLLMCallEvents(true), WithCredits(func(CreditCall) (*float64, error) { return Ptr(7.0), nil }))
@@ -29,6 +29,10 @@ func TestFailedTwinKeepsOnlyProviderAmounts(t *testing.T) {
 							wrapper.CostUSD, wrapper.Credits = Ptr(3.0), Ptr(5.0)
 						case "span":
 							span.CostUSD, span.Credits = Ptr(3.0), Ptr(5.0)
+						case "span-cost-wrapper-zero":
+							span.CostUSD, wrapper.Credits = Ptr(3.0), Ptr(0.0)
+						case "wrapper-cost-span-credits":
+							wrapper.CostUSD, span.Credits = Ptr(3.0), Ptr(5.0)
 						}
 						if spanFirst {
 							i.RecordCall(span)
@@ -52,13 +56,25 @@ func TestFailedTwinKeepsOnlyProviderAmounts(t *testing.T) {
 								t.Fatal("derived call billing", call)
 							}
 						} else {
-							if sdk6111Num(response["total_cost_usd"]) != 3 || sdk6111Num(response["total_credits"]) != 5 {
+							wantCredits := 5.0
+							if explicit == "span-cost-wrapper-zero" {
+								wantCredits = 0
+							}
+							if sdk6111Num(response["total_cost_usd"]) != 3 || response["total_credits"] != wantCredits {
 								t.Fatal("provider amounts lost", response)
 							}
 							// A known wrapper can already have emitted before the span enriches totals.
-							if (explicit != "span" || !known || spanFirst) && (sdk6111Num(call["cost_usd"]) != 3 || sdk6111Num(call["credits"]) != 5) {
-								t.Fatal("provider call amounts lost", call)
+							var eventCost, eventCredits any = 3.0, wantCredits
+							if known && !spanFirst {
+								eventCost, eventCredits = nil, nil
+								if wrapper.CostUSD != nil {
+									eventCost = *wrapper.CostUSD
+								}
+								if wrapper.Credits != nil {
+									eventCredits = *wrapper.Credits
+								}
 							}
+							auditAssertSubset(t, call, map[string]any{"cost_usd": eventCost, "credits": eventCredits})
 						}
 					})
 				}

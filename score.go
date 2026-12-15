@@ -269,6 +269,7 @@ func TrackClassification(ctx context.Context, o TrackClassificationOptions) {
 		if c := o.ClassifierCostUSD; c != nil {
 			if *c >= 0 && !math.IsInf(*c, 0) {
 				p["classifier_cost_usd"] = *c
+				p["classifier_cost_source"] = costReported
 			} else {
 				warnOnce("classification-cost", "invalid ClassifierCostUSD for ai_interaction_classified; not sent", 0)
 			}

@@ -33,6 +33,9 @@ func TestSpansOffOriginMainDifferential(t *testing.T) {
 		if unsupported(sc.Steps) != "" || gaps[sc.Name] != "" || (!hasProviderCall(sc.Steps) && sc.Name != "per_call_content_binary_never_sent") {
 			continue
 		}
+		if sc.DefaultPrices != nil {
+			continue
+		}
 		// The baseline recording has no object-valued capture_content policies.
 		if _, policy := sc.Config["capture_content"].(obj); policy {
 			continue
@@ -60,7 +63,9 @@ func TestSpansOffOriginMainDifferential(t *testing.T) {
 			events := normalise(rec.all(), false, true, false)
 			// The recording predates tool-call ids in output_tool_calls (SDK-7547).
 			for _, e := range events {
-				for _, call := range objs0(obj0(e["properties"])["output_tool_calls"]) {
+				props := obj0(e["properties"])
+				stripCostSources(props)
+				for _, call := range objs0(props["output_tool_calls"]) {
 					delete(call, "id")
 				}
 			}
@@ -88,6 +93,11 @@ func TestSpansOffOriginMainDifferential(t *testing.T) {
 			seen++
 			t.Run(name, func(t *testing.T) {
 				beforeEnd, final := differentialEdgeEvents(t, provider, edge)
+				for _, events := range [][]obj{beforeEnd, final} {
+					for _, event := range events {
+						stripCostSources(obj0(event["properties"]))
+					}
+				}
 				got, err := json.Marshal(final)
 				if err != nil {
 					t.Fatal(err)
@@ -146,6 +156,17 @@ func TestSpansOffOriginMainDifferential(t *testing.T) {
 	}
 	t.Logf("%d origin/main scenarios compared", seen)
 }
+
+// The frozen recording predates cost provenance, which TestConformance checks against current fixtures.
+func stripCostSources(props obj) {
+	delete(props, "cost_source")
+	delete(props, "total_cost_source")
+	delete(props, "classifier_cost_source")
+	for _, entry := range objs0(props["usage_breakdown"]) {
+		delete(entry, "cost_source")
+	}
+}
+
 func hasProviderCall(steps []obj) bool {
 	for _, s := range steps {
 		if s["op"] == "call" {

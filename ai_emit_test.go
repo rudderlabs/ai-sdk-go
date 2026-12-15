@@ -16,6 +16,22 @@ func TestFitPropertiesKeepsSmallEvents(t *testing.T) {
 	}
 }
 
+func TestFitPropertiesFallsBackToCompactSize(t *testing.T) {
+	p := map[string]any{
+		"response_text":     "<a>&</a>",
+		"total_cost_usd":    0.01,
+		"total_cost_source": "default",
+	}
+	budget := propertiesBytes(p)
+	if got := fitPropertiesBudget("ai_response_received", p, budget, false); got["response_text"] != p["response_text"] {
+		t.Fatal("trimmed text even though the compact payload fits")
+	}
+	got := fitPropertiesBudget("ai_response_received", p, budget-1, false)
+	if got["response_text"] != nil || got["total_cost_usd"] != 0.01 || got["total_cost_source"] != "default" {
+		t.Fatalf("unexpected trimmed properties: %v", got)
+	}
+}
+
 func TestFitPropertiesDropsTextFirst(t *testing.T) {
 	big := strings.Repeat("x", 20_000)
 	p := map[string]any{"response_text": big, "prompt_text": big, "interaction_id": "i"}

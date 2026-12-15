@@ -147,7 +147,7 @@ type LLMCall struct {
 	CacheWriteTokens int
 	// CacheWrite1hTokens are Anthropic 1-hour cache writes (a subset of CacheWriteTokens).
 	CacheWrite1hTokens int
-	// CostUSD is a cost the provider, gateway or framework reported. Wins over registered prices.
+	// CostUSD is a cost the provider, gateway or framework reported. Wins over estimated prices.
 	CostUSD *float64
 	// ServiceTier as the provider reports it (default, flex, priority, batch...); normalised to
 	// batch, flex, standard, fast or other.
@@ -243,6 +243,7 @@ func foldCallInto(r *recordedCall, calls *[]*recordedCall) {
 	switch {
 	case r.costUSD != nil:
 		dst.costUSD = Ptr(round8(derefFloat(dst.costUSD) + *r.costUSD))
+		dst.costSource = leastCertainCost(dst.costSource, r.costSource)
 	case r.errorType == "":
 		dst.unpriced = true
 	}
@@ -682,9 +683,13 @@ type recordedCall struct {
 	callEventPending                                 bool
 	pricingRevision                                  int
 	pricingActive                                    bool
+	pricingAttempts                                  int
+	pricingNext, pricingOriginal                     *recordedCall
+	pricingStaged                                    *recordedCall
 	reportSequence                                   int
 	creditsExplicit                                  bool
 	costExplicit                                     bool
+	costSource                                       string
 	credits                                          *float64
 	callPurpose                                      string
 	fallbackUsed, byok                               *bool
@@ -849,6 +854,8 @@ type Interaction struct {
 	integration            string
 	ended                  bool
 	ending                 bool // capture callbacks may record calls while finalization is in progress
+	endGeneration          uint64
+	pricingCalls           *recordedCall
 	firstToken             time.Duration
 	calls                  []*recordedCall
 	callCount              int
@@ -1346,6 +1353,8 @@ func (i *Interaction) emitPrompt(o InteractionOptions) {
 
 func nonNegative(n int) int { return max(n, 0) }
 
+const maxCreditsAttempts = 3
+
 // enrichRepeatLocked prices new metadata against the retained response's usage. Lock held.
 func (i *Interaction) enrichRepeatLocked(earlier *recordedCall, call LLMCall, hook CreditsFunc) {
 	// Same-source repeats can supply answer text; successful calls can also accept late credits.
@@ -1371,16 +1380,6 @@ func (i *Interaction) enrichRepeatLocked(earlier *recordedCall, call LLMCall, ho
 	if call.BYOK != nil {
 		byok = copyCreditPointer(call.BYOK)
 	}
-	credits := creditsOf(call.Credits)
-	if earlier.errorType == "cancelled" {
-		credits = nil
-	}
-	explicit := credits != nil
-	priced := false
-	if credits == nil && earlier.errorType != "" && (earlier.errorType != "cancelled" || earlier.creditsExplicit) {
-		credits = earlier.credits
-	}
-	earlier.pricingRevision++
 	// Publish before unlocking so nested repeats see the combined metadata.
 	named := earlier.agentName == "" && agent != ""
 	earlier.agentName, earlier.callPurpose = agent, purpose
@@ -1388,61 +1387,69 @@ func (i *Interaction) enrichRepeatLocked(earlier *recordedCall, call LLMCall, ho
 		i.restampCallLocked(earlier)
 	}
 	earlier.fallbackUsed, earlier.byok = fallback, byok
-	if credits == nil && !earlier.creditsExplicit && !earlier.pricingActive && hook != nil && earlier.errorType == "" && !earlier.usageUnknown {
-		for attempt := 0; attempt < 3; attempt++ {
-			if earlier.errorType != "" || earlier.usageUnknown {
-				credits = nil
-				break
-			}
-			if earlier.creditsExplicit {
-				return
-			}
-			version := earlier.pricingRevision
-			basis := CreditCall{
-				Provider: earlier.provider, Model: first(earlier.rawModel, earlier.model),
-				InputTokens: earlier.inputTokens, OutputTokens: earlier.outputTokens,
-				ReasoningTokens: earlier.reasoningTokens, CachedInputTokens: earlier.cachedInputTokens,
-				CacheWriteTokens: earlier.cacheWriteTokens, ServiceTier: earlier.serviceTier,
-				CostUSD: earlier.costUSD, CallCount: earlier.callCount,
-				AgentName: earlier.agentName, CallPurpose: earlier.callPurpose, FallbackUsed: earlier.fallbackUsed, BYOK: earlier.byok,
-			}
-			earlier.pricingActive = true
-			earlier.credits = nil
-			i.mu.Unlock()
-			var failed bool
-			priced = true
-			credits, failed = priceCreditsAttempt(hook, basis)
-			i.mu.Lock()
-			earlier.pricingActive = false
-			if earlier.errorType != "" || earlier.usageUnknown {
-				credits = nil
-				break
-			}
-			if failed || version == earlier.pricingRevision {
-				break
-			}
-			if attempt == 2 {
-				credits = nil
-				i.mu.Unlock()
-				i.settlePricing()
-				report("credits_unstable", "credits", fmt.Errorf("pricing basis changed during three credits attempts"))
-				i.mu.Lock()
-			}
-		}
-	}
-	if i.ended || !slices.Contains(i.calls, earlier) {
-		return
-	}
-	if priced && earlier.errorType != "" {
-		credits = nil
+	if credits := creditsOf(call.Credits); credits != nil && !earlier.creditsExplicit && earlier.errorType != "cancelled" {
+		earlier.credits, earlier.creditsExplicit = credits, true
 	}
 	if !earlier.creditsExplicit {
-		earlier.credits, earlier.creditsExplicit = credits, explicit
+		earlier.credits = nil
+		earlier.pricingRevision++
+		if !earlier.pricingActive {
+			i.priceCallCreditsLocked(earlier, hook)
+		}
 	}
-	if !i.pausedAt.IsZero() || i.pausing {
+	if !i.ended && i.pausedAt.IsZero() && !i.pausing {
+		i.emitReadyCallsLocked()
+	}
+}
+
+func (i *Interaction) priceCallCreditsLocked(call *recordedCall, hook CreditsFunc) {
+	if hook == nil {
+		call.pricingAttempts = 0
 		return
 	}
-	i.emitReadyCallsLocked()
+	matched, original := call.twinMatched, call.pricingOriginal
+	current := func() bool { return call.twinMatched == matched && call.pricingOriginal == original }
+	defer func() {
+		if current() {
+			call.pricingAttempts = 0
+			call.pricingActive = false
+		}
+	}()
+	for !call.creditsExplicit && call.errorType == "" && !call.usageUnknown {
+		if call.pricingAttempts >= maxCreditsAttempts {
+			i.mu.Unlock()
+			i.settlePricing()
+			report(KindCreditsUnstable, "credits", fmt.Errorf("pricing basis changed during three credits attempts"))
+			i.mu.Lock()
+			return
+		}
+		call.pricingAttempts++
+		version, endGeneration := call.pricingRevision, i.endGeneration
+		basis := CreditCall{
+			Provider: call.provider, Model: first(call.rawModel, call.model),
+			InputTokens: call.inputTokens, OutputTokens: call.outputTokens,
+			ReasoningTokens: call.reasoningTokens, CachedInputTokens: call.cachedInputTokens,
+			CacheWriteTokens: call.cacheWriteTokens, ServiceTier: call.serviceTier,
+			CostUSD: call.costUSD, CostSource: call.costSource, CallCount: call.callCount,
+			AgentName: call.agentName, CallPurpose: call.callPurpose, FallbackUsed: call.fallbackUsed, BYOK: call.byok,
+		}
+		call.pricingActive = true
+		i.mu.Unlock()
+		credits, failed := priceCreditsAttempt(hook, basis)
+		i.mu.Lock()
+		if !current() {
+			return
+		}
+		if i.ended || i.endGeneration != endGeneration || failed {
+			return
+		}
+		if version == call.pricingRevision {
+			if !call.creditsExplicit {
+				call.credits = credits
+			}
+			return
+		}
+	}
 }
 
 // RecordCall reports one model call (or CallCount aggregated calls). It returns false when the
@@ -1491,16 +1498,32 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 	if i.integration == "" {
 		i.integration = call.Integration
 	}
+	fromSpan := call.Integration == "tracing"
+	var responseKey string
 	if call.ResponseID != "" {
-		if earlier, seen := i.seen[call.Provider+"\x00"+call.ResponseID]; seen && earlier == nil {
+		responseKey = call.Provider + "\x00" + call.ResponseID
+		earlier, seen := i.seen[responseKey]
+		if seen && earlier == nil {
 			return false
 		}
-	}
-	if call.ResponseID != "" {
-		earlier := i.seen[call.Provider+"\x00"+call.ResponseID]
-		if earlier != nil && (earlier.fromSpan == (call.Integration == "tracing") || earlier.twinMatched) {
-			i.enrichRepeatLocked(earlier, call, c.credits)
-			return false
+		if earlier != nil {
+			terminalTwin := earlier.fromSpan != fromSpan && call.ErrorType != ""
+			staged, original := earlier.pricingStaged, earlier.pricingOriginal
+			switch {
+			case staged != nil && terminalTwin:
+				staged.pricingOriginal = nil
+				earlier.pricingStaged = nil
+			case staged != nil:
+				i.enrichRepeatLocked(staged, call, c.credits)
+				return false
+			case original != nil && terminalTwin:
+				original.pricingNext = earlier.pricingNext
+				original.callEventPending, original.callEventEmitted = earlier.callEventPending, earlier.callEventEmitted
+				*earlier = *original
+			case earlier.fromSpan == fromSpan || earlier.twinMatched:
+				i.enrichRepeatLocked(earlier, call, c.credits)
+				return false
+			}
 		}
 	}
 	input, output := nonNegative(call.InputTokens), nonNegative(call.OutputTokens)
@@ -1525,190 +1548,23 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 		}
 	}
 	var cost, serverToolCost *float64
+	var costSource string
 	if call.CostUSD != nil && validRate(*call.CostUSD) {
 		cost = Ptr(*call.CostUSD)
+		costSource = costReported
 	}
 	costExplicit := cost != nil
 	if call.ErrorType == "" && cost == nil && !call.UsageUnknown {
-		if priced, fees, ok := priceCall(call.Provider, call.Model, input, output, nonNegative(call.CachedInputTokens), cacheWrite, min(nonNegative(call.CacheWrite1hTokens), cacheWrite), tier, serverTools); ok {
-			cost, serverToolCost = &priced, fees
+		if priced, fees, source := priceCall(call.Provider, call.Model, input, output, nonNegative(call.CachedInputTokens), cacheWrite, min(nonNegative(call.CacheWrite1hTokens), cacheWrite), tier, serverTools); source != "" {
+			cost, serverToolCost, costSource = &priced, fees, source
 		}
 	}
 	callCount := max(call.CallCount, 1)
-	pricingCallCount := callCount
-	// Price aggregate twins with the shared count and authoritative usage.
-	pricingTwin := i.callTwinLocked(&recordedCall{
-		provider: call.Provider, model: canonicalModel(call.Model), responseID: call.ResponseID, agentName: call.AgentName,
-		fromSpan: call.Integration == "tracing", startedAt: call.StartedAt, endedAt: call.EndedAt,
-	})
-	if pricingTwin != nil {
-		pricingCallCount = max(callCount, pricingTwin.callCount)
-	}
-	useTwinUsage := pricingCallCount > 1 && pricingTwin != nil && !pricingTwin.fromSpan &&
-		!pricingTwin.usageUnknown && call.Integration == "tracing"
 	errorCount := 0
 	if call.ErrorCount != nil {
 		errorCount = nonNegative(*call.ErrorCount)
 	} else if call.ErrorType != "" {
 		errorCount = callCount
-	}
-	// Retain the pre-hook response entry so a pause during the callback can be
-	// distinguished from a duplicate first recorded by the callback itself.
-	responseBeforeCredits := i.seen[call.Provider+"\x00"+call.ResponseID]
-	liveTwin := responseBeforeCredits != nil && responseBeforeCredits.fromSpan != (call.Integration == "tracing") && !responseBeforeCredits.twinMatched
-	credits := creditsOf(call.Credits)
-	hookPriced := false
-	// Retained credits apply only when the new report keeps the retained usage.
-	replacesTwin := pricingTwin != nil && !call.UsageUnknown && call.ErrorType == "" &&
-		(call.Integration != "tracing" || pricingTwin.usageUnknown)
-	// A successful wrapper may supersede a failure already reported by its span.
-	// A failure learned while the hook runs still invalidates that hook result.
-	pricingTwinRevision := 0
-	if pricingTwin != nil {
-		pricingTwinRevision = pricingTwin.pricingRevision
-	}
-	twinBlocksCredits := func(twin *recordedCall) bool {
-		return twin != nil && twin.errorType != "" &&
-			(twin != pricingTwin || call.Integration == "tracing" || !replacesTwin || twin.twinMatched || twin.pricingRevision != pricingTwinRevision)
-	}
-	if call.Credits == nil && call.ResponseID != "" && !replacesTwin {
-		if earlier := i.seen[call.Provider+"\x00"+call.ResponseID]; earlier != nil {
-			credits = earlier.credits
-		}
-	}
-	if useTwinUsage && pricingTwin.callCount < pricingCallCount && !pricingTwin.creditsExplicit {
-		credits = creditsOf(call.Credits)
-	}
-	// A twin's explicit credits stand, unless this report's usage replaces the twin's.
-	explicitTwin := pricingTwin != nil && pricingTwin.creditsExplicit &&
-		(call.UsageUnknown || call.ErrorType != "" || (call.Integration == "tracing" && !pricingTwin.usageUnknown))
-	if credits == nil && c.credits != nil && call.ErrorType == "" && (!call.UsageUnknown || useTwinUsage) && !explicitTwin && (pricingTwin == nil || !pricingTwin.pricingActive) {
-		// App callbacks may inspect, update or end this interaction.
-		own := CreditCall{
-			Provider: call.Provider, Model: call.Model, InputTokens: input, OutputTokens: output,
-			ReasoningTokens: reasoning, CachedInputTokens: nonNegative(call.CachedInputTokens), CacheWriteTokens: cacheWrite,
-			ServiceTier: tier, CostUSD: cost, CallCount: callCount, AgentName: call.AgentName,
-			CallPurpose: call.CallPurpose, FallbackUsed: call.FallbackUsed, BYOK: call.BYOK,
-		}
-		creditCall := own
-		creditCall.CallCount = pricingCallCount
-		if useTwinUsage {
-			creditCall.AgentName = first(pricingTwin.agentName, creditCall.AgentName)
-			creditCall.CallPurpose = first(pricingTwin.callPurpose, creditCall.CallPurpose)
-			if pricingTwin.fallbackUsed != nil {
-				creditCall.FallbackUsed = pricingTwin.fallbackUsed
-			}
-			if pricingTwin.byok != nil {
-				creditCall.BYOK = pricingTwin.byok
-			}
-			creditCall.Model = first(pricingTwin.rawModel, pricingTwin.model)
-			creditCall.InputTokens, creditCall.OutputTokens = pricingTwin.inputTokens, pricingTwin.outputTokens
-			creditCall.ReasoningTokens, creditCall.CachedInputTokens = pricingTwin.reasoningTokens, pricingTwin.cachedInputTokens
-			creditCall.CacheWriteTokens, creditCall.ServiceTier, creditCall.CostUSD = pricingTwin.cacheWriteTokens, pricingTwin.serviceTier, pricingTwin.costUSD
-		}
-		for attempt := 0; attempt < 3; attempt++ {
-			if twinBlocksCredits(pricingTwin) {
-				credits = nil
-				break
-			}
-			version := 0
-			if pricingTwin != nil {
-				version = pricingTwin.pricingRevision
-				creditCall.AgentName = first(pricingTwin.agentName, own.AgentName)
-				creditCall.CallPurpose = first(pricingTwin.callPurpose, own.CallPurpose)
-				if pricingTwin.fallbackUsed != nil {
-					creditCall.FallbackUsed = copyCreditPointer(pricingTwin.fallbackUsed)
-				}
-				if pricingTwin.byok != nil {
-					creditCall.BYOK = copyCreditPointer(pricingTwin.byok)
-				}
-				creditCall.CallCount = max(callCount, pricingTwin.callCount)
-				if !replacesTwin || pricingTwin.twinMatched {
-					creditCall.Model = first(pricingTwin.rawModel, pricingTwin.model)
-					creditCall.InputTokens, creditCall.OutputTokens = pricingTwin.inputTokens, pricingTwin.outputTokens
-					creditCall.ReasoningTokens, creditCall.CachedInputTokens = pricingTwin.reasoningTokens, pricingTwin.cachedInputTokens
-					creditCall.CacheWriteTokens, creditCall.ServiceTier, creditCall.CostUSD = pricingTwin.cacheWriteTokens, pricingTwin.serviceTier, pricingTwin.costUSD
-				}
-			}
-			if pricingTwin != nil {
-				pricingTwin.pricingActive = true
-			}
-			i.mu.Unlock()
-			hookPriced = true
-			credits = priceCredits(c.credits, creditCall)
-			i.mu.Lock()
-			if pricingTwin != nil {
-				pricingTwin.pricingActive = false
-				// A concurrent report may have failed the retained call while pricing
-				// ran outside the lock. Neither this result nor a retry may bill it.
-				if twinBlocksCredits(pricingTwin) {
-					credits = nil
-					break
-				}
-			}
-			if pricingTwin == nil || version == pricingTwin.pricingRevision {
-				break
-			}
-			if attempt == 2 {
-				credits = nil
-				i.mu.Unlock()
-				i.settlePricing()
-				report("credits_unstable", "credits", fmt.Errorf("pricing basis changed during three credits attempts"))
-				i.mu.Lock()
-			}
-		}
-		if i.ended {
-			return false
-		}
-
-	}
-	if call.ResponseID != "" {
-		// The other source's unmatched twin turned into a tombstone while the hook ran:
-		// its segment closed, so admit this in-flight report in the current one.
-		// A same-source repeat stays one, and a live entry still deduplicates this segment's reports.
-		if earlier, ok := i.seen[call.Provider+"\x00"+call.ResponseID]; ok && (earlier != nil || !liveTwin) &&
-			(earlier == nil || earlier.fromSpan == (call.Integration == "tracing") || earlier.twinMatched) {
-			if earlier == nil {
-				return false
-			}
-			// Wrapper duplicates can supply classifier text; rejected spans must
-			// leave the saved response from the latest accepted call intact.
-			if call.ErrorType == "" && call.Integration != "tracing" {
-				i.keepAnswerLocked(call.OutputText, false)
-			}
-			if earlier.agentName == "" && call.AgentName != "" {
-				earlier.agentName = call.AgentName
-				i.restampCallLocked(earlier)
-			}
-			fillString(&earlier.callPurpose, call.CallPurpose)
-			if call.BYOK != nil && (earlier != pricingTwin || !earlier.twinMatched) {
-				earlier.byok = copyCreditPointer(call.BYOK)
-			}
-			if call.FallbackUsed != nil && (earlier != pricingTwin || !earlier.twinMatched) {
-				earlier.fallbackUsed = copyCreditPointer(call.FallbackUsed)
-			}
-			// A nested authoritative twin can become matched while this hook is pricing it.
-			// The retry used its current basis; publish that amount with the retained metadata.
-			if earlier == pricingTwin && earlier.twinMatched && !earlier.creditsExplicit && c.credits != nil {
-				if earlier.errorType == "" {
-					earlier.credits = credits
-				} else {
-					earlier.credits = nil
-				}
-			}
-			// Hook-derived credits on a different basis cannot merge.
-			if call.Credits != nil {
-				earlier.credits = creditsOf(call.Credits)
-			}
-			return false
-		}
-	}
-	// Read before the resume clears it: a call recorded while paused does not time the resumed answer.
-	recordedWhilePaused := !i.pausedAt.IsZero()
-	if call.Integration == "tracing" {
-		i.resumeAtLocked(call.StartedAt)
-	} else {
-		i.resumeLocked()
 	}
 	var latency, ttft *time.Duration
 	var firstTokenAt time.Time
@@ -1720,17 +1576,16 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 		latency = Ptr(max(ended.Sub(call.StartedAt), 0))
 		if !call.FirstTokenAt.IsZero() && !call.FirstTokenAt.Before(call.StartedAt) && !call.FirstTokenAt.After(ended) {
 			ttft = Ptr(call.FirstTokenAt.Sub(call.StartedAt))
-			// The answer's first token, as a wrapper marks it; a failed attempt's is not the answer's, nor is
-			// one before the segment start, which would hide a twin's valid one.
-			if call.ErrorType == "" && !recordedWhilePaused && !i.pausing && !call.FirstTokenAt.Before(i.started) {
+			if call.ErrorType == "" {
 				firstTokenAt = call.FirstTokenAt
 			}
 		}
 	}
+	credits := creditsOf(call.Credits)
 	r := &recordedCall{
 		startedAt: call.StartedAt, endedAt: call.EndedAt,
-		fromSpan: call.Integration == "tracing", usageUnknown: call.UsageUnknown,
-		costExplicit: costExplicit, creditsExplicit: call.Credits != nil, credits: credits, callPurpose: call.CallPurpose, fallbackUsed: call.FallbackUsed, byok: call.BYOK,
+		fromSpan: fromSpan, usageUnknown: call.UsageUnknown,
+		costExplicit: costExplicit, creditsExplicit: credits != nil, credits: credits, callPurpose: call.CallPurpose, fallbackUsed: call.FallbackUsed, byok: call.BYOK,
 		latency: latency, ttft: ttft, firstTokenAt: firstTokenAt,
 		provider: call.Provider, model: canonicalModel(call.Model), requestedModel: call.RequestedModel, agentName: call.AgentName,
 		rawModel:  call.Model,
@@ -1738,15 +1593,10 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 		inputTokens: input, outputTokens: output, reasoningTokens: reasoning,
 		cachedInputTokens: nonNegative(call.CachedInputTokens), cacheWriteTokens: cacheWrite,
 		cacheWrite1: min(nonNegative(call.CacheWrite1hTokens), cacheWrite), serviceTier: tier,
-		serverToolCallCount: serverToolCalls, serverToolCostUSD: serverToolCost, costUSD: cost,
+		serverToolCallCount: serverToolCalls, serverToolCostUSD: serverToolCost, costUSD: cost, costSource: costSource,
 		finishReason: call.FinishReason, errorType: call.ErrorType, responseID: call.ResponseID,
 		spanSource: call.spanSource,
-		answerText: func() string {
-			if i.capture.AnswerText || i.keepsTextLocked() {
-				return call.OutputText
-			}
-			return ""
-		}(),
+		answerText: call.OutputText,
 		content: func() *callContent {
 			if eventContent {
 				return content
@@ -1778,62 +1628,197 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 			r.finishSpan = nil
 		}()
 	}
-	if call.ErrorType == "" {
-		i.keepAnswerLocked(call.OutputText, r.fromSpan)
+	twin, pending := i.callTwinLocked(r)
+	if twin == nil && c.credits != nil && !r.creditsExplicit && r.errorType == "" && !r.usageUnknown {
+		r.pricingNext = i.pricingCalls
+		i.pricingCalls = r
+		i.priceCallCreditsLocked(r, c.credits)
+		link := &i.pricingCalls
+		for *link != r {
+			link = &(*link).pricingNext
+		}
+		*link, r.pricingNext = r.pricingNext, nil
+		if r.twinMatched {
+			return !r.fromSpan
+		}
+		if i.ended || i.duplicateAfterPricingLocked(responseKey, call, fromSpan) {
+			return false
+		}
+		twin, pending = i.callTwinLocked(r)
+	}
+	if pending {
+		i.prepareCallLocked(twin)
+		if len(i.calls) >= cfg().limits.MaxCallsPerInteraction {
+			i.prepareCallLocked(r)
+			i.mergeCallAnswerLocked(twin, r)
+			mergeCallTwin(twin, r)
+			i.admitCallLocked(twin, c)
+			return !r.fromSpan
+		}
+		i.registerCallLocked(twin, true, c.emitLLMCalls)
+	}
+	if twin != nil {
+		return i.priceTwinLocked(twin, r, c)
+	}
+	i.prepareCallLocked(r)
+	i.admitCallLocked(r, c)
+	return true
+}
+
+func (i *Interaction) priceTwinLocked(twin, later *recordedCall, c config) bool {
+	original := *twin
+	if i.pausing || !i.pausedAt.IsZero() || later.firstTokenAt.Before(i.started) {
+		later.firstTokenAt = time.Time{}
+	}
+	if !i.capture.AnswerText && !i.keepsTextLocked() {
+		later.answerText = ""
+	}
+	merged := twin
+	mayPrice := c.credits != nil && later.errorType == "" && !later.creditsExplicit && !twin.creditsExplicit
+	if mayPrice && i.pausing && !twin.pricingActive && slices.Contains(i.calls, twin) {
+		staged := original
+		merged = &staged
+		twin.pricingStaged = merged
+	}
+	if mayPrice {
+		merged.pricingOriginal = &original
+	}
+	mergeCallTwin(merged, later)
+	i.priceCallCreditsLocked(merged, c.credits)
+	if i.ended || (mayPrice && merged.pricingOriginal != &original) {
+		return !later.fromSpan
+	}
+	merged.pricingOriginal = nil
+	if merged != twin {
+		twin.pricingStaged = nil
+		if !slices.Contains(i.calls, twin) {
+			i.priceCallCreditsLocked(later, c.credits)
+			if i.ended {
+				return false
+			}
+			i.prepareCallLocked(later)
+			i.admitCallLocked(later, c)
+			return true
+		}
+		merged.callEventPending, merged.callEventEmitted = twin.callEventPending, twin.callEventEmitted
+		*twin = *merged
+	}
+	i.prepareCallLocked(later)
+	i.mergeCallAnswerLocked(twin, later)
+	i.callSeq += twin.callCount - original.callCount
+	if !slices.Contains(i.calls, twin) {
+		i.firstTokenAtLocked(later.firstTokenAt)
+	}
+	if original.agentName == "" && twin.agentName != "" {
+		i.restampCallLocked(twin)
+	}
+	if twin == i.lastCall && i.hint != nil && i.hint.errorType == "app_error" && first(twin.errorType, i.finishErrorLocked(twin)) != "" {
+		i.hint = nil
+	}
+	i.noteCallOutcomeLocked(twin)
+	if twin.responseID != "" {
+		i.admitSeenLocked(twin.provider+"\x00"+twin.responseID, twin)
+	}
+	i.emitReadyCallsLocked()
+	return !later.fromSpan
+}
+
+func (i *Interaction) duplicateAfterPricingLocked(key string, call LLMCall, fromSpan bool) bool {
+	if key == "" {
+		return false
+	}
+	earlier, seen := i.seen[key]
+	if earlier == nil {
+		return seen
+	}
+	if earlier.fromSpan != fromSpan && !earlier.twinMatched {
+		return false
+	}
+	if call.ErrorType == "" && !fromSpan {
+		i.keepAnswerLocked(call.OutputText, false)
+	}
+	if earlier.agentName == "" && call.AgentName != "" {
+		earlier.agentName = call.AgentName
+		i.restampCallLocked(earlier)
+	}
+	fillString(&earlier.callPurpose, call.CallPurpose)
+	if call.BYOK != nil {
+		earlier.byok = call.BYOK
+	}
+	if call.FallbackUsed != nil {
+		earlier.fallbackUsed = call.FallbackUsed
+	}
+	return true
+}
+
+func (i *Interaction) prepareCallLocked(r *recordedCall) {
+	if !i.pausedAt.IsZero() || i.pausing || r.firstTokenAt.Before(i.started) {
+		r.firstTokenAt = time.Time{}
+	}
+	if r.fromSpan {
+		i.resumeAtLocked(r.startedAt)
+	} else {
+		i.resumeLocked()
+	}
+	if r.errorType == "" {
+		i.keepAnswerLocked(r.answerText, r.fromSpan)
 		if r.fromSpan && i.capture.AnswerText {
 			i.spanAnswerSource = r
 		}
-		if call.OutputText != "" && i.keepsTextLocked() {
+		if r.answerText != "" && i.keepsTextLocked() {
 			i.answerSource = r
 		}
 	}
-	// Select after the credit callback, which may itself record another report.
-	if twin := i.callTwinLocked(r); twin != nil {
-		// A twin may have first appeared while the hook ran, so re-read its
-		// outcome at publication even when there was no pre-hook pricing twin.
-		if hookPriced && twinBlocksCredits(twin) {
-			r.credits = nil
-		}
-		// A twin that stands for more calls takes more places in call_index.
-		i.callSeq += max(0, r.callCount-twin.callCount)
-		if i.answerSource == r {
-			i.answerSource = twin
-		}
-		if i.spanAnswerSource == r {
-			i.spanAnswerSource = twin
-		}
-		named := twin.agentName == ""
-		mergeCallTwin(twin, r)
-		// A filtered twin is not read at the answer, so this report's token marks now.
-		if !slices.Contains(i.calls, twin) {
-			i.firstTokenAtLocked(r.firstTokenAt)
-		}
-		if named && twin.agentName != "" {
-			i.restampCallLocked(twin)
-		}
-		// A merge does not advance callCount, so discard a generic app hint that
-		// would otherwise hide the newly learned provider classification.
-		if twin == i.lastCall && i.hint != nil && i.hint.errorType == "app_error" && first(twin.errorType, i.finishErrorLocked(twin)) != "" {
-			i.hint = nil
-		}
-		i.noteCallOutcomeLocked(twin)
-		if twin.responseID != "" {
-			i.admitSeenLocked(twin.provider+"\x00"+twin.responseID, twin)
-		}
-		i.emitReadyCallsLocked()
-		return !r.fromSpan
+	if !i.capture.AnswerText && !i.keepsTextLocked() {
+		r.answerText = ""
 	}
+}
+
+func (i *Interaction) mergeCallAnswerLocked(kept, later *recordedCall) {
+	if i.answerSource == later {
+		i.answerSource = kept
+	}
+	if i.spanAnswerSource == later {
+		i.spanAnswerSource = kept
+	}
+}
+
+func (i *Interaction) admitCallLocked(r *recordedCall, c config) {
+	if r.twinMatched {
+		i.priceCallCreditsLocked(r, c.credits)
+		if i.ended {
+			return
+		}
+	}
+	retained := len(i.calls) < cfg().limits.MaxCallsPerInteraction
+	i.registerCallLocked(r, retained, c.emitLLMCalls)
+	if c.emitLLMCalls {
+		if !retained {
+			r.callEventPending = true
+			foldCallInto(r, &i.pendingOverflowCalls)
+			i.emitReadyCallsLocked()
+		} else {
+			i.emitReadyCallsLocked()
+			i.flushLocked()
+		}
+	} else {
+		i.flushLocked()
+	}
+}
+
+func (i *Interaction) registerCallLocked(r *recordedCall, retained, emitCalls bool) {
 	i.callCount++
 	i.stampCallLocked(r)
 	r.reportSequence = i.callCount
 	r.callIndex = i.callSeq + 1
-	i.callSeq += callCount
+	i.callSeq += r.callCount
 	i.noteCallOutcomeLocked(r)
-	if len(i.calls) < cfg().limits.MaxCallsPerInteraction {
+	if retained {
 		i.calls = append(i.calls, r)
-		if call.ResponseID != "" {
-			i.admitSeenLocked(call.Provider+"\x00"+call.ResponseID, r)
+		if r.responseID != "" {
+			i.admitSeenLocked(r.provider+"\x00"+r.responseID, r)
 		}
+		r.callEventPending = emitCalls
 	} else {
 		// Calls past the cap only keep totals: no content.
 		r.content = nil
@@ -1845,21 +1830,6 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 		// A folded call can no longer merge with a twin, so its outcome is final.
 		i.firstTokenAtLocked(r.firstTokenAt)
 	}
-	if c.emitLLMCalls {
-		r.callEventPending = true
-		// Spans and unknown usage can still acquire authoritative wrapper data.
-		// Keep later call events behind them to preserve the call order.
-		if len(i.calls) == 0 || i.calls[len(i.calls)-1] != r {
-			foldCallInto(r, &i.pendingOverflowCalls)
-			i.emitReadyCallsLocked()
-		} else {
-			i.emitReadyCallsLocked()
-			i.flushLocked()
-		}
-	} else {
-		i.flushLocked()
-	}
-	return true
 }
 
 // Outcome bookkeeping follows the first report of each logical call.
@@ -1973,32 +1943,44 @@ func (i *Interaction) emitReadyCallsLocked() {
 // callTwinLocked pairs each span with at most one wrapper from the same provider.
 // A shared response ID identifies the call; otherwise compatible models and agents
 // must have overlapping windows.
-func (i *Interaction) callTwinLocked(call *recordedCall) *recordedCall {
+func (i *Interaction) callTwinLocked(call *recordedCall) (twin *recordedCall, pending bool) {
 	if call.responseID != "" {
 		if earlier := i.seen[call.provider+"\x00"+call.responseID]; earlier != nil && earlier.fromSpan != call.fromSpan && !earlier.twinMatched {
-			return earlier
+			return earlier, false
+		}
+		for earlier := i.pricingCalls; earlier != nil; earlier = earlier.pricingNext {
+			if earlier.provider == call.provider && earlier.fromSpan != call.fromSpan && !earlier.twinMatched && earlier.responseID == call.responseID {
+				return earlier, true
+			}
 		}
 	}
 	if call.startedAt.IsZero() || call.endedAt.IsZero() {
-		return nil
+		return nil, false
 	}
-	var best *recordedCall
 	var bestDistance time.Duration
 	for _, earlier := range i.calls {
-		if earlier.fromSpan == call.fromSpan || earlier.twinMatched || earlier.provider != call.provider ||
-			(earlier.responseID != "" && call.responseID != "") ||
-			(earlier.agentName != "" && call.agentName != "" && earlier.agentName != call.agentName) ||
-			!sameModel(earlier.model, call.model) ||
-			earlier.startedAt.IsZero() || earlier.endedAt.IsZero() ||
-			earlier.startedAt.After(call.endedAt.Add(time.Millisecond)) || call.startedAt.After(earlier.endedAt.Add(time.Millisecond)) {
-			continue
-		}
-		distance := earlier.startedAt.Sub(call.startedAt).Abs() + earlier.endedAt.Sub(call.endedAt).Abs()
-		if best == nil || distance < bestDistance {
-			best, bestDistance = earlier, distance
+		if distance, ok := twinDistance(earlier, call); ok && (twin == nil || distance < bestDistance) {
+			twin, bestDistance = earlier, distance
 		}
 	}
-	return best
+	for earlier := i.pricingCalls; earlier != nil; earlier = earlier.pricingNext {
+		if distance, ok := twinDistance(earlier, call); ok && (twin == nil || distance < bestDistance || (pending && distance == bestDistance)) {
+			twin, bestDistance, pending = earlier, distance, true
+		}
+	}
+	return twin, pending
+}
+
+func twinDistance(earlier, call *recordedCall) (time.Duration, bool) {
+	if earlier.fromSpan == call.fromSpan || earlier.twinMatched || earlier.provider != call.provider ||
+		(earlier.responseID != "" && call.responseID != "") ||
+		(earlier.agentName != "" && call.agentName != "" && earlier.agentName != call.agentName) ||
+		!sameModel(earlier.model, call.model) ||
+		earlier.startedAt.IsZero() || earlier.endedAt.IsZero() || call.startedAt.IsZero() || call.endedAt.IsZero() ||
+		earlier.startedAt.After(call.endedAt.Add(time.Millisecond)) || call.startedAt.After(earlier.endedAt.Add(time.Millisecond)) {
+		return 0, false
+	}
+	return earlier.startedAt.Sub(call.startedAt).Abs() + earlier.endedAt.Sub(call.endedAt).Abs(), true
 }
 
 // sameModel reports whether two model names can be one call's: equal, or one extends the other
@@ -2023,13 +2005,20 @@ func mergeCallTwin(kept, later *recordedCall) {
 	}
 	var explicitCost, explicitCredits *float64
 	for _, report := range []*recordedCall{adapter, span} {
-		if explicitCost == nil && report.costExplicit {
+		if explicitCost == nil && report.costSource == costReported {
 			explicitCost = report.costUSD
 		}
 		if explicitCredits == nil && report.creditsExplicit {
 			explicitCredits = report.credits
 		}
 	}
+	if !kept.creditsExplicit {
+		kept.credits = nil
+	}
+	if !later.creditsExplicit {
+		later.credits = nil
+	}
+	kept.pricingActive = false
 	if later.finishSpan != nil {
 		kept.finishSpan = later.finishSpan
 	}
@@ -2053,23 +2042,26 @@ func mergeCallTwin(kept, later *recordedCall) {
 		kept.content = later.content
 	}
 	if later.callCount > kept.callCount && !kept.creditsExplicit {
-		kept.credits = later.credits
+		kept.credits, kept.creditsExplicit = later.credits, later.creditsExplicit
 	}
 	kept.callCount = max(kept.callCount, later.callCount)
 	// Known wrapper usage supersedes span usage; otherwise fill unknown usage.
 	if (!later.fromSpan && !later.usageUnknown && later.errorType == "") || (kept.usageUnknown && !later.usageUnknown) {
 		// Keep the deployed ID with the authoritative usage; emitted models remain canonical.
 		kept.rawModel = later.rawModel
+		kept.serviceTier = later.serviceTier
 		kept.inputTokens, kept.outputTokens = later.inputTokens, later.outputTokens
 		kept.reasoningTokens = later.reasoningTokens
 		kept.cachedInputTokens, kept.cacheWriteTokens, kept.cacheWrite1 = later.cachedInputTokens, later.cacheWriteTokens, later.cacheWrite1
 		kept.serverToolCallCount, kept.serverToolCostUSD = later.serverToolCallCount, later.serverToolCostUSD
 		// Amounts belong to the authoritative usage, including an unknown price.
-		kept.costUSD, kept.costExplicit = later.costUSD, later.costExplicit
+		kept.costUSD, kept.costExplicit, kept.costSource = later.costUSD, later.costExplicit, later.costSource
 		kept.credits, kept.usageUnknown, kept.creditsExplicit = later.credits, false, later.creditsExplicit
+	} else {
+		fillString(&kept.serviceTier, later.serviceTier)
 	}
 	if kept.costUSD == nil && kept.usageUnknown && kept.errorType == "" {
-		kept.costUSD, kept.costExplicit = later.costUSD, later.costExplicit
+		kept.costUSD, kept.costExplicit, kept.costSource = later.costUSD, later.costExplicit, later.costSource
 	}
 	// An unset or successful span cannot erase a wrapper's failure (native
 	// instrumentation may leave cancelled spans unset). A wrapper can still
@@ -2085,14 +2077,23 @@ func mergeCallTwin(kept, later *recordedCall) {
 	}
 	if kept.errorType != "" {
 		kept.costUSD, kept.costExplicit = explicitCost, explicitCost != nil
+		kept.costSource = ""
+		if explicitCost != nil {
+			kept.costSource = costReported
+		}
 		kept.credits, kept.creditsExplicit = explicitCredits, explicitCredits != nil
 		kept.serverToolCostUSD = nil
+	} else if kept.costSource != costReported && explicitCost != nil {
+		kept.costUSD, kept.costExplicit, kept.costSource = explicitCost, true, costReported
+		kept.serverToolCostUSD = nil
+	}
+	if !kept.creditsExplicit && explicitCredits != nil {
+		kept.credits, kept.creditsExplicit = explicitCredits, true
 	}
 	fillString(&kept.model, later.model)
 	fillString(&kept.requestedModel, later.requestedModel)
 	fillString(&kept.agentName, later.agentName)
 	fillString(&kept.responseID, later.responseID)
-	fillString(&kept.serviceTier, later.serviceTier)
 	fillString(&kept.callPurpose, later.callPurpose)
 	if kept.fallbackUsed == nil {
 		kept.fallbackUsed = later.fallbackUsed
@@ -2385,7 +2386,7 @@ var reservedProperties = set(
 	"spec_version", "conversation_id", "interaction_id", "feature", "response_status", "trigger",
 	"primary_model", "primary_provider", "latency_ms", "time_to_first_token_ms", "llm_call_count",
 	"tool_call_count", "total_input_tokens", "total_output_tokens", "total_reasoning_tokens",
-	"total_tokens", "total_cached_input_tokens", "total_cache_write_tokens", "total_cost_usd",
+	"total_tokens", "total_cached_input_tokens", "total_cache_write_tokens", "total_cost_usd", "total_cost_source",
 	"finish_reason", "error_type", "intent", "outcome", "usage_breakdown", "tool_breakdown",
 	"response_text", "prompt_text", "input_method", "trace_id", "account_id", "on_behalf_of",
 	"trigger_source", "task_name", "parent_interaction_id", "trigger_event_id", "source", "surface",
@@ -2772,6 +2773,7 @@ func (i *Interaction) callEventLocked(c *recordedCall) map[string]any {
 	}
 	if c.costUSD != nil && !c.unpriced {
 		p["cost_usd"] = *c.costUSD
+		p["cost_source"] = c.costSource
 	}
 	if c.credits != nil && !c.uncredited {
 		p["credits"] = *c.credits
@@ -3260,6 +3262,7 @@ func pendingCall(c *recordedCall) map[string]any {
 	p["cache_write_1h_tokens"] = c.cacheWrite1
 	if c.costUSD != nil && !c.unpriced {
 		p["cost_usd"] = *c.costUSD
+		p["cost_source"] = c.costSource
 	}
 	put(p, "finish_reason", c.finishReason)
 	put(p, "error_type", c.errorType)
@@ -3528,13 +3531,31 @@ func (i *Interaction) restorePending(snapshot *PausedInteraction) {
 		if _, present := p["cost_explicit"]; !present {
 			c.costExplicit = c.costUSD != nil && c.errorType != ""
 		}
-		if c.errorType != "" && !c.creditsExplicit {
-			c.credits = nil
+		if c.errorType != "" {
+			if !c.costExplicit {
+				c.costUSD = nil
+			}
+			if !c.creditsExplicit {
+				c.credits = nil
+			}
+		}
+		if c.unpriced {
+			c.costUSD = nil
+			c.errorType = ""
+		}
+		if c.costUSD != nil {
+			c.costSource = leastCertainCost(pendingText(p, "cost_source"), "")
+			if c.costSource == "" {
+				c.costSource = costRegistered
+				if c.costExplicit {
+					c.costSource = costReported
+				}
+			}
 		}
 		c.responseID = pendingText(p, "response_id")
 		c.serviceTier = pendingText(p, "service_tier")
 		c.serverToolCallCount = int(pendingNumber(p, "server_tool_call_count"))
-		if p["server_tool_cost_usd"] != nil {
+		if p["server_tool_cost_usd"] != nil && !c.feesUnknown {
 			c.serverToolCostUSD = Ptr(pendingNumber(p, "server_tool_cost_usd"))
 		}
 		c.callCount = max(c.callCount, 1)
@@ -3792,6 +3813,7 @@ func (i *Interaction) end(o EndOptions) {
 	}
 	hooks := i.beforeEnd
 	i.beforeEnd = nil
+	i.endGeneration++
 	i.mu.Unlock()
 	for _, fn := range hooks {
 		safely(fn)
@@ -4078,8 +4100,9 @@ func (i *Interaction) buildLocked(o EndOptions, responseText string, responseOK,
 		p["total_cached_input_tokens"] = sum(func(c *recordedCall) int { return c.cachedInputTokens })
 		p["total_cache_write_tokens"] = sum(func(c *recordedCall) int { return c.cacheWriteTokens })
 	}
-	if total, ok := pricedTotal(calls); ok {
+	if total, source := pricedTotal(calls); source != "" {
 		p["total_cost_usd"] = total
+		p["total_cost_source"] = source
 	}
 	if lastOK != nil {
 		put(p, "finish_reason", lastOK.finishReason)
@@ -4114,24 +4137,24 @@ func (i *Interaction) buildLocked(o EndOptions, responseText string, responseOK,
 	return p
 }
 
-// pricedTotal sums the known costs; not ok when no call was priced or a successful call was not.
-func pricedTotal(calls []*recordedCall) (float64, bool) {
-	priced := false
+// pricedTotal sums the known costs; the source is empty when no call was priced or a successful call was not.
+func pricedTotal(calls []*recordedCall) (float64, string) {
+	var source string
 	total := 0.0
 	for _, c := range calls {
 		if c.unpriced {
-			return 0, false
+			return 0, ""
 		}
 		if c.costUSD == nil {
 			if c.errorType == "" {
-				return 0, false
+				return 0, ""
 			}
 			continue
 		}
-		priced = true
+		source = leastCertainCost(source, c.costSource)
 		total += *c.costUSD
 	}
-	return round8(total), priced
+	return round8(total), source
 }
 
 func usageBreakdown(calls []*recordedCall) []map[string]any {
@@ -4205,8 +4228,9 @@ func usageBreakdown(calls []*recordedCall) []map[string]any {
 			}
 		}
 		e["error_count"] = g.errors
-		if cost, ok := pricedTotal(g.calls); ok {
+		if cost, source := pricedTotal(g.calls); source != "" {
 			e["cost_usd"] = cost
+			e["cost_source"] = source
 		}
 		if credits, ok := creditedTotal(g.calls); ok {
 			e["credits"] = credits

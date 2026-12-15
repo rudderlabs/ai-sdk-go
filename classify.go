@@ -514,8 +514,9 @@ func classify(i *Interaction, turn ClassifyTurn, c *ClassifierOptions) {
 	}
 	p["classifier_duration_ms"] = roundMS(time.Since(started))
 	if r := out.reply; r != nil && r.UsageKnown {
-		if cost, ok := EstimateCost(r.Provider, r.Model, r.InputTokens, r.OutputTokens, r.CachedInputTokens, r.CacheWriteTokens); ok {
+		if cost, source := estimateCost(r.Provider, r.Model, r.InputTokens, r.OutputTokens, r.CachedInputTokens, r.CacheWriteTokens, CostOptions{}); source != "" {
 			p["classifier_cost_usd"] = cost
+			p["classifier_cost_source"] = source
 		}
 	}
 	i.sendBackground("ai_interaction_classified", p)

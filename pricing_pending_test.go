@@ -277,6 +277,40 @@ func TestEndWhilePricingDoesNotWait(t *testing.T) {
 	}
 }
 
+func TestEndDiscardsTwinCreditsWhileCapturingResponse(t *testing.T) {
+	pricing, releasePricing := make(chan struct{}), make(chan struct{})
+	capturing, releaseCapture := make(chan struct{}), make(chan struct{})
+	r := setupAI(t, WithLLMCallEvents(true), WithCaptureContent(true), WithCredits(func(call CreditCall) (*float64, error) {
+		if call.InputTokens == 100 {
+			close(pricing)
+			<-releasePricing
+		}
+		return Ptr(float64(call.InputTokens)), nil
+	}), WithRedactHook(func(text string) (string, error) {
+		if text == "final answer" {
+			close(capturing)
+			<-releaseCapture
+		}
+		return text, nil
+	}))
+	_, turn := StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+	span := sdk6111TwinWindow(LLMCall{Provider: "openai", Model: "matrix-test-model", ResponseID: "capture", Integration: "tracing", InputTokens: 10, CostUSD: Ptr(0.5)})
+	turn.RecordCall(span)
+	wrapper := span
+	wrapper.Integration, wrapper.InputTokens, wrapper.CostUSD = "openai", 100, nil
+	recorded, ended := make(chan struct{}), make(chan struct{})
+	go func() { defer close(recorded); turn.RecordCall(wrapper) }()
+	<-pricing
+	go func() { defer close(ended); turn.End(EndOptions{ResponseText: "final answer"}) }()
+	<-capturing
+	close(releasePricing)
+	<-recorded
+	close(releaseCapture)
+	<-ended
+	auditAssertSubset(t, r.response(t), map[string]any{"llm_call_count": 1, "total_cost_usd": 0.5, "total_credits": nil})
+	auditAssertSubset(t, r.props(t, "ai_llm_response_received"), map[string]any{"input_tokens": 100, "cost_usd": 0.5, "credits": nil})
+}
+
 func TestCallbackCallerParsing(t *testing.T) {
 	for _, tc := range []struct {
 		stack string
@@ -424,4 +458,165 @@ func TestErrorHandlerExemptionDoesNotCoverNewSDKCallbacks(t *testing.T) {
 	if p["llm_call_count"] != 2 || p["total_credits"] != nil {
 		t.Fatal(p)
 	}
+}
+
+func TestCreditHookDuplicateAdmitsInnerUsage(t *testing.T) {
+	var turn *Interaction
+	call := LLMCall{Provider: "openai", Model: "m", ResponseID: "same", InputTokens: 100}
+	r := setupAI(t, WithLLMCallEvents(true), WithCredits(func(CreditCall) (*float64, error) {
+		inner := call
+		inner.InputTokens, inner.Credits = 10, Ptr(0.0)
+		if !turn.RecordCall(inner) {
+			t.Error("inner report lost admission while outer hook was running")
+		}
+		return Ptr(100.0), nil
+	}))
+	_, turn = StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+	if turn.RecordCall(call) {
+		t.Fatal("outer report replaced the admitted inner call")
+	}
+	turn.End(EndOptions{})
+	auditAssertSubset(t, r.response(t), map[string]any{"llm_call_count": 1, "total_input_tokens": 10, "total_credits": 0.0})
+	auditAssertSubset(t, r.props(t, "ai_llm_response_received"), map[string]any{"input_tokens": 10, "credits": 0.0})
+}
+
+func TestPauseCaptureDoesNotAdmitUnpricedCall(t *testing.T) {
+	capturing, releaseCapture := make(chan struct{}), make(chan struct{})
+	pricing, releasePricing := make(chan struct{}), make(chan struct{})
+	r := setupAI(t, WithLLMCallEvents(true), WithCaptureContent(true), WithRedactHook(func(text string) (string, error) {
+		if text == "paused answer" {
+			close(capturing)
+			<-releaseCapture
+		}
+		return text, nil
+	}), WithCredits(func(CreditCall) (*float64, error) {
+		close(pricing)
+		<-releasePricing
+		return Ptr(10.0), nil
+	}))
+	_, turn := StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+	paused, recorded := make(chan bool, 1), make(chan bool, 1)
+	go func() { _, ok := turn.Pause(PauseOptions{ResponseText: "paused answer"}); paused <- ok }()
+	<-capturing
+	go func() {
+		recorded <- turn.RecordCall(LLMCall{Provider: "openai", Model: "m", ResponseID: "late", InputTokens: 10})
+	}()
+	<-pricing
+	close(releaseCapture)
+	pauseOK := <-paused
+	pausedResponse := lastResponse(t, r)
+	pausedCalls := len(r.named("ai_llm_response_received"))
+	close(releasePricing)
+	if admitted := <-recorded; !admitted || !pauseOK || pausedCalls != 0 || pausedResponse["llm_call_count"] != 0 {
+		t.Fatalf("pause=%t admitted=%t paused calls=%d response=%v", pauseOK, admitted, pausedCalls, pausedResponse)
+	}
+	turn.End(EndOptions{})
+	auditAssertSubset(t, lastResponse(t, r), map[string]any{"llm_call_count": 1, "total_credits": 10.0})
+	auditAssertSubset(t, r.props(t, "ai_llm_response_received"), map[string]any{"credits": 10.0})
+}
+
+func TestEndCapturePricesNewReport(t *testing.T) {
+	var turn *Interaction
+	attempts := 0
+	r := setupAI(t, WithLLMCallEvents(true), WithCaptureContent(true), WithRedactHook(func(text string) (string, error) {
+		if text == "final answer" {
+			if !turn.RecordCall(LLMCall{Provider: "openai", Model: "m", ResponseID: "fresh", InputTokens: 10}) {
+				t.Error("End capture rejected new report")
+			}
+		}
+		return text, nil
+	}), WithCredits(func(CreditCall) (*float64, error) {
+		attempts++
+		return Ptr(10.0), nil
+	}))
+	_, turn = StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+	turn.End(EndOptions{ResponseText: "final answer"})
+	if attempts != 1 {
+		t.Fatalf("pricing attempts = %d, want 1", attempts)
+	}
+	auditAssertSubset(t, r.response(t), map[string]any{"llm_call_count": 1, "total_credits": 10.0})
+	auditAssertSubset(t, r.props(t, "ai_llm_response_received"), map[string]any{"credits": 10.0})
+}
+
+func TestEndBeforeEndHookDiscardsInFlightTwinCredits(t *testing.T) {
+	pricing, releasePricing := make(chan struct{}), make(chan struct{})
+	ending, releaseEnd := make(chan struct{}), make(chan struct{})
+	r := setupAI(t, WithLLMCallEvents(true), WithCredits(func(call CreditCall) (*float64, error) {
+		if call.InputTokens == 100 {
+			close(pricing)
+			<-releasePricing
+		}
+		return Ptr(float64(call.InputTokens)), nil
+	}))
+	_, turn := StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+	span := sdk6111TwinWindow(LLMCall{Provider: "openai", Model: "m", ResponseID: "twin", Integration: "tracing", InputTokens: 10})
+	turn.RecordCall(span)
+	wrapper := span
+	wrapper.Integration, wrapper.InputTokens = "openai", 100
+	turn.onBeforeEnd(func() { close(ending); <-releaseEnd })
+	recorded, ended := make(chan struct{}), make(chan struct{})
+	go func() { defer close(recorded); turn.RecordCall(wrapper) }()
+	<-pricing
+	go func() { defer close(ended); turn.End(EndOptions{}) }()
+	<-ending
+	close(releasePricing)
+	<-recorded
+	close(releaseEnd)
+	<-ended
+	auditAssertSubset(t, r.response(t), map[string]any{"llm_call_count": 1, "total_input_tokens": 100, "total_credits": nil})
+	auditAssertSubset(t, r.props(t, "ai_llm_response_received"), map[string]any{"input_tokens": 100, "credits": nil})
+}
+
+func TestCreditHookFailureRechecksRetainedCallCapacity(t *testing.T) {
+	var turn *Interaction
+	r := setupAI(t, WithLLMCallEvents(true), WithLimits(Limits{MaxCallsPerInteraction: 1}), WithCredits(func(CreditCall) (*float64, error) {
+		return nil, errors.New("pricing failed")
+	}), WithOnError(func(_ error, info ErrorInfo) {
+		if info.Kind != KindUserCallback {
+			return
+		}
+		if _, ok := turn.Pause(PauseOptions{}); !ok {
+			t.Error("pricing error handler could not pause")
+		}
+		turn.Resume()
+	}))
+	_, turn = StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+	turn.RecordCall(LLMCall{Provider: "openai", Model: "m", ResponseID: "seed", Credits: Ptr(1.0)})
+	call := LLMCall{Provider: "openai", Model: "m", ResponseID: "overflow", InputTokens: 10}
+	if !turn.RecordCall(call) {
+		t.Fatal("overflow report not admitted")
+	}
+	call.Credits = Ptr(0.0)
+	if turn.RecordCall(call) {
+		t.Fatal("report folded using the previous segment's full cap, losing its ID")
+	}
+	turn.End(EndOptions{})
+	auditAssertSubset(t, lastResponse(t, r), map[string]any{"llm_call_count": 1, "total_input_tokens": 10, "total_credits": 0.0})
+}
+
+func TestFailedStandaloneCreditRepriceDoesNotRetry(t *testing.T) {
+	var turn *Interaction
+	attempts := 0
+	span := sdk6111TwinWindow(LLMCall{Provider: "openai", Model: "m", ResponseID: "span", Integration: "tracing", InputTokens: 10})
+	r := setupAI(t, WithLLMCallEvents(true), WithCredits(func(CreditCall) (*float64, error) {
+		attempts++
+		if attempts == 2 {
+			enrichment := span
+			enrichment.BYOK = Ptr(true)
+			turn.RecordCall(enrichment)
+			return nil, errors.New("repricing failed")
+		}
+		return Ptr(20.0), nil
+	}))
+	_, turn = StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+	turn.RecordCall(span)
+	repeat := span
+	repeat.AgentName = "planner"
+	turn.RecordCall(repeat)
+	turn.End(EndOptions{})
+	if attempts != 2 {
+		t.Fatalf("pricing attempts = %d, want 2", attempts)
+	}
+	auditAssertSubset(t, r.response(t), map[string]any{"llm_call_count": 1, "total_credits": nil})
+	auditAssertSubset(t, r.props(t, "ai_llm_response_received"), map[string]any{"agent_name": "planner", "byok": true, "credits": nil})
 }

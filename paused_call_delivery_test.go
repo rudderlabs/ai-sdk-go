@@ -262,8 +262,9 @@ func TestSDK6111Review117UnstableNoticeUnlocked(t *testing.T) {
 					}
 					i.RecordCall(update)
 					i.End(EndOptions{})
-					if attempts != 3 || !slices.Equal(progress, []bool{true}) {
-						t.Fatalf("attempts=%d worker progress=%v; error callback must release mutex", attempts, progress)
+					wantAttempts := 3
+					if attempts != wantAttempts || !slices.Equal(progress, []bool{true}) {
+						t.Fatalf("attempts=%d worker progress=%v; want %d remaining attempts and an unlocked error callback", attempts, progress, wantAttempts)
 					}
 					if len(notices) != 1 || notices[0].Kind != "credits_unstable" || notices[0].Where != "credits" {
 						t.Fatalf("notices=%+v", notices)

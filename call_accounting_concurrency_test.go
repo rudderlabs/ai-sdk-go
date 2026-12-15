@@ -207,11 +207,13 @@ func TestSDK6942AuthoritativeTwinsReprice(t *testing.T) {
 					c.Credits = nil
 					i.RecordCall(c)
 					i.End(EndOptions{})
-					if lastResponse(t, r)["total_credits"] != 10.0 {
-						t.Fatal(lastResponse(t, r))
-					}
-					if len(priced) == 0 || priced[len(priced)-1] != 10 {
-						t.Fatal(priced)
+					response := lastResponse(t, r)
+					if explicit {
+						if response["total_credits"] != 7.0 || len(priced) != 0 {
+							t.Fatalf("explicit credits were not preserved: response=%v hook inputs=%v", response, priced)
+						}
+					} else if response["total_credits"] != 10.0 || len(priced) == 0 || priced[len(priced)-1] != 10 {
+						t.Fatalf("wrapper usage was not repriced: response=%v hook inputs=%v", response, priced)
 					}
 				})
 			}

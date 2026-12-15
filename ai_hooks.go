@@ -45,4 +45,5 @@ func init() {
 	hook.MaxMapEntries = func() int { return cfg().limits.MaxMapEntries }
 	hook.Caller = callbackCaller
 	hook.Reset = resetForTest
+	hook.SetDefaultPrices = setDefaultPricesForTest
 }

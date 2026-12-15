@@ -35,6 +35,40 @@ func TestBundledSchemasMatchSpec(t *testing.T) {
 	}
 }
 
+func TestBundledSchemasValidateCostSource(t *testing.T) {
+	spec, err := readSchema("", specSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := readSchema("", clientSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sch, err := newSchemas(spec, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, properties string
+		valid            bool
+	}{
+		{"paired", `"total_cost_usd":0,"total_cost_source":"default"`, true},
+		{"without-cost", `"total_cost_source":"default"`, false},
+		{"invalid-enum", `"total_cost_usd":0,"total_cost_source":"unknown"`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, err := parseJSON(`{"conversation_id":"test","interaction_id":"test","response_status":"success",` + tc.properties + `}`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fails, err := sch.errors(spec, "ai_response_received", v.(*Object))
+			if err != nil || (len(fails) == 0) != tc.valid {
+				t.Fatalf("schema errors: %v, %v", fails, err)
+			}
+		})
+	}
+}
+
 func TestBundledSchemaValidatesLimitEventSampleRate(t *testing.T) {
 	spec, err := readSchema("", specSchema)
 	if err != nil {

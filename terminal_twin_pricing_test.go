@@ -58,19 +58,14 @@ func TestTerminalTwinDuringCreditsAndRetries(t *testing.T) {
 					<-done
 					run.End(EndOptions{})
 					if attempts.Load() != blockedAttempt {
-						t.Errorf("terminal call was retried: %d attempts", attempts.Load())
+						t.Errorf("terminal report started another hook: %d attempts", attempts.Load())
 					}
-					for _, event := range r.named("ai_llm_response_received") {
-						if _, ok := event.Properties["credits"]; ok {
-							t.Errorf("failed call billed: %v", event.Properties)
-						}
-						if event.Properties["error_type"] != terminal {
-							t.Errorf("wrong terminal outcome: %v", event.Properties)
-						}
+					events := r.named("ai_llm_response_received")
+					if len(events) != 1 {
+						t.Fatalf("want one call event, got %v", events)
 					}
-					if _, ok := r.response(t)["total_credits"]; ok {
-						t.Fatalf("failed response billed: %v", r.response(t))
-					}
+					auditAssertSubset(t, events[0].Properties, map[string]any{"error_type": terminal, "credits": nil, "input_tokens": 10})
+					auditAssertSubset(t, r.response(t), map[string]any{"error_type": terminal, "total_credits": nil, "total_input_tokens": 10})
 				})
 			}
 		}

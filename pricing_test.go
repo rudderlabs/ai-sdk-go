@@ -151,9 +151,9 @@ func TestPriceCacheLongContextTiersAndServerTools(t *testing.T) {
 	mustPrice(t, "plain", rate(3, 15))
 
 	// 1M input = 100k uncached + 400k cache read + 500k cache write (100k of them 1h).
-	got, fees, ok := priceCall("anthropic", "claude", 100_000, 0, 0, 0, 0, "", nil)
-	if !ok || got != 0.3 || fees != nil {
-		t.Fatalf("base: %v %v %v", got, fees, ok)
+	got, fees, source := priceCall("anthropic", "claude", 100_000, 0, 0, 0, 0, "", nil)
+	if source != costRegistered || got != 0.3 || fees != nil {
+		t.Fatalf("base: %v %v %v", got, fees, source)
 	}
 	got, _, _ = priceCall("anthropic", "plain", 1_000_000, 0, 0, 500_000, 0, "", nil)
 	if got != 3 {
@@ -189,7 +189,7 @@ func TestPriceCacheLongContextTiersAndServerTools(t *testing.T) {
 	if got != 0.3 || fees != nil {
 		t.Fatalf("no fees: %v %v", got, fees)
 	}
-	if _, _, ok := priceCall("anthropic", "unknown", 1, 1, 0, 0, 0, "", nil); ok {
+	if _, _, source := priceCall("anthropic", "unknown", 1, 1, 0, 0, 0, "", nil); source != "" {
 		t.Fatal("unknown model priced")
 	}
 }
@@ -259,7 +259,7 @@ func TestRegisterPriceValidation(t *testing.T) {
 	if err := RegisterPrice("", rate(1, 1)); err == nil {
 		t.Fatal("empty model accepted")
 	}
-	if _, ok := lookupPrice("", "m"); ok {
+	if _, source := lookupPrice("", "m"); source != "" {
 		t.Fatal("a bad price was registered")
 	}
 	if cfg().captureContent {
@@ -336,22 +336,22 @@ func TestCallCostsOnEvents(t *testing.T) {
 		t.Fatal(len(calls))
 	}
 	first := calls[0].Properties
-	if first["cost_usd"] != 1.52 || first["server_tool_cost_usd"] != 0.02 || first["server_tool_call_count"] != 2 || first["service_tier"] != "batch" {
+	if first["cost_usd"] != 1.52 || first["cost_source"] != costRegistered || first["server_tool_cost_usd"] != 0.02 || first["server_tool_call_count"] != 2 || first["service_tier"] != "batch" {
 		t.Fatalf("priced call: %v", first)
 	}
-	if calls[1].Properties["cost_usd"] != 0.0 || calls[2].Properties["cost_usd"] != 1.0 {
+	if calls[1].Properties["cost_usd"] != 0.0 || calls[1].Properties["cost_source"] != costReported || calls[2].Properties["cost_usd"] != 1.0 || calls[2].Properties["cost_source"] != costRegistered {
 		t.Fatalf("reported 0 kept, negative ignored: %v %v", calls[1].Properties, calls[2].Properties)
 	}
 	for _, n := range []int{3} {
-		if _, has := calls[n].Properties["cost_usd"]; has {
+		if calls[n].Properties["cost_usd"] != nil || calls[n].Properties["cost_source"] != nil {
 			t.Fatalf("failed or cancelled call priced: %v", calls[n].Properties)
 		}
 	}
-	if calls[4].Properties["cost_usd"] != 5.0 {
+	if calls[4].Properties["cost_usd"] != 5.0 || calls[4].Properties["cost_source"] != costReported {
 		t.Fatal("provider cancellation amount lost", calls[4].Properties)
 	}
 	resp := r.response(t)
-	if resp["total_cost_usd"] != round8(1.52+0+1+5+0.000001) {
+	if resp["total_cost_usd"] != round8(1.52+0+1+5+0.000001) || resp["total_cost_source"] != costRegistered {
 		t.Fatalf("total: %v", resp["total_cost_usd"])
 	}
 	b := resp["usage_breakdown"].([]map[string]any)

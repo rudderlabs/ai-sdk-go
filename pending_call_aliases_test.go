@@ -45,7 +45,7 @@ func TestReview137InnerTwin(t *testing.T) {
 			i.End(EndOptions{})
 			p := lastResponse(t, r)
 			fmt.Printf("INNER_TWIN_RESULT priced=%v response=%#v calls=%#v\n", priced, p, r.named("ai_llm_response_received"))
-			if p["total_credits"] != 2000.0 {
+			if p["total_credits"] != 200.0 || p["total_input_tokens"] != 100 {
 				t.Fatal(p)
 			}
 			if r.named("ai_llm_response_received")[0].Properties["byok"] != true {
@@ -160,27 +160,7 @@ func TestCaptureBeforeThirdPricingAttempt(t *testing.T) {
 					}
 				}
 				r := setupAI(t, WithLLMCallEvents(true), WithCaptureContent(true),
-					WithOnError(func(_ error, info ErrorInfo) { notices = append(notices, info.Kind) }),
-					WithCredits(func(b CreditCall) (*float64, error) {
-						value := b.BYOK
-						if flag == "fallback_used" {
-							value = b.FallbackUsed
-						}
-						enabled := value != nil && *value
-						if armed && b.InputTokens == 100 {
-							attempts++
-							if attempts < 3 {
-								c := call
-								setFlag(&c, !enabled)
-								i.RecordCall(c)
-							}
-						}
-						credits := float64(b.InputTokens)
-						if enabled {
-							credits *= 2
-						}
-						return Ptr(credits), nil
-					}), WithRedactHook(func(text string) (string, error) {
+					WithOnError(func(_ error, info ErrorInfo) { notices = append(notices, info.Kind) }), WithRedactHook(func(text string) (string, error) {
 						if source == "redactor" && text == "late-change" {
 							enrich()
 						}
@@ -190,6 +170,30 @@ func TestCaptureBeforeThirdPricingAttempt(t *testing.T) {
 				c := call
 				setFlag(&c, false)
 				i.RecordCall(c)
+				var bases []bool
+				if err := Configure(WithCredits(func(b CreditCall) (*float64, error) {
+					value := b.BYOK
+					if flag == "fallback_used" {
+						value = b.FallbackUsed
+					}
+					enabled := value != nil && *value
+					bases = append(bases, enabled)
+					if armed && b.InputTokens == 100 {
+						attempts++
+						if attempts == 1 {
+							c := call
+							setFlag(&c, !enabled)
+							i.RecordCall(c)
+						}
+					}
+					credits := float64(b.InputTokens)
+					if enabled {
+						credits *= 2
+					}
+					return Ptr(credits), nil
+				})); err != nil {
+					t.Fatal(err)
+				}
 				armed = true
 				c = call
 				c.Integration = "openai"
@@ -202,10 +206,10 @@ func TestCaptureBeforeThirdPricingAttempt(t *testing.T) {
 				armed = false
 				i.End(EndOptions{})
 				p := r.named("ai_llm_response_received")[0].Properties
-				if attempts != 3 || len(notices) != 0 || p[flag] != true || p["credits"] != 200.0 {
-					t.Fatalf("attempts=%d notices=%v call=%v", attempts, notices, p)
+				if len(bases) != 3 || !bases[0] || !bases[1] || bases[2] || attempts != 2 || len(notices) != 0 || p[flag] != false || p["credits"] != 100.0 {
+					t.Fatalf("bases=%v merged attempts=%d notices=%v call=%v", bases, attempts, notices, p)
 				}
-				if lastResponse(t, r)["total_credits"] != 200.0 {
+				if lastResponse(t, r)["total_credits"] != 100.0 {
 					t.Fatal(lastResponse(t, r))
 				}
 			})
