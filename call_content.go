@@ -563,6 +563,14 @@ type captureSeed struct {
 
 type omitRuleSeed struct{ value any }
 
+// seedValue wraps only values that enter the memo, so scalars in a seeded list allocate nothing.
+func seedValue(captured any, omit bool) any {
+	if omit {
+		return omitRuleSeed{captured}
+	}
+	return captured
+}
+
 type captureReport struct {
 	value   any
 	whole   any // the whole value, copied without a budget, for rule seeds; never sent
@@ -1367,15 +1375,11 @@ func (w *walk) seedPair(rv reflect.Value, captured any, depth int, omit bool) {
 	if !rv.IsValid() || depth >= maxWalkDepth {
 		return
 	}
-	seed := captured
-	if omit {
-		seed = omitRuleSeed{captured}
-	}
 	if target, custom := customTarget(rv); custom {
 		w.usedSerializer = true
 		if key, stable := serializerMemoIdentity(rv, target); stable {
 			if _, seen := w.memo[key]; !seen {
-				w.memo[key] = seed
+				w.memo[key] = seedValue(captured, omit)
 			}
 		}
 		return
@@ -1390,7 +1394,7 @@ func (w *walk) seedPair(rv reflect.Value, captured any, depth int, omit bool) {
 		if _, seen := w.memo[key]; seen {
 			return
 		}
-		w.memo[key] = seed
+		w.memo[key] = seedValue(captured, omit)
 	}
 	switch rv.Kind() {
 	case reflect.Pointer:
