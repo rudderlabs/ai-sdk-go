@@ -48,6 +48,92 @@ func TestTwinLateReportedCostRepricesWrapperUsage(t *testing.T) {
 	t.Run("explicit-zero-with-both-costs", func(t *testing.T) { testTwinLateReportedCost(t, Ptr(0.5), Ptr(0.0), 0) })
 }
 
+func TestTwinSpanHookOverlapsWrapper(t *testing.T) {
+	for _, explicit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("explicit=%t", explicit), func(t *testing.T) {
+			var turn *Interaction
+			var priced []CreditCall
+			span := sdk6111TwinWindow(LLMCall{Provider: "openai", Model: "gpt-4o", ResponseID: "reverse-overlap", Integration: "tracing", InputTokens: 10, CostUSD: Ptr(0.5)})
+			wrapper := span
+			wrapper.Integration, wrapper.InputTokens, wrapper.CostUSD = "openai", 100, nil
+			wrapper.CallPurpose = "answer"
+			if explicit {
+				wrapper.Credits = Ptr(0.0)
+			}
+			r := setupAI(t, WithCredits(func(call CreditCall) (*float64, error) {
+				priced = append(priced, call)
+				if len(priced) == 1 {
+					turn.RecordCall(wrapper)
+				}
+				return Ptr(float64(call.InputTokens)), nil
+			}))
+			_, turn = StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+			turn.RecordCall(span)
+			turn.End(EndOptions{})
+
+			wantCredits, wantAttempts := 100.0, 3
+			if explicit {
+				wantCredits, wantAttempts = 0, 1
+			}
+			response := r.response(t)
+			auditAssertSubset(t, response, map[string]any{"llm_call_count": 1, "total_input_tokens": 100, "total_cost_usd": 0.5, "total_cost_source": costReported, "total_credits": wantCredits})
+			rows := response["usage_breakdown"].([]map[string]any)
+			if len(rows) != 1 {
+				t.Fatalf("usage rows = %v, want one", rows)
+			}
+			auditAssertSubset(t, rows[0], map[string]any{"input_tokens": 100, "cost_usd": 0.5, "credits": wantCredits})
+			if len(priced) != wantAttempts {
+				t.Fatalf("pricing inputs = %+v, want %d attempts", priced, wantAttempts)
+			}
+			if !explicit {
+				want := priced[1]
+				want.CostUSD, want.CostSource = span.CostUSD, costReported
+				if !reflect.DeepEqual(priced[2], want) {
+					t.Fatalf("retried basis = %+v, want %+v", priced[2], want)
+				}
+			}
+		})
+	}
+}
+
+func TestTwinLateReportedCostSharesPricingAttemptLimit(t *testing.T) {
+	var turn *Interaction
+	var priced []CreditCall
+	var notices []ErrorInfo
+	wrapper := sdk6111TwinWindow(LLMCall{Provider: "openai", Model: "gpt-4o", ResponseID: "late-cost-limit", Integration: "openai", InputTokens: 100})
+	span := wrapper
+	span.Integration, span.InputTokens, span.UsageUnknown, span.CostUSD = "tracing", 10, true, Ptr(0.5)
+	r := setupAI(t, WithLLMCallEvents(true), WithOnError(func(_ error, info ErrorInfo) { notices = append(notices, info) }), WithCredits(func(call CreditCall) (*float64, error) {
+		priced = append(priced, call)
+		switch len(priced) {
+		case 1:
+			turn.RecordCall(span)
+		case 2, 3:
+			update := span
+			update.BYOK = Ptr(call.BYOK == nil || !*call.BYOK)
+			turn.RecordCall(update)
+		}
+		return Ptr(float64(call.InputTokens)), nil
+	}))
+	_, turn = StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+	turn.RecordCall(wrapper)
+	turn.End(EndOptions{})
+
+	if len(priced) != 3 || priced[1].CostSource != costReported || priced[2].BYOK == nil || !*priced[2].BYOK {
+		t.Fatalf("pricing inputs = %+v, want three attempts reflecting cost and BYOK updates", priced)
+	}
+	if len(notices) != 1 || notices[0].Kind != KindCreditsUnstable || notices[0].Where != "credits" {
+		t.Fatalf("notices = %+v, want one credits_unstable", notices)
+	}
+	response := r.response(t)
+	auditAssertSubset(t, response, map[string]any{"llm_call_count": 1, "total_input_tokens": 100, "total_cost_usd": 0.5, "total_cost_source": costReported})
+	calls := r.named("ai_llm_response_received")
+	rows := response["usage_breakdown"].([]map[string]any)
+	if len(calls) != 1 || len(rows) != 1 || response["total_credits"] != nil || calls[0].Properties["credits"] != nil || rows[0]["credits"] != nil {
+		t.Fatalf("unstable pricing published credits: response=%v, calls=%v", response, calls)
+	}
+}
+
 func testTwinLateReportedCost(t *testing.T, wrapperCost, explicit *float64, wantCredits float64) {
 	t.Helper()
 	var turn *Interaction

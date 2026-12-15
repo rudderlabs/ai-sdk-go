@@ -1659,13 +1659,23 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 			if failed || (pricingTwin != nil && pricingTwin.creditsExplicit) {
 				break
 			}
-			if pricingTwin == nil && !twinKey.fromSpan && !call.UsageUnknown {
+			if pricingTwin == nil && !call.UsageUnknown && (!twinKey.fromSpan || costSource == costReported) {
 				late := i.callTwinLocked(&twinKey)
-				if late == nil || late.errorType != "" || late.costSource != costReported || late.creditsExplicit ||
-					reflect.DeepEqual(creditCall, creditBasis(late, true)) {
+				if late == nil || late.errorType != "" || late.creditsExplicit {
 					break
 				}
-				pricingTwin, pricingTwinRevision, replacesTwin = late, late.pricingRevision, true
+				if twinKey.fromSpan {
+					if late.costSource == costReported || late.usageUnknown {
+						break
+					}
+				} else if late.costSource != costReported {
+					break
+				}
+				replacesTwin = !twinKey.fromSpan
+				if reflect.DeepEqual(creditCall, creditBasis(late, replacesTwin)) {
+					break
+				}
+				pricingTwin, pricingTwinRevision = late, late.pricingRevision
 			} else if pricingTwin == nil || version == pricingTwin.pricingRevision {
 				break
 			}
