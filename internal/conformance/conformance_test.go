@@ -182,6 +182,7 @@ func configure(t *testing.T, c obj, rec *recorder) {
 		rudderstackai.WithToolBreakdown(boolOr(c["tool_breakdown"], false)),
 		rudderstackai.WithIdentityFromCookies(boolOr(c["identity_from_cookies"], true)),
 		rudderstackai.WithDefaultPrices(boolOr(c["default_prices"], true)),
+		rudderstackai.WithPreferRegisteredPrices(boolOr(c["prefer_registered_prices"], false)),
 		rudderstackai.WithRedaction(boolOr(c["redact"], true)),
 		rudderstackai.WithServerFeedback(boolOr(c["server_feedback"], true)),
 	}

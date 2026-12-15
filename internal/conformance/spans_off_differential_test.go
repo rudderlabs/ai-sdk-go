@@ -33,7 +33,7 @@ func TestSpansOffOriginMainDifferential(t *testing.T) {
 		if unsupported(sc.Steps) != "" || gaps[sc.Name] != "" || (!hasProviderCall(sc.Steps) && sc.Name != "per_call_content_binary_never_sent") {
 			continue
 		}
-		if sc.DefaultPrices != nil {
+		if sc.DefaultPrices != nil || strings.HasPrefix(sc.Name, "prefer_registered_prices_") {
 			continue
 		}
 		// The baseline recording has no object-valued capture_content policies.
