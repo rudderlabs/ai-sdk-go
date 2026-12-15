@@ -1,6 +1,7 @@
 package ruddermcpgo
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -18,8 +20,23 @@ import (
 	rudderstackai "github.com/rudderlabs/ai-sdk-go"
 )
 
-// mcp-go's legacy SSE transport behind ObserveHTTP answers on another stream: the POST's
-// observer is closed when the handler returns, so the call keeps base's outcome and size.
+type legacySSEReplyWriter struct {
+	http.ResponseWriter
+	reply chan<- struct{}
+}
+
+func (w legacySSEReplyWriter) Flush() { w.ResponseWriter.(http.Flusher).Flush() }
+
+func (w legacySSEReplyWriter) Write(data []byte) (int, error) {
+	if bytes.Contains(data, []byte(`"text":"found it"`)) {
+		close(w.reply)
+	}
+	return w.ResponseWriter.Write(data)
+}
+
+// mcp-go's legacy SSE answers a POST with 202 and sends the reply on the GET stream. The POST's
+// observer closes at the 202, so the call keeps the handler's size even if the POST outlives the
+// reply and mcp-go has since decorated the result for protocol 2026-07-28.
 func TestRound2LegacySSEObservedSuccess(t *testing.T) {
 	for _, capture := range []bool{false, true} {
 		t.Run(fmt.Sprintf("capture=%v", capture), func(t *testing.T) {
@@ -28,20 +45,48 @@ func TestRound2LegacySSEObservedSuccess(t *testing.T) {
 				return mcp.NewToolResultText("found it"), nil
 			})
 			r := wrap(t, s, Options{CaptureContent: capture})
-			ts := httptest.NewServer(ObserveHTTP(server.NewSSEServer(s)))
+			connected, reply := make(chan struct{}), make(chan struct{})
+			sse := server.NewSSEServer(s)
+			ts := httptest.NewServer(ObserveHTTP(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method == http.MethodGet {
+					sse.ServeHTTP(legacySSEReplyWriter{ResponseWriter: w, reply: reply}, req)
+					return
+				}
+				sse.ServeHTTP(w, req)
+				if req.Method != http.MethodPost {
+					return
+				}
+				select {
+				case <-connected:
+				default:
+					return
+				}
+				// The GET reply is written after mcp-go has decorated the result for the wire.
+				select {
+				case <-reply:
+				case <-req.Context().Done():
+				}
+			})))
 			t.Cleanup(ts.Close)
 			cs, err := sdk.NewClient(testClient, nil).Connect(context.Background(), &sdk.SSEClientTransport{Endpoint: ts.URL + "/sse"}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = cs.Close() })
-			if _, err := cs.CallTool(context.Background(), &sdk.CallToolParams{Name: "lookup"}); err != nil {
+			close(connected)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			result, err := cs.CallTool(ctx, &sdk.CallToolParams{Name: "lookup"})
+			if err != nil {
 				t.Fatal(err)
 			}
-			p := waitProps(t, r, "mcp_tool_called")
-			wire, _ := json.Marshal(mcp.NewToolResultText("found it"))
-			if p["tool_status"] != "success" || p["error_type"] != nil || p["result_size_bytes"] != len(wire) || p["is_error_result"] != false {
-				t.Fatalf("successful call reported as %v", p)
+			if text := result.Content[0].(*sdk.TextContent).Text; text != "found it" {
+				t.Fatalf("unexpected SSE reply: %q", text)
+			}
+			p := r.props(t, "mcp_tool_called")
+			base, _ := json.Marshal(mcp.NewToolResultText("found it"))
+			if p["tool_status"] != "success" || p["error_type"] != nil || p["result_size_bytes"] != len(base) || p["is_error_result"] != false {
+				t.Fatalf("successful call reported as %v, want base size %d", p, len(base))
 			}
 		})
 	}
