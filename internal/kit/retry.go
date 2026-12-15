@@ -35,9 +35,8 @@ type attempt struct {
 	stop func() bool
 	// grace bounds the wait for a retry even when the request context never ends.
 	grace *time.Timer
-	// heldAt is when the attempt was held; short: a flush cut its grace back to retryGrace.
+	// heldAt is when the attempt was held.
 	heldAt time.Time
-	short  bool
 	// done releases Flush, which waits for a held attempt outside an interaction.
 	done func()
 }
@@ -220,7 +219,7 @@ func (a *attempt) hold() {
 	if a.call.Span != nil {
 		a.heldAt = time.Now()
 		grace := a.retryGrace()
-		if a.short {
+		if flushes.Load() > 0 {
 			grace = retryGrace
 		}
 		a.grace = time.AfterFunc(grace, a.settleIfTaken)
@@ -257,9 +256,13 @@ func (a *attempt) retryGrace() time.Duration {
 
 func init() { hook.ShortenRetryGrace = shortenLongGraces }
 
-// shortenLongGraces cuts each spec-specific retry grace back to retryGrace, counted from the hold:
-// a flush then waits for a retry as long as it does for other clients, not the whole longer grace.
-func shortenLongGraces() {
+// flushes counts flushes in progress: an attempt held during one gets retryGrace.
+var flushes atomic.Int32
+
+// shortenLongGraces cuts each spec-specific retry grace back to retryGrace, counted from the hold,
+// until done: a flush then waits for a retry as long as it does for other clients.
+func shortenLongGraces() (done func()) {
+	flushes.Add(1) // before the snapshot: hold arms its grace after it lists the attempt
 	retried.mu.Lock()
 	var held []*attempt
 	for _, a := range retried.m {
@@ -270,12 +273,13 @@ func shortenLongGraces() {
 	retried.mu.Unlock()
 	for _, a := range held {
 		a.mu.Lock()
-		a.short = true // hold arms the grace after it lists the attempt
 		if a.grace != nil {
 			a.grace.Reset(max(0, retryGrace-time.Since(a.heldAt)))
 		}
 		a.mu.Unlock()
 	}
+	var once sync.Once
+	return func() { once.Do(func() { flushes.Add(-1) }) }
 }
 
 var errHeldFull = errors.New("rudderstackai: too many failed attempts held for a retry; recorded at once")

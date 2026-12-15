@@ -3,6 +3,11 @@ package ruddergenai_test
 import (
 	"context"
 	"fmt"
+	"io"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -84,18 +89,48 @@ func TestGoogleSpansOffRetriesMatchMain(t *testing.T) {
 	}
 }
 
-// Flush while genai waits to retry a 503 leaves the attempt for the retry: one span and one call.
+// closeSignal closes closed once genai closes a response body, which kit wraps after it holds
+// the failed attempt.
+type closeSignal struct {
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (c *closeSignal) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := http.DefaultTransport.RoundTrip(req)
+	if err == nil {
+		resp.Body = &signalBody{ReadCloser: resp.Body, c: c}
+	}
+	return resp, err
+}
+
+type signalBody struct {
+	io.ReadCloser
+	c *closeSignal
+}
+
+func (b *signalBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.c.once.Do(func() { close(b.c.closed) })
+	return err
+}
+
+// Flush while genai waits to retry a held 503 leaves the attempt for the retry: one span and one
+// successful call. Flush itself finishes the still-pending span as cancelled, as on main.
 func TestGoogleFlushDuringBackoffKeepsOneSpan(t *testing.T) {
 	rec := setup(t, rudderstackai.WithEmitSpans(true), rudderstackai.WithLLMCallEvents(true))
 	llm.Script("google.generate", testkit.Reply{Status: 503, JSON: []byte(`{"error":{"code":503,"message":"busy"}}`)}, jsonReply(reply([]any{m{"text": "ok"}}, m{"promptTokenCount": 2, "candidatesTokenCount": 1}, "STOP")))
-	client := newClient(t, genai.BackendGeminiAPI, ruddergenai.HTTPClient(nil))
+	sig := &closeSignal{closed: make(chan struct{})}
+	client := newClient(t, genai.BackendGeminiAPI, ruddergenai.HTTPClient(&http.Client{Transport: sig}))
 	done := make(chan error, 1)
 	go func() {
 		_, err := client.Models.GenerateContent(context.Background(), model, genai.Text("hello"), &genai.GenerateContentConfig{HTTPOptions: &genai.HTTPOptions{RetryOptions: &genai.HTTPRetryOptions{Attempts: rudderstackai.Ptr(int32(2)), InitialDelay: rudderstackai.Ptr(0.6), Jitter: rudderstackai.Ptr(0.0)}}})
 		done <- err
 	}()
-	for len(llm.Requests("google.generate")) == 0 {
-		time.Sleep(time.Millisecond)
+	select {
+	case <-sig.closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("genai never closed the failed response")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -110,9 +145,53 @@ func TestGoogleFlushDuringBackoffKeepsOneSpan(t *testing.T) {
 			spans++
 		case "ai_llm_response_received":
 			calls++
+			if e.Properties["error_type"] != nil {
+				t.Fatalf("retried call recorded as failed: %v", e.Properties["error_type"])
+			}
 		}
 	}
 	if spans != 1 || calls != 1 {
 		t.Fatalf("spans=%d calls=%d", spans, calls)
+	}
+}
+
+type countingRefusal struct{ n atomic.Int32 }
+
+func (r *countingRefusal) RoundTrip(*http.Request) (*http.Response, error) {
+	r.n.Add(1)
+	return nil, syscall.ECONNREFUSED
+}
+
+// Attempts held while a flush runs get the one-second grace too. One call's held attempt keeps
+// Flush waiting while another call's retry fails again; that fresh attempt must not hold Flush for
+// ten seconds.
+func TestGoogleRetryFailingDuringFlushGetsShortGrace(t *testing.T) {
+	rec := setup(t, rudderstackai.WithEmitSpans(true), rudderstackai.WithLLMCallEvents(true))
+	rt := &countingRefusal{}
+	client := newClient(t, genai.BackendGeminiAPI, ruddergenai.HTTPClient(&http.Client{Transport: rt}))
+	var wg sync.WaitGroup
+	for _, attempts := range []int32{1, 3} {
+		wg.Go(func() {
+			_, _ = client.Models.GenerateContent(context.Background(), model, genai.Text("hello"), &genai.GenerateContentConfig{HTTPOptions: &genai.HTTPOptions{RetryOptions: &genai.HTTPRetryOptions{Attempts: &attempts, InitialDelay: rudderstackai.Ptr(0.2), Jitter: rudderstackai.Ptr(0.0)}}})
+		})
+	}
+	for rt.n.Load() < 2 {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond) // inside the 200 ms backoff: both first attempts are held
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if !rudderstackai.Flush(ctx) {
+		t.Fatal("Flush waited out the grace of an attempt held during it")
+	}
+	wg.Wait()
+	spans := 0
+	for _, e := range rec.events(t) {
+		if e.Event == "ai_otel_span" {
+			spans++
+		}
+	}
+	if spans != 2 || rt.n.Load() != 4 {
+		t.Fatalf("spans=%d attempts=%d", spans, rt.n.Load())
 	}
 }
