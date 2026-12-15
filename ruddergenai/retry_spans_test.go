@@ -89,15 +89,16 @@ func TestGoogleSpansOffRetriesMatchMain(t *testing.T) {
 	}
 }
 
-// closeSignal closes closed once genai closes a response body, which kit wraps after it holds
-// the failed attempt.
+// closeSignal sits above the tracking transport and closes closed once genai closes a response
+// body: kit returns that body only after it holds the failed attempt.
 type closeSignal struct {
+	base   http.RoundTripper
 	once   sync.Once
 	closed chan struct{}
 }
 
 func (c *closeSignal) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := http.DefaultTransport.RoundTrip(req)
+	resp, err := c.base.RoundTrip(req)
 	if err == nil {
 		resp.Body = &signalBody{ReadCloser: resp.Body, c: c}
 	}
@@ -120,8 +121,8 @@ func (b *signalBody) Close() error {
 func TestGoogleFlushDuringBackoffKeepsOneSpan(t *testing.T) {
 	rec := setup(t, rudderstackai.WithEmitSpans(true), rudderstackai.WithLLMCallEvents(true))
 	llm.Script("google.generate", testkit.Reply{Status: 503, JSON: []byte(`{"error":{"code":503,"message":"busy"}}`)}, jsonReply(reply([]any{m{"text": "ok"}}, m{"promptTokenCount": 2, "candidatesTokenCount": 1}, "STOP")))
-	sig := &closeSignal{closed: make(chan struct{})}
-	client := newClient(t, genai.BackendGeminiAPI, ruddergenai.HTTPClient(&http.Client{Transport: sig}))
+	sig := &closeSignal{base: ruddergenai.HTTPClient(nil).Transport, closed: make(chan struct{})}
+	client := newClient(t, genai.BackendGeminiAPI, &http.Client{Transport: sig})
 	done := make(chan error, 1)
 	go func() {
 		_, err := client.Models.GenerateContent(context.Background(), model, genai.Text("hello"), &genai.GenerateContentConfig{HTTPOptions: &genai.HTTPOptions{RetryOptions: &genai.HTTPRetryOptions{Attempts: rudderstackai.Ptr(int32(2)), InitialDelay: rudderstackai.Ptr(0.6), Jitter: rudderstackai.Ptr(0.0)}}})
