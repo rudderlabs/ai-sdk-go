@@ -10,6 +10,7 @@ import (
 	"maps"
 	"math"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -1541,10 +1542,11 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 	callCount := max(call.CallCount, 1)
 	pricingCallCount := callCount
 	// Price aggregate twins with the shared count and authoritative usage.
-	pricingTwin := i.callTwinLocked(&recordedCall{
+	twinKey := recordedCall{
 		provider: call.Provider, model: canonicalModel(call.Model), responseID: call.ResponseID, agentName: call.AgentName,
 		fromSpan: call.Integration == "tracing", startedAt: call.StartedAt, endedAt: call.EndedAt,
-	})
+	}
+	pricingTwin := i.callTwinLocked(&twinKey)
 	if pricingTwin != nil {
 		pricingCallCount = max(callCount, pricingTwin.callCount)
 	}
@@ -1597,41 +1599,45 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 			ServiceTier: tier, CostUSD: cost, CostSource: costSource, CallCount: callCount, AgentName: call.AgentName,
 			CallPurpose: call.CallPurpose, FallbackUsed: call.FallbackUsed, BYOK: call.BYOK,
 		}
+		creditBasis := func(twin *recordedCall, replaces bool) CreditCall {
+			creditCall := own
+			if twin != nil {
+				creditCall.AgentName = first(twin.agentName, own.AgentName)
+				creditCall.CallPurpose = first(twin.callPurpose, own.CallPurpose)
+				if twin.fallbackUsed != nil {
+					creditCall.FallbackUsed = twin.fallbackUsed
+				}
+				if twin.byok != nil {
+					creditCall.BYOK = twin.byok
+				}
+				creditCall.CallCount = max(callCount, twin.callCount)
+				if !replaces || twin.twinMatched {
+					creditCall.Model = first(twin.rawModel, twin.model)
+					creditCall.InputTokens, creditCall.OutputTokens = twin.inputTokens, twin.outputTokens
+					creditCall.ReasoningTokens, creditCall.CachedInputTokens = twin.reasoningTokens, twin.cachedInputTokens
+					creditCall.CacheWriteTokens, creditCall.ServiceTier, creditCall.CostUSD = twin.cacheWriteTokens, twin.serviceTier, twin.costUSD
+					creditCall.CostSource = twin.costSource
+				}
+				if !twin.twinMatched && creditCall.CostSource != costReported {
+					switch {
+					case twin.costSource == costReported:
+						creditCall.CostUSD, creditCall.CostSource = twin.costUSD, costReported
+					case own.CostSource == costReported:
+						creditCall.CostUSD, creditCall.CostSource = own.CostUSD, costReported
+					}
+				}
+			}
+			return creditCall
+		}
 		for attempt := 0; attempt < 3; attempt++ {
 			if twinBlocksCredits(pricingTwin) {
 				credits = nil
 				break
 			}
 			version := 0
-			creditCall := own
+			creditCall := creditBasis(pricingTwin, replacesTwin)
 			if pricingTwin != nil {
 				version = pricingTwin.pricingRevision
-				creditCall.AgentName = first(pricingTwin.agentName, own.AgentName)
-				creditCall.CallPurpose = first(pricingTwin.callPurpose, own.CallPurpose)
-				if pricingTwin.fallbackUsed != nil {
-					creditCall.FallbackUsed = copyCreditPointer(pricingTwin.fallbackUsed)
-				}
-				if pricingTwin.byok != nil {
-					creditCall.BYOK = copyCreditPointer(pricingTwin.byok)
-				}
-				creditCall.CallCount = max(callCount, pricingTwin.callCount)
-				if !replacesTwin || pricingTwin.twinMatched {
-					creditCall.Model = first(pricingTwin.rawModel, pricingTwin.model)
-					creditCall.InputTokens, creditCall.OutputTokens = pricingTwin.inputTokens, pricingTwin.outputTokens
-					creditCall.ReasoningTokens, creditCall.CachedInputTokens = pricingTwin.reasoningTokens, pricingTwin.cachedInputTokens
-					creditCall.CacheWriteTokens, creditCall.ServiceTier, creditCall.CostUSD = pricingTwin.cacheWriteTokens, pricingTwin.serviceTier, pricingTwin.costUSD
-					creditCall.CostSource = pricingTwin.costSource
-				}
-				if !pricingTwin.twinMatched && creditCall.CostSource != costReported {
-					switch {
-					case pricingTwin.costSource == costReported:
-						creditCall.CostUSD, creditCall.CostSource = pricingTwin.costUSD, costReported
-					case own.CostSource == costReported:
-						creditCall.CostUSD, creditCall.CostSource = own.CostUSD, costReported
-					}
-				}
-			}
-			if pricingTwin != nil {
 				pricingTwin.pricingActive = true
 			}
 			i.mu.Unlock()
@@ -1651,7 +1657,14 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 					break
 				}
 			}
-			if pricingTwin == nil || version == pricingTwin.pricingRevision {
+			if pricingTwin == nil && !twinKey.fromSpan && !call.UsageUnknown {
+				late := i.callTwinLocked(&twinKey)
+				if late == nil || late.errorType != "" || late.costSource != costReported || late.creditsExplicit ||
+					reflect.DeepEqual(creditCall, creditBasis(late, true)) {
+					break
+				}
+				pricingTwin, pricingTwinRevision, replacesTwin = late, late.pricingRevision, true
+			} else if pricingTwin == nil || version == pricingTwin.pricingRevision {
 				break
 			}
 			if attempt == 2 {
@@ -2105,7 +2118,7 @@ func mergeCallTwin(kept, later *recordedCall, pricedReportedCost *float64) {
 		kept.costUSD, kept.costExplicit, kept.costSource = explicitCost, true, costReported
 		kept.serverToolCostUSD = nil
 		if !kept.creditsExplicit {
-			if later.creditsExplicit || (pricedReportedCost != nil && *pricedReportedCost == *explicitCost) {
+			if later.creditsExplicit || (!keptReportedCreditsExplicit && pricedReportedCost != nil && *pricedReportedCost == *explicitCost) {
 				kept.credits, kept.creditsExplicit = later.credits, later.creditsExplicit
 			} else {
 				kept.credits, kept.creditsExplicit = keptReportedCredits, keptReportedCreditsExplicit

@@ -40,6 +40,48 @@ func TestFailedSpanSuccessfulWrapperPricesFinalUsage(t *testing.T) {
 	}
 }
 
+func TestTwinLateReportedCostRepricesWrapperUsage(t *testing.T) {
+	t.Run("derived", func(t *testing.T) { testTwinLateReportedCost(t, nil, 100) })
+	t.Run("explicit-during-retry", func(t *testing.T) { testTwinLateReportedCost(t, Ptr(7.0), 7) })
+}
+
+func testTwinLateReportedCost(t *testing.T, explicit *float64, wantCredits float64) {
+	t.Helper()
+	var turn *Interaction
+	var priced []CreditCall
+	wrapper := sdk6111TwinWindow(LLMCall{Provider: "openai", Model: "gpt-4o", ResponseID: "late-cost", Integration: "openai", InputTokens: 100})
+	span := wrapper
+	span.Integration, span.InputTokens, span.CostUSD = "tracing", 10, Ptr(0.5)
+	r := setupAI(t, WithLLMCallEvents(true), WithCredits(func(call CreditCall) (*float64, error) {
+		priced = append(priced, call)
+		if len(priced) == 1 {
+			turn.RecordCall(span)
+		}
+		if len(priced) == 3 && explicit != nil {
+			span.Credits = explicit
+			turn.RecordCall(span)
+		}
+		return Ptr(float64(call.InputTokens)), nil
+	}))
+	_, turn = StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+	turn.RecordCall(wrapper)
+	turn.End(EndOptions{})
+
+	response := r.response(t)
+	auditAssertSubset(t, response, map[string]any{"llm_call_count": 1, "total_input_tokens": 100, "total_cost_usd": 0.5, "total_cost_source": costReported, "total_credits": wantCredits})
+	events := r.named("ai_llm_response_received")
+	rows := response["usage_breakdown"].([]map[string]any)
+	if len(events) != 1 || len(rows) != 1 {
+		t.Fatalf("got %d call events and %d usage rows, want one of each", len(events), len(rows))
+	}
+	want := map[string]any{"input_tokens": 100, "cost_usd": 0.5, "cost_source": costReported, "credits": wantCredits}
+	auditAssertSubset(t, events[0].Properties, want)
+	auditAssertSubset(t, rows[0], want)
+	if len(priced) != 3 || priced[2].InputTokens != 100 || priced[2].CostSource != costReported || priced[2].CostUSD == nil || *priced[2].CostUSD != 0.5 {
+		t.Fatalf("pricing inputs = %+v, want a retry with 100 tokens and $0.50 reported cost", priced)
+	}
+}
+
 func TestTwinAmountsFollowKeptUsage(t *testing.T) {
 	for _, models := range [][2]string{{"gpt-4o-2024-08-06", "gpt-4o"}, {"priced-span", "unpriced-wrapper"}} {
 		for _, spanFirst := range []bool{true, false} {

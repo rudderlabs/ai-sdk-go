@@ -159,12 +159,8 @@ func TestDefaultPriceTwinCreditsFollowReportedCost(t *testing.T) {
 				turn.RecordCall(span)
 			}
 			turn.End(EndOptions{})
-			wantCredits := 1_000_000.0
-			if order == "span-reentrant" {
-				wantCredits = 10
-			}
 			auditAssertSubset(t, r.response(t), map[string]any{
-				"total_cost_usd": 0.5, "total_cost_source": costReported, "total_credits": wantCredits, "total_input_tokens": 1_000_000,
+				"total_cost_usd": 0.5, "total_cost_source": costReported, "total_credits": 1_000_000.0, "total_input_tokens": 1_000_000,
 			})
 		})
 	}

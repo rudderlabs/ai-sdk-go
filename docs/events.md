@@ -299,7 +299,7 @@ Only with `WithLLMCallEvents(true)`: one per recorded call. Retained, timed span
     "cached_input_tokens": 1000,
     "cache_write_tokens": 0,
     "service_tier": "standard",
-    "cost_usd": 0.00052,
+    "cost_usd": 0.0007,
     "cost_source": "default",
     "response_id": "msg_01XFDUDYJgAACzvnptvVoYEL",
     "finish_reason": "end_turn"
