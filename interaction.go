@@ -2148,7 +2148,7 @@ func (i *Interaction) recordToolCalls(fromSpan, outputFailure bool, calls ...Too
 		for n, call := range calls {
 			_, rule := cfg().toolRules[names[n]]
 			if captureOn || rule {
-				captured[n] = captureValueFields(map[string]any{"args": call.Args, "result": call.Result})
+				captured[n] = captureResolvedWith(map[string]any{"args": call.Args, "result": call.Result}, true, rule, nil, nil)
 			}
 		}
 		var fire []*recordedTool
@@ -2301,15 +2301,15 @@ func (i *Interaction) recordToolResult(id string, result ToolResult, hasResult, 
 			f.fold(result.Error, result.ErrorType, result.Duration)
 			i.foldedByID[id] = f
 		}
-		needed := false
+		var needed, rule bool
 		if tool != nil && !i.ended && !tool.capped {
-			_, rule := cfg().toolRules[first(tool.rawName, tool.name)]
+			_, rule = cfg().toolRules[first(tool.rawName, tool.name)]
 			needed = i.capture.Any || rule
 		}
 		i.mu.Unlock()
 		var content captureReport
 		if needed && hasResult {
-			content = captureValue(result.Result)
+			content = captureResolvedWith(result.Result, false, rule, nil, nil)
 		}
 		i.mu.Lock()
 		if tool != nil && tool.capped {

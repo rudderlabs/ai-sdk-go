@@ -20,6 +20,14 @@ import (
 	"github.com/rudderlabs/ai-sdk-go/internal/mcpbridge"
 )
 
+func captureValue(v any, seeds ...captureSeed) captureReport {
+	return captureResolved(v, nil, seeds...)
+}
+
+func captureValueFields(v map[string]any) captureReport {
+	return captureResolvedWith(v, true, true, nil, nil)
+}
+
 // smallBudget lowers the budget for one test, so values past it stay cheap under the race
 // detector; the shared fixture and the bounds tests keep the real one.
 func smallBudget(t *testing.T) {

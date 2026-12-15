@@ -615,10 +615,6 @@ func captureRunning() bool {
 	return captureActive.passes[id] > 0
 }
 
-func captureValue(v any, seeds ...captureSeed) captureReport {
-	return captureResolved(v, nil, seeds...)
-}
-
 // enterCapture marks a capture pass on this goroutine, so an app serializer it runs is refused
 // pause and end like any callback.
 func enterCapture() (leave func()) {
@@ -877,16 +873,10 @@ const holderDepth = 2
 // consume reads the resolved tree synchronously, for base wire-shaped callback inputs. The
 // report stores only the stripped snapshot; neither this tree nor its bytes survive the pass.
 func captureResolved(v any, consume func(any), seeds ...captureSeed) captureReport {
-	return captureResolvedWith(v, false, consume, seeds)
+	return captureResolvedWith(v, false, true, consume, seeds)
 }
 
-// captureValueFields is captureValue for a map whose values are separate captured values, such as
-// a tool call's arguments and result.
-func captureValueFields(v map[string]any) captureReport {
-	return captureResolvedWith(v, true, nil, nil)
-}
-
-func captureResolvedWith(v any, fields bool, consume func(any), seeds []captureSeed) captureReport {
+func captureResolvedWith(v any, fields, keepRuleGuide bool, consume func(any), seeds []captureSeed) captureReport {
 	defer enterCapture()()
 	// Whole, as on main: sizes, status and rule seeds read all of it. The walk is memoised, so
 	// linear in distinct containers; only the content copy below is budgeted.
@@ -928,11 +918,16 @@ func captureResolvedWith(v any, fields bool, consume func(any), seeds []captureS
 	}
 	var out any
 	content := w.contentWalk()
-	content.reportMaps = make(map[unsafe.Pointer]map[string]any)
+	if keepRuleGuide {
+		content.reportMaps = make(map[unsafe.Pointer]map[string]any)
+	}
 	if fields {
 		out = content.fieldsContent(resolved)
 	} else {
 		out, _ = content.strip(resolved)
+	}
+	if !keepRuleGuide {
+		return captureReport{value: out, size: size, sizes: sizes}
 	}
 	// One pass copies each memoised container once per depth and reuses the copy where it appears,
 	// so the work is linear in distinct containers. The copies are whole: a later captured value
@@ -2120,13 +2115,11 @@ func (w *walk) typed(rv reflect.Value, report any) (out any, keep bool) {
 				}
 				if reportMap != nil && !ruleReportHasKey(reportMap, reportLayout, name) {
 					hasURI = hasURI || name == "uri"
-					if (mediaKeys[name] || name == "type") && (reportLayout == nil || !slices.Contains(reportLayout.names, name)) {
-						if name == "type" {
-							media, blob := markers(name, it.Value())
-							droppedMedia, droppedBlob = droppedMedia || media, droppedBlob || blob
-						} else {
-							droppedMedia = true
-						}
+					if name == "type" {
+						media, blob := markers(name, it.Value())
+						droppedMedia, droppedBlob = droppedMedia || media, droppedBlob || blob
+					} else if mediaKeys[name] && (reportLayout == nil || !slices.Contains(reportLayout.names, name)) {
+						droppedMedia = true
 					}
 					continue
 				}
@@ -2958,7 +2951,7 @@ func structMarkers(rv reflect.Value, report map[string]any, lay *layout, cut boo
 		}
 		hasURI = hasURI || skipped && f.name == "uri" && value.IsValid()
 		// Only a field the encoder omits as empty is no marker, as in the map branch.
-		if !cut && f.omitEmpty && isEmptyValue(value) {
+		if !cut && (f.omitEmpty && isEmptyValue(value) || f.omitZero && value.IsZero()) {
 			continue
 		}
 		m, b := markers(f.name, value)

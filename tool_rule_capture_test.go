@@ -393,6 +393,64 @@ func TestObservedMCPRuleListSeeds(t *testing.T) {
 	}
 }
 
+func TestToolRuleBudgetExcludedMediaMarker(t *testing.T) {
+	part := map[string]any{"data": "public", "type": "text", "z": func() {}}
+	recorder := setupAI(t, WithCaptureContent(true), WithEventRules(EventRules{Tools: map[string]ToolEventRule{"lookup": {
+		Event: "looked_up", Properties: func(map[string]any, any) map[string]any {
+			part["type"] = "image"
+			part["data"] = "CANARY"
+			return map[string]any{"picked": part}
+		},
+	}}}))
+	_, interaction := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+	interaction.RecordToolCalls(ToolCall{ID: "tool", Name: "lookup", Args: map[string]any{"a": make([]any, 99_996), "part": part}, Error: Ptr(false)})
+	interaction.End(EndOptions{})
+	if got := mustJSON(recorder.props(t, "looked_up")["picked"]); got != `{}` {
+		t.Errorf("picked = %s, want {}", got)
+	}
+}
+
+func TestToolRuleOmitZeroMediaMarker(t *testing.T) {
+	value := &struct {
+		MIME string `json:"mime_type,omitzero"`
+		Data string `json:"data"`
+	}{Data: "ordinary"}
+	recorder := setupAI(t, WithCaptureContent(true), WithEventRules(EventRules{Tools: map[string]ToolEventRule{"lookup": {
+		Event: "looked_up", Properties: func(map[string]any, any) map[string]any {
+			return map[string]any{"picked": value}
+		},
+	}}}))
+	_, interaction := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+	interaction.RecordToolCalls(ToolCall{ID: "tool", Name: "lookup", Args: map[string]any{"value": value}, Error: Ptr(false)})
+	interaction.End(EndOptions{})
+	if got := mustJSON(recorder.props(t, "looked_up")["picked"]); got != `{"data":"ordinary"}` {
+		t.Errorf("picked = %s, want ordinary data", got)
+	}
+}
+
+func TestToolCaptureWithoutRuleKeepsNoGuide(t *testing.T) {
+	setupAI(t, WithCaptureContent(true))
+	_, interaction := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+	defer interaction.End(EndOptions{})
+	interaction.RecordToolCalls(ToolCall{ID: "named", Name: "lookup", Args: map[string]any{"x": 1}})
+	// Unnamed calls don't go through fireToolEvents' cleanup for tools without matching rules.
+	interaction.RecordToolCalls(ToolCall{ID: "tool", Args: map[string]any{"x": 1}})
+	interaction.RecordToolResult("tool", ToolResult{Result: map[string]any{"y": 2}, Error: Ptr(false)})
+	tool := interaction.toolsByID["tool"]
+	for _, report := range []struct {
+		name string
+		captureReport
+		want string
+	}{{"named args", interaction.toolsByID["named"].argsContent, `{"x":1}`}, {"unnamed args", tool.argsContent, `{"x":1}`}, {"unnamed result", tool.resultContent, `{"y":2}`}} {
+		if got := mustJSON(report.value); got != report.want {
+			t.Errorf("%s capture = %s, want %s", report.name, got, report.want)
+		}
+		if report.memo != nil || report.guides != nil || report.layouts != nil {
+			t.Errorf("%s capture retained rule bookkeeping without a rule", report.name)
+		}
+	}
+}
+
 func TestToolRuleCaptureDoesNotCopyNativeBytes(t *testing.T) {
 	setupAI(t)
 	args := map[string]any{"data": make([]byte, 32<<20), "keep": true}
