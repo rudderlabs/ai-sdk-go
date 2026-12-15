@@ -701,7 +701,7 @@ type recordedCall struct {
 	inputTokens, outputTokens                        int
 	reasoningTokens                                  *int
 	cachedInputTokens, cacheWriteTokens, cacheWrite1 int
-	serviceTier                                      string
+	serviceTier, usageTier                           string
 	serverToolCallCount                              int
 	serverToolCostUSD, costUSD                       *float64
 	finishReason, errorType, responseID              string
@@ -1429,7 +1429,7 @@ func (i *Interaction) priceCallCreditsLocked(call *recordedCall, hook CreditsFun
 			Provider: call.provider, Model: first(call.rawModel, call.model),
 			InputTokens: call.inputTokens, OutputTokens: call.outputTokens,
 			ReasoningTokens: call.reasoningTokens, CachedInputTokens: call.cachedInputTokens,
-			CacheWriteTokens: call.cacheWriteTokens, ServiceTier: call.serviceTier,
+			CacheWriteTokens: call.cacheWriteTokens, ServiceTier: call.usageTier,
 			CostUSD: call.costUSD, CostSource: call.costSource, CallCount: call.callCount,
 			AgentName: call.agentName, CallPurpose: call.callPurpose, FallbackUsed: call.fallbackUsed, BYOK: call.byok,
 		}
@@ -1592,7 +1592,7 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 		callCount: callCount, errorCount: min(errorCount, callCount),
 		inputTokens: input, outputTokens: output, reasoningTokens: reasoning,
 		cachedInputTokens: nonNegative(call.CachedInputTokens), cacheWriteTokens: cacheWrite,
-		cacheWrite1: min(nonNegative(call.CacheWrite1hTokens), cacheWrite), serviceTier: tier,
+		cacheWrite1: min(nonNegative(call.CacheWrite1hTokens), cacheWrite), serviceTier: tier, usageTier: tier,
 		serverToolCallCount: serverToolCalls, serverToolCostUSD: serverToolCost, costUSD: cost, costSource: costSource,
 		finishReason: call.FinishReason, errorType: call.ErrorType, responseID: call.ResponseID,
 		spanSource: call.spanSource,
@@ -2049,6 +2049,7 @@ func mergeCallTwin(kept, later *recordedCall) {
 	if (!later.fromSpan && !later.usageUnknown && later.errorType == "") || (kept.usageUnknown && !later.usageUnknown) {
 		// Keep the deployed ID with the authoritative usage; emitted models remain canonical.
 		kept.rawModel = later.rawModel
+		kept.usageTier = later.usageTier
 		kept.inputTokens, kept.outputTokens = later.inputTokens, later.outputTokens
 		kept.reasoningTokens = later.reasoningTokens
 		kept.cachedInputTokens, kept.cacheWriteTokens, kept.cacheWrite1 = later.cachedInputTokens, later.cacheWriteTokens, later.cacheWrite1
@@ -3552,6 +3553,7 @@ func (i *Interaction) restorePending(snapshot *PausedInteraction) {
 		}
 		c.responseID = pendingText(p, "response_id")
 		c.serviceTier = pendingText(p, "service_tier")
+		c.usageTier = c.serviceTier
 		c.serverToolCallCount = int(pendingNumber(p, "server_tool_call_count"))
 		if p["server_tool_cost_usd"] != nil && !c.feesUnknown {
 			c.serverToolCostUSD = Ptr(pendingNumber(p, "server_tool_cost_usd"))

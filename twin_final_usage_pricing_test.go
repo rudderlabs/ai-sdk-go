@@ -48,6 +48,52 @@ func TestTwinLateReportedCostRepricesWrapperUsage(t *testing.T) {
 	t.Run("explicit-zero-with-both-costs", func(t *testing.T) { testTwinLateReportedCost(t, Ptr(0.5), Ptr(0.0), 0) })
 }
 
+func TestTwinCreditsUseTierOfRetainedUsage(t *testing.T) {
+	for _, spanFirst := range []bool{false, true} {
+		for _, reentrant := range []bool{false, true} {
+			t.Run(fmt.Sprintf("spanFirst=%t/reentrant=%t", spanFirst, reentrant), func(t *testing.T) {
+				first := sdk6111TwinWindow(LLMCall{Provider: "openai", Model: "gpt-4o", ResponseID: "tier-twin", Integration: "openai", InputTokens: 100, ServiceTier: "default"})
+				second := first
+				second.Integration, second.InputTokens, second.ServiceTier = "tracing", 10, "priority"
+				wantEventTier := "standard"
+				if spanFirst {
+					first, second = second, first
+					wantEventTier = "fast"
+				}
+				var turn *Interaction
+				var priced []CreditCall
+				r := setupAI(t, WithLLMCallEvents(true), WithCredits(func(call CreditCall) (*float64, error) {
+					priced = append(priced, call)
+					if reentrant && len(priced) == 1 {
+						turn.RecordCall(second)
+					}
+					credits := float64(call.InputTokens)
+					if call.ServiceTier == "fast" {
+						credits *= 2
+					}
+					return Ptr(credits), nil
+				}))
+				_, turn = StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+				turn.RecordCall(first)
+				if !reentrant {
+					turn.RecordCall(second)
+				}
+				turn.End(EndOptions{})
+
+				if len(priced) != 2 || priced[1].InputTokens != 100 || priced[1].ServiceTier != "standard" {
+					t.Errorf("pricing inputs = %+v, want two attempts ending with standard tier and 100 input tokens", priced)
+				}
+				auditAssertSubset(t, r.response(t), map[string]any{"llm_call_count": 1, "total_input_tokens": 100, "total_credits": 100.0})
+				events := r.named("ai_llm_response_received")
+				if len(events) != 1 {
+					t.Fatalf("call events = %d, want 1", len(events))
+				}
+				auditAssertSubset(t, events[0].Properties, map[string]any{"service_tier": wantEventTier, "input_tokens": 100, "credits": 100.0})
+			})
+		}
+	}
+}
+
 func TestTwinSpanHookOverlapsWrapper(t *testing.T) {
 	for _, explicit := range []bool{false, true} {
 		t.Run(fmt.Sprintf("explicit=%t", explicit), func(t *testing.T) {
