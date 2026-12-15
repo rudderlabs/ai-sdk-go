@@ -2957,10 +2957,9 @@ func structMarkers(rv reflect.Value, report map[string]any, lay *layout, cut boo
 			continue
 		}
 		hasURI = hasURI || skipped && f.name == "uri" && value.IsValid()
-		if !cut {
-			if _, seen := report[f.name]; !seen && (lay == nil || lay.orderOnly || !slices.Contains(lay.names, f.name)) {
-				continue
-			}
+		// Only a field the encoder omits as empty is no marker, as in the map branch.
+		if !cut && f.omitEmpty && isEmptyValue(value) {
+			continue
 		}
 		m, b := markers(f.name, value)
 		media, blob = media || m, blob || b

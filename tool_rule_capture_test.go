@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -104,6 +105,21 @@ func TestToolRuleStructKeepsDataWhenMarkerIsOmitted(t *testing.T) {
 	props := recordRuleProperties(t, true, args, func() map[string]any { return args })
 	if got, want := mustJSON(props["part"]), `{"data":"ordinary"}`; got != want {
 		t.Errorf("part = %s, want %s", got, want)
+	}
+}
+
+func TestToolRuleStructStripsPayloadWhenMarkerIsAddedLater(t *testing.T) {
+	part := &struct {
+		MimeType string `json:"mime_type,omitempty"`
+		Data     string `json:"data"`
+	}{Data: "CANARY"}
+	args := map[string]any{"part": part}
+	props := recordRuleProperties(t, true, args, func() map[string]any {
+		part.MimeType = "image/png"
+		return args
+	})
+	if got := mustJSON(props["part"]); strings.Contains(got, "CANARY") {
+		t.Errorf("part = %s, want the payload stripped", got)
 	}
 }
 
