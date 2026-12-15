@@ -18,6 +18,25 @@ func useDefaultPrices(t *testing.T, entries string) {
 
 const sampleDefaultPrice = `[{"provider":"openai","model":"m","input_per_mtok":2,"output_per_mtok":0}]`
 
+func TestDefaultPricesOnlyWhenEnabled(t *testing.T) {
+	setupAI(t, WithDefaultPrices(false))
+	useDefaultPrices(t, sampleDefaultPrice)
+	if cost, ok := EstimateCost("openai", "m", 1_000_000, 0, 0, 0); cost != 0 || ok {
+		t.Fatalf("disabled default estimate = (%v, %v), want (0, false)", cost, ok)
+	}
+	mustPrice(t, "m", rate(3, 0))
+	if cost, ok := EstimateCost("openai", "m", 1_000_000, 0, 0, 0); cost != 3 || !ok {
+		t.Fatalf("registered estimate = (%v, %v), want (3, true)", cost, ok)
+	}
+	ClearPrices()
+	if err := Configure(WithDefaultPrices(true)); err != nil {
+		t.Fatal(err)
+	}
+	if cost, ok := EstimateCost("openai", "m", 1_000_000, 0, 0, 0); cost != 2 || !ok {
+		t.Fatalf("enabled default estimate = (%v, %v), want (2, true)", cost, ok)
+	}
+}
+
 func TestDefaultPriceMatching(t *testing.T) {
 	setupAI(t, WithAzureDeploymentModels(map[string]string{"production": "m"}))
 	useDefaultPrices(t, `[

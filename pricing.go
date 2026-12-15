@@ -182,19 +182,38 @@ func lookupPrice(provider, model string) (price, string) {
 	global.mu.RLock()
 	defer global.mu.RUnlock()
 	p := strings.ToLower(provider)
-	registered := global.prices
-	serviceKey := service(p)
-	if len(registered) == 0 && len(defaultPrices()[serviceKey]) == 0 {
+	var forms [4]string
+	candidates := forms[:0]
+	if len(global.prices) != 0 {
+		candidates = priceCandidates(p, model, candidates)
+		if entry, ok := bestPrice(global.prices, p, candidates, false); ok {
+			return entry, costRegistered
+		}
+	}
+	if !global.cfg.defaultPrices {
 		return price{}, ""
 	}
+	defaults := defaultPrices()[service(p)]
+	if len(defaults) == 0 {
+		return price{}, ""
+	}
+	if len(candidates) == 0 {
+		candidates = priceCandidates(p, model, candidates)
+	}
+	if entry, ok := bestPrice(defaults, p, candidates, true); ok {
+		return entry, costDefault
+	}
+	return price{}, ""
+}
+
+func priceCandidates(p, model string, candidates []string) []string {
 	m := strings.ToLower(model)
 	if p == "azure.ai.openai" {
 		if base, ok := global.cfg.azureDeployments[m]; ok {
 			m = base
 		}
 	}
-	forms := [4]string{m}
-	candidates := forms[:1]
+	candidates = append(candidates, m)
 	if p == "aws.bedrock" {
 		for _, prefix := range bedrockProfiles {
 			if strings.HasPrefix(m, prefix) {
@@ -210,13 +229,7 @@ func lookupPrice(provider, model string) (price, string) {
 	if slash := strings.LastIndex(m, "/"); slash >= 0 && slash < len(m)-1 {
 		candidates = append(candidates, m[slash+1:])
 	}
-	if entry, ok := bestPrice(registered, p, candidates, false); ok {
-		return entry, costRegistered
-	}
-	if entry, ok := bestPrice(defaultPrices()[serviceKey], p, candidates, true); ok {
-		return entry, costDefault
-	}
-	return price{}, ""
+	return candidates
 }
 
 func bestPrice(prices map[string]price, p string, candidates []string, defaults bool) (price, bool) {
@@ -325,7 +338,7 @@ type CostOptions struct {
 	ServerToolCalls map[string]int
 }
 
-// EstimateCost estimates the cost of a call in USD from registered prices, then default prices.
+// EstimateCost estimates the cost of a call in USD from registered prices, then default prices if enabled.
 // As for a recorded call, long-context rates, tier multipliers and server-tool fees apply.
 // inputTokens includes cached and cache-write tokens. Only the first opts is used. ok is false
 // for an unpriced model.

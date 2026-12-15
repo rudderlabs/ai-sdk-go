@@ -263,6 +263,8 @@ The credits hook must be side-effect free and idempotent. It may run again if us
 
 The SDK ships default list prices from [genai-prices](https://github.com/pydantic/genai-prices) (MIT; see `THIRD-PARTY-NOTICES`). They refresh about monthly and ship in regular releases, so models released since your SDK version may have no default price. A provider, gateway or framework-reported cost wins. Next come your registered prices, then the defaults. Use `RegisterPrice` to override a default at runtime, for example for a negotiated rate. Unpriced calls retain tokens and have no cost ([rules](events.md#cost)).
 
+Default prices are on unless you set `Configure(WithDefaultPrices(false))`. With them off, only reported costs and registered prices are used; `EstimateCost` returns `(0, false)` if no registered price matches.
+
 ```go
 err := rudderstackai.RegisterPrice("claude-sonnet-4-5", rudderstackai.ModelPrice{
 	TokenPrice: rudderstackai.TokenPrice{

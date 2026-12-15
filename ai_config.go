@@ -26,6 +26,7 @@ type config struct {
 	emitTaskStarted     bool
 	toolBreakdown       bool
 	identityFromCookies bool
+	defaultPrices       bool
 	redact              bool
 	redactHook          func(string) (string, error)
 	toolRules           map[string]ToolEventRule
@@ -40,7 +41,7 @@ type config struct {
 }
 
 func defaultConfig() config {
-	return config{identityFromCookies: true, redact: true, serverFeedback: true, limits: defaultLimits}
+	return config{identityFromCookies: true, defaultPrices: true, redact: true, serverFeedback: true, limits: defaultLimits}
 }
 
 var global = struct {
@@ -162,6 +163,15 @@ func WithToolBreakdown(on bool) ConfigOption {
 func WithIdentityFromCookies(on bool) ConfigOption {
 	return func(c *config, _ *pending) error {
 		c.identityFromCookies = on
+		return nil
+	}
+}
+
+// WithDefaultPrices uses the SDK's default list prices when no registered price matches.
+// On by default.
+func WithDefaultPrices(on bool) ConfigOption {
+	return func(c *config, _ *pending) error {
+		c.defaultPrices = on
 		return nil
 	}
 }
