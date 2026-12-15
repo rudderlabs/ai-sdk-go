@@ -57,9 +57,9 @@ var (
 
 // Set by internal/kit.
 var (
-	// SettleHeldRetries records each failed attempt held under a long retry grace as a failed call
-	// now, so a flush does not wait out the grace.
-	SettleHeldRetries = func() {}
+	// ShortenRetryGrace cuts the wait for each failed attempt held under a long retry grace back to
+	// the default grace, so a flush waits for it no longer than for any other attempt.
+	ShortenRetryGrace = func() {}
 )
 
 var tracked struct {

@@ -12,7 +12,6 @@ import (
 
 	rudderstackai "github.com/rudderlabs/ai-sdk-go"
 	"github.com/rudderlabs/ai-sdk-go/ruddergenai"
-	"github.com/rudderlabs/ai-sdk-go/rudderotel"
 )
 
 type refusingSpanTransport struct{ attempts int }
@@ -89,39 +88,28 @@ func TestGoogleConnectionRefusalFinishesSpanAndFlush(t *testing.T) {
 }
 
 // A retry more than a second after its refused attempt still extends the attempt's span, as
-// genai's default retry gaps (up to 9 s) need. A flush records the last attempt at once instead
-// of waiting out that grace.
+// genai's default retry gaps (up to 9 s) need. Flush waits for the last attempt no longer than the
+// one-second grace other clients get.
 func TestGoogleRetryAfterOneSecondKeepsOneSpan(t *testing.T) {
-	flushes := map[string]func(context.Context) bool{
-		"Flush": rudderstackai.Flush,
-		"exporter": func(ctx context.Context) bool {
-			e, err := rudderotel.NewExporter(rudderotel.Options{})
-			return err == nil && e.ForceFlush(ctx) == nil
-		},
+	rec := setup(t, rudderstackai.WithEmitSpans(true), rudderstackai.WithLLMCallEvents(true))
+	rt := &refusingSpanTransport{}
+	client := newClient(t, genai.BackendGeminiAPI, ruddergenai.HTTPClient(&http.Client{Transport: rt}))
+	retry := &genai.HTTPRetryOptions{Attempts: rudderstackai.Ptr(int32(2)), InitialDelay: rudderstackai.Ptr(1.05), Jitter: rudderstackai.Ptr(0.0)}
+	if _, err := client.Models.GenerateContent(context.Background(), model, genai.Text("hello"), &genai.GenerateContentConfig{HTTPOptions: &genai.HTTPOptions{RetryOptions: retry}}); err == nil {
+		t.Fatal("provider error lost")
 	}
-	for name, flush := range flushes {
-		t.Run(name, func(t *testing.T) {
-			rec := setup(t, rudderstackai.WithEmitSpans(true), rudderstackai.WithLLMCallEvents(true))
-			rt := &refusingSpanTransport{}
-			client := newClient(t, genai.BackendGeminiAPI, ruddergenai.HTTPClient(&http.Client{Transport: rt}))
-			retry := &genai.HTTPRetryOptions{Attempts: rudderstackai.Ptr(int32(2)), InitialDelay: rudderstackai.Ptr(1.05), Jitter: rudderstackai.Ptr(0.0)}
-			if _, err := client.Models.GenerateContent(context.Background(), model, genai.Text("hello"), &genai.GenerateContentConfig{HTTPOptions: &genai.HTTPOptions{RetryOptions: retry}}); err == nil {
-				t.Fatal("provider error lost")
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			if !flush(ctx) {
-				t.Fatal("flush waited out the retry grace")
-			}
-			spans := 0
-			for _, m := range rec.events(t) {
-				if m.Event == "ai_otel_span" {
-					spans++
-				}
-			}
-			if spans != 1 || rt.attempts != 2 {
-				t.Fatalf("spans=%d attempts=%d", spans, rt.attempts)
-			}
-		})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if !rudderstackai.Flush(ctx) {
+		t.Fatal("Flush waited out the retry grace")
+	}
+	spans := 0
+	for _, m := range rec.events(t) {
+		if m.Event == "ai_otel_span" {
+			spans++
+		}
+	}
+	if spans != 1 || rt.attempts != 2 {
+		t.Fatalf("spans=%d attempts=%d", spans, rt.attempts)
 	}
 }

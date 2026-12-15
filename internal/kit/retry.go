@@ -35,6 +35,9 @@ type attempt struct {
 	stop func() bool
 	// grace bounds the wait for a retry even when the request context never ends.
 	grace *time.Timer
+	// heldAt is when the attempt was held; short: a flush cut its grace back to retryGrace.
+	heldAt time.Time
+	short  bool
 	// done releases Flush, which waits for a held attempt outside an interaction.
 	done func()
 }
@@ -215,7 +218,12 @@ func (a *attempt) hold() {
 		a.stop = context.AfterFunc(a.call.HTTPRequest.Context(), a.contextDone)
 	}
 	if a.call.Span != nil {
-		a.grace = time.AfterFunc(a.retryGrace(), a.settleIfTaken)
+		a.heldAt = time.Now()
+		grace := a.retryGrace()
+		if a.short {
+			grace = retryGrace
+		}
+		a.grace = time.AfterFunc(grace, a.settleIfTaken)
 	}
 	a.mu.Unlock()
 	if !a.call.Ephemeral {
@@ -247,10 +255,11 @@ func (a *attempt) retryGrace() time.Duration {
 	return retryGrace
 }
 
-func init() { hook.SettleHeldRetries = settleLongHeld }
+func init() { hook.ShortenRetryGrace = shortenLongGraces }
 
-// settleLongHeld records the attempts held under a spec's own retry grace, which can outlast a flush.
-func settleLongHeld() {
+// shortenLongGraces cuts each spec-specific retry grace back to retryGrace, counted from the hold:
+// a flush then waits for a retry as long as it does for other clients, not the whole longer grace.
+func shortenLongGraces() {
 	retried.mu.Lock()
 	var held []*attempt
 	for _, a := range retried.m {
@@ -260,7 +269,12 @@ func settleLongHeld() {
 	}
 	retried.mu.Unlock()
 	for _, a := range held {
-		a.settleIfTaken()
+		a.mu.Lock()
+		a.short = true // hold arms the grace after it lists the attempt
+		if a.grace != nil {
+			a.grace.Reset(max(0, retryGrace-time.Since(a.heldAt)))
+		}
+		a.mu.Unlock()
 	}
 }
 

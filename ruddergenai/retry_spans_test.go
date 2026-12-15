@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"google.golang.org/genai"
 
@@ -80,5 +81,38 @@ func TestGoogleSpansOffRetriesMatchMain(t *testing.T) {
 				t.Fatalf("calls=%d, origin/main records 2", calls)
 			}
 		})
+	}
+}
+
+// Flush while genai waits to retry a 503 leaves the attempt for the retry: one span and one call.
+func TestGoogleFlushDuringBackoffKeepsOneSpan(t *testing.T) {
+	rec := setup(t, rudderstackai.WithEmitSpans(true), rudderstackai.WithLLMCallEvents(true))
+	llm.Script("google.generate", testkit.Reply{Status: 503, JSON: []byte(`{"error":{"code":503,"message":"busy"}}`)}, jsonReply(reply([]any{m{"text": "ok"}}, m{"promptTokenCount": 2, "candidatesTokenCount": 1}, "STOP")))
+	client := newClient(t, genai.BackendGeminiAPI, ruddergenai.HTTPClient(nil))
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.Models.GenerateContent(context.Background(), model, genai.Text("hello"), &genai.GenerateContentConfig{HTTPOptions: &genai.HTTPOptions{RetryOptions: &genai.HTTPRetryOptions{Attempts: rudderstackai.Ptr(int32(2)), InitialDelay: rudderstackai.Ptr(0.6), Jitter: rudderstackai.Ptr(0.0)}}})
+		done <- err
+	}()
+	for len(llm.Requests("google.generate")) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	rudderstackai.Flush(ctx)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	spans, calls := 0, 0
+	for _, e := range rec.events(t) {
+		switch e.Event {
+		case "ai_otel_span":
+			spans++
+		case "ai_llm_response_received":
+			calls++
+		}
+	}
+	if spans != 1 || calls != 1 {
+		t.Fatalf("spans=%d calls=%d", spans, calls)
 	}
 }
