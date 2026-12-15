@@ -48,7 +48,7 @@ jobs:
 
   verify:
     name: Verify the published release
-    if: ${{ needs.release-please.outputs.releases_created == 'true' }}
+    if: ${{ !cancelled() && needs.release-please.outputs.releases_created == 'true' }}
     needs: [release-please]
     runs-on: ubuntu-latest
     timeout-minutes: 20
