@@ -363,12 +363,16 @@ func (s *Spec) Intercept(req *http.Request, send func(*http.Request) (*http.Resp
 
 func (s *Spec) failed(c *Call, errorType string) {
 	safe(func() {
-		// Unknown usage is span-specific; otherwise failed call events would be deferred.
-		c.RecordCall(rudderstackai.LLMCall{Provider: c.Provider, Model: c.Model, ErrorType: errorType, Integration: c.Integration, UsageUnknown: c.Span != nil})
+		recordFailed(c, errorType)
 		if c.Ephemeral {
 			EndEphemeral(c.Interaction, errorType)
 		}
 	})
+}
+
+func recordFailed(c *Call, errorType string) {
+	// Unknown usage is span-specific; otherwise failed call events would be deferred.
+	c.RecordCall(rudderstackai.LLMCall{Provider: c.Provider, Model: c.Model, ErrorType: errorType, Integration: c.Integration, UsageUnknown: c.Span != nil})
 }
 
 // ErrorTypeOfTransport maps a transport error (no HTTP response).

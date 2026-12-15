@@ -114,29 +114,53 @@ func TestGoogleRetryAfterOneSecondKeepsOneSpan(t *testing.T) {
 	}
 }
 
-// Shutdown after a refused call outside an interaction, with no retry left, records the call before
-// it ends the implicit interaction, though the longer Google GenAI grace has not run out.
+// Shutdown while a refused call outside an interaction is held records the call before it ends the
+// implicit interaction, which keeps Shutdown's status and end reason. With retries off, the longer
+// Google GenAI grace has not run out after 1.5 s; with one left, Shutdown lands in the 5 s retry
+// delay, long enough that the retry does not start before the events are read.
 func TestGoogleShutdownRecordsHeldRefusal(t *testing.T) {
-	rec := setup(t, rudderstackai.WithEmitSpans(true), rudderstackai.WithLLMCallEvents(true))
-	client := newClient(t, genai.BackendGeminiAPI, ruddergenai.HTTPClient(&http.Client{Transport: &countingRefusal{}}))
-	_, _ = client.Models.GenerateContent(context.Background(), model, genai.Text("hello"), &genai.GenerateContentConfig{HTTPOptions: &genai.HTTPOptions{RetryOptions: &genai.HTTPRetryOptions{Attempts: rudderstackai.Ptr(int32(1))}}})
-	time.Sleep(1500 * time.Millisecond)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if !rudderstackai.Shutdown(ctx) {
-		t.Fatal("Shutdown timed out")
-	}
-	calls := 0
-	for _, e := range rec.events(t) {
-		if e.Event == "ai_llm_response_received" {
-			calls++
-			if e.Properties["error_type"] != "connection_error" {
-				t.Fatalf("error_type=%v", e.Properties["error_type"])
+	for _, tc := range []struct {
+		name     string
+		attempts int32
+		wait     time.Duration
+	}{{"retries off", 1, 1500 * time.Millisecond}, {"in retry delay", 2, 100 * time.Millisecond}} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := setup(t, rudderstackai.WithEmitSpans(true), rudderstackai.WithLLMCallEvents(true))
+			rt := &countingRefusal{}
+			client := newClient(t, genai.BackendGeminiAPI, ruddergenai.HTTPClient(&http.Client{Transport: rt}))
+			callCtx, stop := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_, _ = client.Models.GenerateContent(callCtx, model, genai.Text("hello"), &genai.GenerateContentConfig{HTTPOptions: &genai.HTTPOptions{RetryOptions: &genai.HTTPRetryOptions{Attempts: &tc.attempts, InitialDelay: rudderstackai.Ptr(5.0), Jitter: rudderstackai.Ptr(0.0)}}})
+			}()
+			for rt.n.Load() == 0 {
+				time.Sleep(time.Millisecond)
 			}
-		}
+			time.Sleep(tc.wait)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if !rudderstackai.Shutdown(ctx) {
+				t.Fatal("Shutdown timed out")
+			}
+			response := rec.response(t)
+			calls := 0
+			for _, e := range rec.events(t) {
+				if e.Event == "ai_llm_response_received" {
+					calls++
+					if e.Properties["error_type"] != "connection_error" {
+						t.Fatalf("error_type=%v", e.Properties["error_type"])
+					}
+				}
+			}
+			stop()
+			<-done
+			if calls != 1 {
+				t.Fatalf("calls=%d", calls)
+			}
+			want(t, response, "llm_call_count", 1)
+			want(t, response, "response_status", "incomplete")
+			want(t, response, "end_reason", "shutdown")
+		})
 	}
-	if calls != 1 {
-		t.Fatalf("calls=%d", calls)
-	}
-	want(t, rec.response(t), "llm_call_count", 1)
 }

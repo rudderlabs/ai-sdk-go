@@ -185,11 +185,24 @@ func (a *attempt) take() bool {
 func (a *attempt) settle() {
 	defer a.release()
 	a.stopWatches()
-	t := a.errorType
+	a.spec.failed(a.call, a.failedType())
+}
+
+func (a *attempt) failedType() string {
 	if err := a.call.HTTPRequest.Context().Err(); err != nil {
-		t = ErrorTypeOfTransport(err) // the SDK returned the context error instead of retrying
+		return ErrorTypeOfTransport(err) // the SDK returned the context error instead of retrying
 	}
-	a.spec.failed(a.call, t)
+	return a.errorType
+}
+
+// settleBeforeEnd records a held attempt as its interaction ends, without ending it again: the
+// caller ending it keeps its own status and end reason, such as Shutdown's.
+func (a *attempt) settleBeforeEnd() {
+	if a.take() {
+		defer a.release()
+		a.stopWatches()
+		safe(func() { recordFailed(a.call, a.failedType()) })
+	}
 }
 
 // hold keeps a until it is read, retried, or settled at interaction/context end.
@@ -226,7 +239,7 @@ func (a *attempt) hold() {
 	}
 	a.mu.Unlock()
 	// Shutdown may end an ephemeral interaction while its attempt is held: record the call first.
-	OnBeforeEnd(a.call.Interaction, a.settleIfTaken)
+	OnBeforeEnd(a.call.Interaction, a.settleBeforeEnd)
 }
 
 // contextDone settles an ephemeral attempt whose context ended. Once the SDK closed the response
