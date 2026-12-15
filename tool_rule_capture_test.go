@@ -339,8 +339,8 @@ func TestObservedMCPRuleListSeeds(t *testing.T) {
 				original, delivered, selected any
 				want                          string
 			}{
-				{"neighbour", []any{buffer, private, public, private}, nil, public, "null"},
-				{"neighbour_nested", []any{buffer, nestedPublic, nestedPrivate}, nil, public, "null"},
+				{"neighbor", []any{buffer, private, public, private}, nil, public, "null"},
+				{"neighbor_nested", []any{buffer, nestedPublic, nestedPrivate}, nil, public, "null"},
 				{"later_real_seed", listAliases{[]any{buffer, public, private}, []any{public}}, nil, public, `{"label":"PUBLIC"}`},
 				{"native_bytes", []any{buffer, secret}, nil, secret, "null"},
 				{"reordered", []any{buffer, one, two}, []any{buffer, two, one}, two, `{"label":"two"}`},
@@ -364,7 +364,7 @@ func TestObservedMCPRuleListSeeds(t *testing.T) {
 					if tc.name == "shortened" {
 						selected = tc.original.([]any)[0]
 					}
-					if tc.name == "neighbour" || tc.name == "wire_buffer" {
+					if tc.name == "neighbor" || tc.name == "wire_buffer" {
 						selected = map[string]any{"field": selected, "list": []any{selected, "keep"}}
 						tc.want = `{"list":["keep"]}`
 					}

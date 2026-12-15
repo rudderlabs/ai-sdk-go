@@ -857,13 +857,13 @@ func captureFields(v map[string]any) map[string]any {
 	return w.contentWalk().fieldsContent(r)
 }
 
-func (c *walk) fieldsContent(resolved any) map[string]any {
+func (w *walk) fieldsContent(resolved any) map[string]any {
 	m, _ := resolved.(map[string]any)
 	out := make(map[string]any, len(m))
 	for k, value := range m {
-		c.newRoot()
-		c.depth = holderDepth
-		if v, keep := c.entry(value); keep {
+		w.newRoot()
+		w.depth = holderDepth
+		if v, keep := w.entry(value); keep {
 			out[k] = v
 		}
 	}
@@ -942,14 +942,14 @@ func captureResolvedWith(v any, fields bool, consume func(any), seeds []captureS
 	memo := make(map[visit]any, len(w.memo))
 	var guides map[visit]any
 	for key, value := range w.memo {
-		copy, keep := shared.strip(value)
-		if !keep || shared.isBytes(copy) {
+		stripped, keep := shared.strip(value)
+		if !keep || shared.isBytes(stripped) {
 			if guides == nil {
 				guides = map[visit]any{}
 			}
 			guides[key] = omitRuleSeed{}
 		}
-		memo[key] = copy
+		memo[key] = stripped
 	}
 	if len(w.rawMemo) > 0 {
 		if guides == nil {
@@ -963,11 +963,11 @@ func captureResolvedWith(v any, fields bool, consume func(any), seeds []captureS
 		}
 		for identity, key := range shallow {
 			raw := w.rawMemo[key]
-			copy, keep := shared.strip(raw.out)
-			if !raw.keep || !keep || shared.isBytes(copy) {
-				copy = omitRuleSeed{}
+			stripped, keep := shared.strip(raw.out)
+			if !raw.keep || !keep || shared.isBytes(stripped) {
+				stripped = omitRuleSeed{}
 			}
-			guides[identity] = copy
+			guides[identity] = stripped
 		}
 	}
 	var whole any
@@ -1539,7 +1539,7 @@ func (w *walk) seed(rv reflect.Value, captured any, depth int, omit bool) {
 			if lay := w.layouts[reflect.ValueOf(list).UnsafePointer()]; lay != nil && len(lay.skips) > 0 {
 				firstSkipped = lay.skips[0]
 			}
-			// After the first skip, main's positions pair with their neighbours.
+			// After the first skip, main's positions pair with their neighbors.
 			for index := range paired {
 				w.seed(rv.Index(index), list[index], depth+1, omit || index >= firstSkipped)
 			}
