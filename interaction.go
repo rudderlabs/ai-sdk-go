@@ -1587,9 +1587,7 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 	if useTwinUsage && pricingTwin.callCount < pricingCallCount && !pricingTwin.creditsExplicit {
 		credits = creditsOf(call.Credits)
 	}
-	// A twin's explicit credits stand, unless this report's usage replaces the twin's.
-	explicitTwin := pricingTwin != nil && pricingTwin.creditsExplicit &&
-		(call.UsageUnknown || call.ErrorType != "" || (call.Integration == "tracing" && !pricingTwin.usageUnknown))
+	explicitTwin := pricingTwin != nil && pricingTwin.creditsExplicit
 	knownReportedTwinUsage := newReportedCost && !pricingTwin.usageUnknown
 	if credits == nil && c.credits != nil && call.ErrorType == "" && (!call.UsageUnknown || useTwinUsage || knownReportedTwinUsage) && !explicitTwin && (pricingTwin == nil || !pricingTwin.pricingActive) {
 		// App callbacks may inspect, update or end this interaction.
@@ -1646,7 +1644,8 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 			if creditCall.CostSource == costReported {
 				pricedReportedCost = creditCall.CostUSD
 			}
-			credits = priceCredits(c.credits, creditCall)
+			var failed bool
+			credits, failed = priceCreditsAttempt(c.credits, creditCall)
 			i.mu.Lock()
 			if pricingTwin != nil {
 				pricingTwin.pricingActive = false
@@ -1656,6 +1655,9 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 					credits = nil
 					break
 				}
+			}
+			if failed || (pricingTwin != nil && pricingTwin.creditsExplicit) {
+				break
 			}
 			if pricingTwin == nil && !twinKey.fromSpan && !call.UsageUnknown {
 				late := i.callTwinLocked(&twinKey)
@@ -2124,6 +2126,9 @@ func mergeCallTwin(kept, later *recordedCall, pricedReportedCost *float64) {
 				kept.credits, kept.creditsExplicit = keptReportedCredits, keptReportedCreditsExplicit
 			}
 		}
+	}
+	if !kept.creditsExplicit && explicitCredits != nil {
+		kept.credits, kept.creditsExplicit = explicitCredits, true
 	}
 	fillString(&kept.model, later.model)
 	fillString(&kept.requestedModel, later.requestedModel)

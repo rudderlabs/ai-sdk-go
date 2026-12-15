@@ -3,7 +3,9 @@ package rudderstackai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -41,17 +43,19 @@ func TestFailedSpanSuccessfulWrapperPricesFinalUsage(t *testing.T) {
 }
 
 func TestTwinLateReportedCostRepricesWrapperUsage(t *testing.T) {
-	t.Run("derived", func(t *testing.T) { testTwinLateReportedCost(t, nil, 100) })
-	t.Run("explicit-during-retry", func(t *testing.T) { testTwinLateReportedCost(t, Ptr(7.0), 7) })
+	t.Run("derived", func(t *testing.T) { testTwinLateReportedCost(t, nil, nil, 100) })
+	t.Run("explicit-during-retry", func(t *testing.T) { testTwinLateReportedCost(t, nil, Ptr(7.0), 7) })
+	t.Run("explicit-zero-with-both-costs", func(t *testing.T) { testTwinLateReportedCost(t, Ptr(0.5), Ptr(0.0), 0) })
 }
 
-func testTwinLateReportedCost(t *testing.T, explicit *float64, wantCredits float64) {
+func testTwinLateReportedCost(t *testing.T, wrapperCost, explicit *float64, wantCredits float64) {
 	t.Helper()
 	var turn *Interaction
 	var priced []CreditCall
-	wrapper := sdk6111TwinWindow(LLMCall{Provider: "openai", Model: "gpt-4o", ResponseID: "late-cost", Integration: "openai", InputTokens: 100})
+	wrapper := sdk6111TwinWindow(LLMCall{Provider: "openai", Model: "gpt-4o", ResponseID: "late-cost", Integration: "openai", InputTokens: 100, CostUSD: wrapperCost})
 	span := wrapper
 	span.Integration, span.InputTokens, span.CostUSD = "tracing", 10, Ptr(0.5)
+	span.CallPurpose = "retrieval"
 	r := setupAI(t, WithLLMCallEvents(true), WithCredits(func(call CreditCall) (*float64, error) {
 		priced = append(priced, call)
 		if len(priced) == 1 {
@@ -77,8 +81,73 @@ func testTwinLateReportedCost(t *testing.T, explicit *float64, wantCredits float
 	want := map[string]any{"input_tokens": 100, "cost_usd": 0.5, "cost_source": costReported, "credits": wantCredits}
 	auditAssertSubset(t, events[0].Properties, want)
 	auditAssertSubset(t, rows[0], want)
-	if len(priced) != 3 || priced[2].InputTokens != 100 || priced[2].CostSource != costReported || priced[2].CostUSD == nil || *priced[2].CostUSD != 0.5 {
-		t.Fatalf("pricing inputs = %+v, want a retry with 100 tokens and $0.50 reported cost", priced)
+	if len(priced) != 3 || priced[2].InputTokens != 100 || priced[2].CostSource != costReported || priced[2].CostUSD == nil || *priced[2].CostUSD != 0.5 || priced[2].CallPurpose != span.CallPurpose {
+		t.Fatalf("pricing inputs = %+v, want a retry with wrapper usage and span purpose", priced)
+	}
+}
+
+func TestTwinFailedRetryMatchesSequential(t *testing.T) {
+	for _, failure := range []string{"error", "panic", "invalid"} {
+		t.Run(failure, func(t *testing.T) {
+			var sequentialBasis CreditCall
+			for _, overlap := range []bool{false, true} {
+				t.Run(fmt.Sprintf("overlap=%t", overlap), func(t *testing.T) {
+					var turn *Interaction
+					var priced []CreditCall
+					var notices []ErrorInfo
+					wrapper := sdk6111TwinWindow(LLMCall{Provider: "openai", Model: "gpt-4o-2024-08-06", ResponseID: "failed-retry", Integration: "openai", InputTokens: 100, ServiceTier: "priority"})
+					span := wrapper
+					span.Integration, span.Model, span.InputTokens, span.CostUSD, span.CallPurpose = "tracing", "gpt-4o", 10, Ptr(0.5), "retrieval"
+					r := setupAI(t, WithLLMCallEvents(true), WithOnError(func(_ error, info ErrorInfo) { notices = append(notices, info) }), WithCredits(func(call CreditCall) (*float64, error) {
+						priced = append(priced, call)
+						if overlap && len(priced) == 1 {
+							turn.RecordCall(span)
+						}
+						if call.InputTokens == 100 && call.CallPurpose == span.CallPurpose && call.BYOK == nil {
+							if overlap {
+								turn.RecordCall(sdk6111TwinEnrich(span, "byok"))
+							}
+							switch failure {
+							case "error":
+								return nil, errors.New("credits failed")
+							case "panic":
+								panic("credits failed")
+							default:
+								return Ptr(-1.0), nil
+							}
+						}
+						return Ptr(float64(call.InputTokens)), nil
+					}))
+					_, turn = StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+					if !overlap {
+						turn.RecordCall(span)
+					}
+					turn.RecordCall(wrapper)
+					turn.End(EndOptions{})
+
+					wantAttempts := 2
+					if overlap {
+						wantAttempts = 3
+					}
+					if len(priced) != wantAttempts || len(notices) != 1 || notices[0].Kind != KindUserCallback || notices[0].Where != "credits" {
+						t.Fatalf("pricing inputs=%+v notices=%+v; want %d attempts and one credits error", priced, notices, wantAttempts)
+					}
+					basis := priced[len(priced)-1]
+					if !overlap {
+						sequentialBasis = basis
+					} else if !reflect.DeepEqual(basis, sequentialBasis) {
+						t.Fatalf("retried basis=%+v; want sequential basis=%+v", basis, sequentialBasis)
+					}
+					response := r.response(t)
+					auditAssertSubset(t, response, map[string]any{"llm_call_count": 1, "total_input_tokens": 100, "total_cost_usd": 0.5, "total_cost_source": costReported})
+					calls := r.named("ai_llm_response_received")
+					rows := response["usage_breakdown"].([]map[string]any)
+					if len(calls) != 1 || len(rows) != 1 || response["total_credits"] != nil || calls[0].Properties["credits"] != nil || rows[0]["credits"] != nil {
+						t.Fatalf("failed hook published credits: response=%v, calls=%v", response, calls)
+					}
+				})
+			}
+		})
 	}
 }
 
