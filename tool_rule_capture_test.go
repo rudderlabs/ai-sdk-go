@@ -70,6 +70,44 @@ func TestToolRuleKeepsStrippedBufferOut(t *testing.T) {
 	}
 }
 
+func TestToolRuleURIStructKeepsBlob(t *testing.T) {
+	part := &struct {
+		Type string `json:"type"`
+		URI  string `json:"uri"`
+	}{Type: "uri", URI: "data:image/png;base64,AAAA"}
+	args := map[string]any{"part": part}
+	props := recordRuleProperties(t, true, args, func() map[string]any { return args })
+	if got, want := mustJSON(props["part"]), `{"mime_type":"image/png","type":"blob"}`; got != want {
+		t.Errorf("part = %s, want %s", got, want)
+	}
+}
+
+func TestToolRuleStructStripsPayloadWhenMarkerIsSkipped(t *testing.T) {
+	part := &struct {
+		MIME  []byte `json:"mime_type"`
+		Data  string `json:"data"`
+		Label string `json:"label"`
+	}{MIME: []byte("image/png"), Data: "PRIVATE", Label: "public"}
+	args := map[string]any{"part": part}
+	props := recordRuleProperties(t, true, args, func() map[string]any { return args })
+	if got, want := mustJSON(props["part"]), `{"label":"public"}`; got != want {
+		t.Errorf("part = %s, want %s", got, want)
+	}
+}
+
+func TestToolRuleKeepsBudgetedArgumentKeysOut(t *testing.T) {
+	args := map[string]any{"z": "SENTINEL"}
+	for index := range 100_000 {
+		args[fmt.Sprintf("a%06d", index)] = []byte{1}
+	}
+	props := recordRuleProperties(t, true, args, func() map[string]any {
+		return map[string]any{"input": args}
+	})
+	if got := mustJSON(props["input"]); got != `{}` {
+		t.Errorf("input = %s, want {}", got)
+	}
+}
+
 type ruleCaptureJSON struct {
 	value string
 	calls int
