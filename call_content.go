@@ -269,8 +269,8 @@ type walk struct {
 	// the one that copied the container being walked (0 outside any).
 	seeds  []map[visit]any
 	seedAt int
-	// Containers an MCP report seeded with the content it delivered in their place: rule
-	// properties reuse those, like serializer output.
+	// Containers an observed MCP report seeded with the content the client received in their
+	// place: rule properties reuse those, like serializer output.
 	aliases map[visit]bool
 
 	budget bool // the walk keeps at most maxWalkNodes values of each captured value

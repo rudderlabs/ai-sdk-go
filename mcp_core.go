@@ -1075,9 +1075,9 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 			size = resultContent.size
 			source := o.Result
 			if original != nil {
-				source = original
+				// What the client received stands for the handler's result in rule properties.
+				source, resultContent.aliases = original, map[visit]bool{}
 			}
-			resultContent.aliases = map[visit]bool{}
 			seedMCPResult(&walk{memo: resultContent.memo, layouts: resultContent.layouts, aliases: resultContent.aliases}, source, resultContent.whole)
 		} else {
 			// Nothing is stored: the base encoding gives the classification inputs and size.

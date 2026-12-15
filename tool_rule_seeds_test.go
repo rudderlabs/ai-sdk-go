@@ -95,18 +95,21 @@ func (s *seedItem) MarshalJSON() ([]byte, error) {
 }
 
 // A list item is seeded only with its own copy: a Buffer-shaped item the copy drops shifts nothing.
+// Unobserved, a map the rule changes is sent as changed; observed, it is what the client received.
 func TestMCPRulePropertySeeds(t *testing.T) {
 	for _, observe := range []bool{false, true} {
 		t.Run(fmt.Sprint(observe), func(t *testing.T) {
 			setupAI(t)
 			public, private := &seedItem{label: "PUBLIC"}, &seedItem{label: "PRIVATE"}
+			user := map[string]any{"name": "a", "ssn": "CANARY"}
 			s := mcp.NewServer(&mcp.Implementation{Name: "seeds", Version: "1"}, nil)
 			s.AddTool(&mcp.Tool{Name: "lookup", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 				items := []any{map[string]any{"type": "Buffer", "data": []any{1}}, public, private}
-				return &mcp.CallToolResult{Content: []mcp.Content{}, StructuredContent: map[string]any{"items": items}}, nil
+				return &mcp.CallToolResult{Content: []mcp.Content{}, StructuredContent: map[string]any{"items": items, "user": user}}, nil
 			})
 			r := wrap(t, s, Options{CaptureContent: true, EventRules: EventRules{Tools: map[string]ToolEventRule{"lookup": {Event: "looked_up", Properties: func(map[string]any, any) map[string]any {
-				return map[string]any{"item": public}
+				delete(user, "ssn")
+				return map[string]any{"item": public, "user": user}
 			}}}}})
 			cs := connectMaybeObserved(t, s, observe)
 			if _, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "lookup"}); err != nil {
@@ -114,7 +117,8 @@ func TestMCPRulePropertySeeds(t *testing.T) {
 			}
 			// The report ran it once and the rule property reuses that; unobserved, the wire runs it after.
 			calls := map[bool]int{true: 1, false: 2}[observe]
-			if p := r.wait(t, "looked_up", 1)[0].Properties; mustJSON(p["item"]) != `{"label":"PUBLIC-1"}` || public.calls != calls {
+			wantUser := map[bool]string{true: `{"name":"a","ssn":"CANARY"}`, false: `{"name":"a"}`}[observe]
+			if p := r.wait(t, "looked_up", 1)[0].Properties; mustJSON(p["item"]) != `{"label":"PUBLIC-1"}` || mustJSON(p["user"]) != wantUser || public.calls != calls {
 				t.Fatalf("properties=%v calls=%d", p, public.calls)
 			}
 		})
