@@ -18,9 +18,6 @@ package rudderopenai
 
 import (
 	"errors"
-	"net/http"
-	"strings"
-	"sync"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
@@ -29,9 +26,8 @@ import (
 
 	rudderstackai "github.com/rudderlabs/ai-sdk-go"
 	"github.com/rudderlabs/ai-sdk-go/internal/kit"
+	"github.com/rudderlabs/ai-sdk-go/internal/openaiwire"
 )
-
-const integration = "openai"
 
 type config struct {
 	details   rudderstackai.CallDetails
@@ -83,65 +79,7 @@ func Middleware(opts ...Option) option.Middleware {
 	for _, o := range opts {
 		o(&c)
 	}
-	chat := chatSpec(c, &rejectedHosts{hosts: map[string]bool{}})
-	responses := responsesSpec(c)
-	return func(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
-		path := strings.TrimSuffix(req.URL.Path, "/")
-		switch {
-		case strings.HasSuffix(path, "/chat/completions"):
-			return chat.Intercept(req, next)
-		case strings.HasSuffix(path, "/responses"):
-			return responses.Intercept(req, next)
-		}
-		return next(req)
-	}
-}
-
-// rejectedHosts remembers hosts that named stream_options in a rejection, so this middleware stops
-// adding it there instead of paying a failed request each time.
-type rejectedHosts struct {
-	mu    sync.Mutex
-	hosts map[string]bool
-}
-
-func (r *rejectedHosts) has(host string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.hosts[host]
-}
-
-func (r *rejectedHosts) add(host string) {
-	r.mu.Lock()
-	r.hosts[host] = true
-	r.mu.Unlock()
-}
-
-// gateway is what a LiteLLM proxy reports in its response headers.
-type gateway struct {
-	cost *float64
-	// model is the deployment that served the call; the body's model is the alias asked for.
-	model string
-}
-
-func gatewayHeaders(resp *http.Response) gateway {
-	var g gateway
-	if resp == nil {
-		return g
-	}
-	if c, ok := reportedCost(resp.Header.Get("x-litellm-response-cost")); ok {
-		g.cost = c
-	}
-	g.model = strings.TrimSpace(resp.Header.Get("x-litellm-model-name"))
-	return g
-}
-
-// streamErrorType maps a streamed error event (a chunk with a top-level error) like Node's
-// APIError: a quota or rate-limit code is rate_limit, anything else api_error.
-func streamErrorType(data map[string]any) string {
-	if e := kit.Map(data["error"]); e != nil && kit.Map(e["error"]) != nil {
-		data = e
-	}
-	return kit.HTTPErrorType(0, data)
+	return openaiwire.Middleware(c.provider, c.analytics, c.details, c.streamUsage)
 }
 
 func init() {
@@ -153,11 +91,7 @@ func init() {
 		}
 		var streamErr *ssestream.StreamError
 		if errors.As(err, &streamErr) {
-			data, ok := decode(streamErr.Event.Data)
-			if !ok {
-				return "api_error", true
-			}
-			return streamErrorType(data), true
+			return openaiwire.ClassifyStreamError(streamErr.Event.Data), true
 		}
 		return "", false
 	})

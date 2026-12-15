@@ -77,7 +77,15 @@
         },
         {
           "type": "generic",
+          "path": "rudderopenaiv4/go.mod"
+        },
+        {
+          "type": "generic",
           "path": "rudderanthropic/go.mod"
+        },
+        {
+          "type": "generic",
+          "path": "rudderanthropicv2/go.mod"
         },
         {
           "type": "generic",
@@ -102,7 +110,9 @@
       ],
       "exclude-paths": [
         "rudderopenai",
+        "rudderopenaiv4",
         "rudderanthropic",
+        "rudderanthropicv2",
         "ruddergenai",
         "rudderbedrock",
         "rudderotel",
@@ -124,6 +134,22 @@
       "include-component-in-tag": true,
       "tag-separator": "/",
       "changelog-path": "CHANGELOG.md"
+    },
+    "rudderopenaiv4": {
+      "package-name": "rudderopenaiv4",
+      "component": "rudderopenaiv4",
+      "include-component-in-tag": true,
+      "tag-separator": "/",
+      "changelog-path": "CHANGELOG.md",
+      "initial-version": "0.1.0"
+    },
+    "rudderanthropicv2": {
+      "package-name": "rudderanthropicv2",
+      "component": "rudderanthropicv2",
+      "include-component-in-tag": true,
+      "tag-separator": "/",
+      "changelog-path": "CHANGELOG.md",
+      "initial-version": "0.1.0"
     },
     "ruddergenai": {
       "package-name": "ruddergenai",

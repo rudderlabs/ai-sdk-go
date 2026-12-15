@@ -38,7 +38,7 @@ Model spans apply the same rule when `gen_ai.request.tool_choice`, `gen_ai.reque
 
 Integration module: `github.com/rudderlabs/ai-sdk-go/rudderopenai`.
 
-`github.com/openai/openai-go/v3` v3.70.0 or later. `openai-go/v4` is not supported yet.
+Use `github.com/rudderlabs/ai-sdk-go/rudderopenai` with `github.com/openai/openai-go/v3` v3.70.0 or later. For `github.com/openai/openai-go/v4` v4.0.0 or later, import `github.com/rudderlabs/ai-sdk-go/rudderopenaiv4` instead and use `rudderopenaiv4.WithTracking()`. The two adapters expose the same options and events.
 
 ```go
 client := openai.NewClient(rudderopenai.WithTracking())
@@ -67,7 +67,7 @@ err := rudderstackai.RunInteraction(ctx, rudderstackai.InteractionOptions{UserID
 
 Integration module: `github.com/rudderlabs/ai-sdk-go/rudderanthropic`.
 
-`github.com/anthropics/anthropic-sdk-go` v1.30.0 or later. `anthropic-sdk-go/v2` is not supported yet.
+Use `github.com/rudderlabs/ai-sdk-go/rudderanthropic` with `github.com/anthropics/anthropic-sdk-go` v1.30.0 or later. For `github.com/anthropics/anthropic-sdk-go/v2` v2.0.0 or later, import `github.com/rudderlabs/ai-sdk-go/rudderanthropicv2` instead and use `rudderanthropicv2.WithTracking()`. The two adapters expose the same options and events. anthropic-sdk-go/v2 skips its missing-credentials check when a client has any middleware, tracking included, so a client without credentials sends the request and gets the API's 401 (`auth_error`) instead of `NoCredentialsError`.
 
 ```go
 client := anthropic.NewClient(rudderanthropic.WithTracking())
@@ -99,6 +99,7 @@ client := anthropic.NewClient(
 - `service_tier` from `usage.service_tier` (`priority` is `other`), `fast` when `usage.speed` is `fast`. `usage.server_tool_use` counts (`web_search_requests`, `web_fetch_requests`, ...) are server tool calls by kind (`web_search`, `web_fetch`).
 - `finish_reason` is the `stop_reason` as sent (`end_turn`, `tool_use`, `max_tokens`, ...); a last call stopped at `max_tokens` makes the answer `incomplete`.
 - Tool calls: `tool_use`, `server_tool_use` and `mcp_tool_use` blocks (`mcp_tool_use` with its `server_name`). Outcomes come from the `tool_result` blocks of a later request in the same interaction (`is_error`): run the whole tool loop inside one interaction.
+- With content capture enabled, top-level `system` instructions come first in `input_messages`. System-role entries inside `messages` keep their original positions and use the same `system` role.
 - An `error` event inside a stream is a failed call (`api_error`) that keeps the tokens seen so far.
 
 ## Google Gen AI
@@ -312,7 +313,9 @@ Each module requires the oldest version it supports; Go may upgrade a dependency
 | All modules                                   | Go 1.26.12                                                      | Go 1.26, 1.27    |
 | `github.com/rudderlabs/ai-sdk-go`             | `analytics-go/v4` v4.5.1, MCP `go-sdk` v1.8.0, `mcp-go` v0.55.1 | `go-sdk` v1.9.1, `mcp-go` v1.8.0 |
 | `.../rudderopenai`                            | `github.com/openai/openai-go/v3` v3.70.0                        | v3.111.0         |
+| `.../rudderopenaiv4`                          | `github.com/openai/openai-go/v4` v4.0.0                         | v4.7.0           |
 | `.../rudderanthropic`                         | `github.com/anthropics/anthropic-sdk-go` v1.30.0                | v1.84.0          |
+| `.../rudderanthropicv2`                       | `github.com/anthropics/anthropic-sdk-go/v2` v2.0.0               | v2.21.0          |
 | `.../ruddergenai`                             | `google.golang.org/genai` v1.67.0                               | v1.81.0          |
 | `.../rudderbedrock`                           | `github.com/aws/aws-sdk-go-v2/service/bedrockruntime` v1.63.1   | v1.64.4          |
 | `.../rudderotel`                              | `go.opentelemetry.io/otel` / `trace` / `sdk` v1.47.0           | v1.48.0          |
