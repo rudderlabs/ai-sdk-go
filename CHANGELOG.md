@@ -18,6 +18,23 @@
 - SDK-5989: add `OneShot: true` on interactions and tasks, using the interaction ID as conversation ID when no thread exists. Existing chat defaults retain a separate generated ID.
 - SDK-5989: extend the shared client schemas, documentation and checker fixtures for web/mobile prompts, actionable suggestions, scoped feedback, exports, conversation/agent controls, limits and declared client tool events.
 
+## [0.20.0](https://github.com/rudderlabs/ai-sdk-go/compare/v0.19.0...v0.20.0) (2026-12-15)
+
+
+### Features
+
+* **pricing:** let registered prices win over a reported cost [SDK-7695] ([#183](https://github.com/rudderlabs/ai-sdk-go/issues/183)) ([012e21b](https://github.com/rudderlabs/ai-sdk-go/commit/012e21b3658365d476423816d80aa132517ef06b))
+
+
+### Bug Fixes
+
+* **core:** stop pairing tool-rule list seeds with a neighbor's copy [SDK-7554] ([#182](https://github.com/rudderlabs/ai-sdk-go/issues/182)) ([983e941](https://github.com/rudderlabs/ai-sdk-go/commit/983e941616f02bdc60ec4d78c1d291a048b7b602))
+
+
+### Miscellaneous
+
+* align publish jobs and verify each release [SDK-7637, SDK-7638] ([#169](https://github.com/rudderlabs/ai-sdk-go/issues/169)) ([1ef7700](https://github.com/rudderlabs/ai-sdk-go/commit/1ef7700fb181219642a5ee345e518de3cd022306))
+
 ## [0.19.0](https://github.com/rudderlabs/ai-sdk-go/compare/v0.18.4...v0.19.0) (2026-12-15)
 
 
