@@ -8,6 +8,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -497,30 +499,16 @@ type sseBody struct {
 	drained          chan struct{}
 	// canceller is the cancellation goroutine while it drains; Close waits for it.
 	canceller uint64
-	// drainer is the goroutine running queued callbacks after its Read or Close; Close waits for
-	// it too. readerID is the reader's goroutine, looked up once per stream: a reader that moves
-	// to another goroutine costs at most a missed or bounded wait.
-	drainer, readerID uint64
 }
 
 // drainCallbacks claims each notice or observer operation before calling it. Re-entry
 // can add work, but never waits for its own callback or holds a parser mutex.
-func (b *sseBody) drainCallbacks() { b.drainAs(0) }
-
-// drainAs drains on goroutine id; 0 is the reader's.
-func (b *sseBody) drainAs(id uint64) {
+func (b *sseBody) drainCallbacks() {
 	b.mu.Lock()
 	if b.draining {
 		b.mu.Unlock()
 		return
 	}
-	if id == 0 && len(b.callbacks) > 0 {
-		if b.readerID == 0 {
-			b.readerID = hook.Caller()
-		}
-		id = b.readerID
-	}
-	b.drainer = id
 	b.drainLocked(0)
 }
 
@@ -539,7 +527,7 @@ func (b *sseBody) drainLocked(canceller uint64) {
 		b.mu.Lock()
 	}
 	b.draining = false
-	b.canceller, b.drainer = 0, 0
+	b.canceller = 0
 	close(b.drained)
 	b.mu.Unlock()
 }
@@ -711,7 +699,6 @@ func (b *sseBody) end(err error) {
 }
 
 func (b *sseBody) Close() error {
-	me := hook.Caller()
 	b.mu.Lock()
 	if !b.finished {
 		b.finished = true
@@ -731,20 +718,20 @@ func (b *sseBody) Close() error {
 		})
 	}
 	b.mu.Unlock()
-	b.drainAs(me)
+	b.drainCallbacks()
 	err := b.src.Close()
 	// The cancellation goroutine or a reader may be reporting this stream: give it time to record
 	// the call before the app's next step (a tracing twin, End). Its own re-entry does not wait,
 	// and the bound breaks a report that waits on another goroutine's Close.
 	b.mu.Lock()
-	canceller, drainer, done := b.canceller, b.drainer, b.drained
+	canceller, draining, done := b.canceller, b.draining, b.drained
 	b.mu.Unlock()
 	wait := time.Duration(0)
 	if canceller != 0 {
-		if canceller != me {
+		if canceller != hook.Caller() {
 			wait = cancelReportWait
 		}
-	} else if drainer != 0 && drainer != me {
+	} else if draining && !inCallbacks() {
 		wait = readerReportWait
 	}
 	if wait > 0 {
@@ -764,6 +751,25 @@ var cancelReportWait = 5 * time.Second
 // readerReportWait bounds Close's wait for a reader's callbacks. It stays short: a reader
 // callback may wait for a Close it started on another goroutine.
 const readerReportWait = 250 * time.Millisecond
+
+var drainFunc = runtime.FuncForPC(reflect.ValueOf((*sseBody).drainLocked).Pointer()).Name()
+
+// inCallbacks reports whether the caller runs inside a stream's callbacks on this goroutine,
+// whichever goroutine reads the stream. Close looks once, so reads pay nothing; a Close of
+// one stream from another stream's callback skips the wait, as before.
+func inCallbacks() bool {
+	var pcs [256]uintptr
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(3, pcs[:])])
+	for {
+		f, more := frames.Next()
+		if f.Function == drainFunc {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
+}
 
 // RecordCall adds observed boundaries and app metadata before recording a call.
 func (c *Call) RecordCall(call rudderstackai.LLMCall) bool {

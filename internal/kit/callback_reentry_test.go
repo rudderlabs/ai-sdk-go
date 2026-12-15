@@ -213,8 +213,8 @@ func TestCloseWaitsForReaderReport(t *testing.T) {
 	}
 }
 
-// The reader's goroutine is looked up once per stream, not per event.
-func TestReaderGoroutineLookedUpOnce(t *testing.T) {
+// Reading a stream looks up no goroutine: Close checks its own stack once.
+func TestReadsLookUpNoGoroutine(t *testing.T) {
 	lookup := hook.Caller
 	var lookups atomic.Int32
 	hook.Caller = func() uint64 { lookups.Add(1); return lookup() }
@@ -222,7 +222,61 @@ func TestReaderGoroutineLookedUpOnce(t *testing.T) {
 	body := io.NopCloser(strings.NewReader(strings.Repeat("data: value\n\n", 50)))
 	b := &sseBody{src: body, reader: bufio.NewReader(body), h: &reentryHandler{}, ctx: context.Background()}
 	_, _ = io.ReadAll(b)
-	if n := lookups.Load(); n != 1 {
+	_ = b.Close()
+	if n := lookups.Load(); n != 0 {
 		t.Fatalf("lookups=%d", n)
+	}
+}
+
+// After the stream moves from one reading goroutine to another, Close from elsewhere still waits
+// for the new reader's report, and Close inside the new reader's callback does not wait for itself.
+func TestCloseAfterReaderHandoff(t *testing.T) {
+	for _, inside := range []bool{false, true} {
+		t.Run(map[bool]string{false: "elsewhere", true: "inside"}[inside], func(t *testing.T) {
+			h := &reentryHandler{}
+			body := io.NopCloser(strings.NewReader("data: one\n\ndata: two\n\n"))
+			b := &sseBody{src: body, reader: bufio.NewReader(body), h: h, ctx: context.Background()}
+			var events atomic.Int32
+			inEvent, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var took time.Duration
+			h.event = func() {
+				if events.Add(1) != 2 {
+					return
+				}
+				if inside {
+					start := time.Now()
+					_ = b.Close()
+					took = time.Since(start)
+					return
+				}
+				close(inEvent)
+				<-release
+			}
+			h.finish = func() { close(finished) }
+			buf := make([]byte, 1)
+			for events.Load() < 1 {
+				if _, err := b.Read(buf); err != nil {
+					t.Fatal(err)
+				}
+			}
+			read := make(chan struct{})
+			go func() { defer close(read); _, _ = io.ReadAll(b) }()
+			if inside {
+				<-read
+				if took >= readerReportWait {
+					t.Fatalf("Close inside the callback waited %v", took)
+				}
+				return
+			}
+			<-inEvent
+			time.AfterFunc(20*time.Millisecond, func() { close(release) })
+			_ = b.Close()
+			select {
+			case <-finished:
+			default:
+				t.Fatal("Close returned before the new reader reported the stream")
+			}
+			<-read
+		})
 	}
 }
