@@ -17,5 +17,5 @@ go run ./examples/openai
 `--check` replays `spec/fixtures/cassettes/examples/node-openai.json` (the cassette has no tool call) and must produce:
 
 - `ai_user_prompt_created` and `ai_response_received` tagged `openai` in `context.wrapperLibrary`, for `user_42`, with the interaction and conversation IDs;
-- `ai_response_received`: `response_status: success`, `primary_model` as served (`gpt-4.1-mini-2025-04-14`), `finish_reason: stop`, 29 input and 11 output tokens, `total_cost_usd` from the registered price, `time_to_first_token_ms`;
+- `ai_response_received`: `response_status: success`, `primary_model` as served (`gpt-4.1-mini-2025-04-14`), `finish_reason: stop`, 29 input and 11 output tokens, `total_cost_usd` with `total_cost_source: registered`, `time_to_first_token_ms`;
 - `ai_user_action` (`feedback_given`, thumbs up) with the same interaction and conversation IDs, tagged `manual`;

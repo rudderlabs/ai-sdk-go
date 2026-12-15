@@ -113,6 +113,9 @@ func fitPropertiesQuiet(event string, properties map[string]any) map[string]any 
 }
 
 func fitPropertiesBudget(event string, properties map[string]any, budget int, warn bool) map[string]any {
+	if size, ok := marshalBytes(properties); ok && size <= budget {
+		return properties
+	}
 	if propertiesBytes(properties) <= budget {
 		return properties
 	}

@@ -182,13 +182,19 @@ func lookupPrice(provider, model string) (price, string) {
 	global.mu.RLock()
 	defer global.mu.RUnlock()
 	p := strings.ToLower(provider)
+	registered := global.prices
+	serviceKey := service(p)
+	if len(registered) == 0 && len(defaultPrices()[serviceKey]) == 0 {
+		return price{}, ""
+	}
 	m := strings.ToLower(model)
 	if p == "azure.ai.openai" {
 		if base, ok := global.cfg.azureDeployments[m]; ok {
 			m = base
 		}
 	}
-	candidates := []string{m}
+	forms := [4]string{m}
+	candidates := forms[:1]
 	if p == "aws.bedrock" {
 		for _, prefix := range bedrockProfiles {
 			if strings.HasPrefix(m, prefix) {
@@ -204,10 +210,10 @@ func lookupPrice(provider, model string) (price, string) {
 	if slash := strings.LastIndex(m, "/"); slash >= 0 && slash < len(m)-1 {
 		candidates = append(candidates, m[slash+1:])
 	}
-	if entry, ok := bestPrice(global.prices, p, candidates, false); ok {
+	if entry, ok := bestPrice(registered, p, candidates, false); ok {
 		return entry, costRegistered
 	}
-	if entry, ok := bestPrice(defaultPrices()[service(p)], p, candidates, true); ok {
+	if entry, ok := bestPrice(defaultPrices()[serviceKey], p, candidates, true); ok {
 		return entry, costDefault
 	}
 	return price{}, ""
@@ -217,11 +223,10 @@ func bestPrice(prices map[string]price, p string, candidates []string, defaults 
 	if len(prices) == 0 {
 		return price{}, false
 	}
-	type match struct {
+	var best struct {
 		length, rank, index int
 		price               price
 	}
-	var best *match
 	var tagged [4]bool
 	if defaults {
 		for index, candidate := range candidates {
@@ -244,17 +249,14 @@ func bestPrice(prices map[string]price, p string, candidates []string, defaults 
 			if c != km && (tagged[index] || !isVersionOf(c, km)) {
 				continue
 			}
-			better := best == nil || len(km) > best.length ||
+			better := len(km) > best.length ||
 				(len(km) == best.length && (rank > best.rank || (rank == best.rank && index < best.index)))
 			if better {
-				best = &match{length: len(km), rank: rank, index: index, price: pr}
+				best.length, best.rank, best.index, best.price = len(km), rank, index, pr
 			}
 		}
 	}
-	if best == nil {
-		return price{}, false
-	}
-	return best.price, true
+	return best.price, best.length != 0
 }
 
 func round8(n float64) float64 { return math.Floor(n*1e8+0.5) / 1e8 }

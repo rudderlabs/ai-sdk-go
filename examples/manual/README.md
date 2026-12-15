@@ -14,7 +14,7 @@ go run ./examples/manual
 `--check` must produce, all tagged `manual` and for `user_42`, with the interaction and conversation IDs:
 
 - `ai_user_prompt_created`;
-- `ai_llm_response_received` per call, with tokens, `finish_reason` and `cost_usd`;
+- `ai_llm_response_received` per call, with tokens, `finish_reason` and `cost_usd` with `cost_source: registered`;
 - `ticket_created` with `tool_name`, `tool_call_id`, `tool_status: success`, `tool_duration_ms` and the rule's `priority` and `ticket_id`;
 - `ai_response_received`: `llm_call_count: 2`, `tool_call_count: 1`, summed tokens and cost, a `tool_breakdown` row with the measured duration;
 - `ai_interaction_classified` from the custom classifier: `intent`, `outcome`, `intent_summary`, `classifier: custom`;

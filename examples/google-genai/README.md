@@ -15,4 +15,4 @@ go run ./examples/google-genai
 `--check` replays `spec/fixtures/cassettes/google-genai.json` and must produce:
 
 - `ai_user_prompt_created` and `ai_response_received` tagged `google-genai`, for `user_42`, with the interaction and conversation IDs;
-- `ai_response_received`: `llm_call_count: 2`, `tool_call_count: 1`, tokens summed over both calls (the stream's last running total), `finish_reason: stop`, `total_cost_usd`, and a `tool_breakdown` row for `get_weather`;
+- `ai_response_received`: `llm_call_count: 2`, `tool_call_count: 1`, tokens summed over both calls (the stream's last running total), `finish_reason: stop`, `total_cost_usd` with `total_cost_source: registered`, and a `tool_breakdown` row for `get_weather`;

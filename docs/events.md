@@ -76,6 +76,8 @@ Use `EndOptions{Status: StatusBlocked, BlockReason: BlockPolicy}` for intentiona
 
 Publication and segment totals: [Pauses](#pauses) and [Interaction lifecycle](configuration.md#interaction).
 
+This example uses the shipped price table, so the response total and its usage entry both show `"default"` beside the cost.
+
 ```json
 {
   "event": "ai_response_received",
