@@ -4,13 +4,16 @@ GOLANGCI = github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0
 govulncheck = golang.org/x/vuln/cmd/govulncheck@v1.9.0
 
 # Every module of go.work; ./... alone covers only the root module.
-MODULES = . rudderopenai rudderanthropic ruddergenai rudderbedrock rudderotel cmd/aicheck internal/conformance examples
+MODULES = . rudderopenai rudderopenaiv4 rudderanthropic rudderanthropicv2 ruddergenai rudderbedrock rudderotel cmd/aicheck internal/conformance examples
 PKGS = ./... $(addsuffix /...,$(addprefix ./,$(filter-out .,$(MODULES))))
 
-.PHONY: build lint test cover vulncheck tidy example bench load
+.PHONY: build lint test cover vulncheck tidy example bench load generate-provider-tests
 
 build:
 	$(GO) build $(PKGS)
+
+generate-provider-tests:
+	bash .github/scripts/generate-provider-tests.sh
 
 lint:
 	$(GO) run $(GOLANGCI) run $(PKGS)

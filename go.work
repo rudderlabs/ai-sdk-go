@@ -6,8 +6,10 @@ use (
 	./examples
 	./internal/conformance
 	./rudderanthropic
+	./rudderanthropicv2
 	./rudderbedrock
 	./ruddergenai
 	./rudderopenai
+	./rudderopenaiv4
 	./rudderotel
 )

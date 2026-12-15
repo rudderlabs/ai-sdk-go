@@ -4,14 +4,18 @@ go 1.26.12
 
 require (
 	github.com/anthropics/anthropic-sdk-go v1.84.0
+	github.com/anthropics/anthropic-sdk-go/v2 v2.21.0
 	github.com/aws/aws-sdk-go-v2 v1.49.1
 	github.com/aws/aws-sdk-go-v2/service/bedrockruntime v1.64.4
 	github.com/openai/openai-go/v3 v3.111.0
+	github.com/openai/openai-go/v4 v4.7.0
 	github.com/rudderlabs/ai-sdk-go v0.18.4 // x-release-please-version
 	github.com/rudderlabs/ai-sdk-go/rudderanthropic v0.1.0
+	github.com/rudderlabs/ai-sdk-go/rudderanthropicv2 v0.1.0
 	github.com/rudderlabs/ai-sdk-go/rudderbedrock v0.1.0
 	github.com/rudderlabs/ai-sdk-go/ruddergenai v0.1.0
 	github.com/rudderlabs/ai-sdk-go/rudderopenai v0.1.0
+	github.com/rudderlabs/ai-sdk-go/rudderopenaiv4 v0.1.0
 	github.com/rudderlabs/analytics-go/v4 v4.5.1
 	google.golang.org/genai v1.81.0
 )
@@ -52,10 +56,10 @@ require (
 	github.com/segmentio/backo-go v1.1.0 // indirect
 	github.com/segmentio/encoding v0.5.4 // indirect
 	github.com/standard-webhooks/standard-webhooks/libraries v0.0.1 // indirect
-	github.com/tidwall/gjson v1.20.6 // indirect
+	github.com/tidwall/gjson v1.20.7 // indirect
 	github.com/tidwall/match v1.1.1 // indirect
 	github.com/tidwall/pretty v1.3.0 // indirect
-	github.com/tidwall/sjson v1.2.5 // indirect
+	github.com/tidwall/sjson v1.2.7 // indirect
 	github.com/yosida95/uritemplate/v3 v3.0.2 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
 	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.69.0 // indirect
@@ -79,7 +83,9 @@ require (
 replace (
 	github.com/rudderlabs/ai-sdk-go => ../../
 	github.com/rudderlabs/ai-sdk-go/rudderanthropic => ../../rudderanthropic
+	github.com/rudderlabs/ai-sdk-go/rudderanthropicv2 => ../../rudderanthropicv2
 	github.com/rudderlabs/ai-sdk-go/rudderbedrock => ../../rudderbedrock
 	github.com/rudderlabs/ai-sdk-go/ruddergenai => ../../ruddergenai
 	github.com/rudderlabs/ai-sdk-go/rudderopenai => ../../rudderopenai
+	github.com/rudderlabs/ai-sdk-go/rudderopenaiv4 => ../../rudderopenaiv4
 )

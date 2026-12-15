@@ -1,4 +1,4 @@
-package rudderanthropic
+package anthropicwire
 
 import (
 	"encoding/json"
