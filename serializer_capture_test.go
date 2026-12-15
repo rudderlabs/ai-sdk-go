@@ -895,9 +895,10 @@ func runSerializerTool(t *testing.T, c serializerFixture, value any) {
 		}
 	}
 	if c.Setup["scenario"] == "separate_tool_reports" {
-		fixtureEqual(t, event["input"].(map[string]any)["value"], map[string]any{"public": "capture-1"})
-		fixtureEqual(t, event["output"], map[string]any{"public": "capture-2"})
-		fixtureEqual(t, rec.props(t, "ai_llm_response_received")["output_tool_calls"].([]any)[0].(map[string]any)["arguments"], map[string]any{"public": "capture-3"})
+		decoded := c.Expect["decoded"].(map[string]any)
+		fixtureEqual(t, event["input"].(map[string]any)["value"], decoded["tool_input"])
+		fixtureEqual(t, event["output"], decoded["tool_output"])
+		fixtureEqual(t, rec.props(t, "ai_llm_response_received")["output_tool_calls"].([]any)[0].(map[string]any)["arguments"], decoded["call_arguments"])
 	}
 	fixtureNever(t, c, event)
 	fixtureNever(t, c, snapshot)
@@ -1232,9 +1233,7 @@ func runSerializerPause(t *testing.T, c serializerFixture, value any) {
 		t.Fatalf("restored tools=%d want=1", len(tools))
 	}
 	fixtureEqual(t, tools[0].Properties["custom"], c.Expect["decoded"].(map[string]any)["after_resume"])
-	if fixtureCalls(pending) != 1 {
-		t.Fatalf("pending serializer calls=%d", fixtureCalls(pending))
-	}
+	fixtureEqual(t, fixtureCalls(pending), c.Expect["serializer_calls"].(map[string]any)["pending_tool_value"])
 	if fixtureCalls(value) != before {
 		t.Fatal("restore serialized app content")
 	}

@@ -4,11 +4,13 @@
 
 ### Serializer behavior
 
-Captured content honours `MarshalJSON` and `MarshalText` with `encoding/json` precedence, with spans on or off. Each value is captured once per report; events, spans, sizes and rule-returned properties reuse that output. Sizes count JSON serializer output, including HTML escapes. In-process resume reuses captured content; a JSON snapshot carries the stored, masked content of a call whose event is still pending, fitted to the size the event sends (not the larger stored copy) and shape-checked on restore, and the restored event sends it without capturing or masking it again. A later report captures the value again. Native raw bytes are stripped. Ordinary serializer text, including base64, follows masking and capture controls.
+Captured content honours `MarshalJSON` and `MarshalText` with `encoding/json` precedence, with spans on or off. Each value is captured once per report; events, spans and sizes reuse that output. Sizes count JSON serializer output, including HTML escapes. In-process resume reuses captured content; a JSON snapshot carries the stored, masked content of a call whose event is still pending, fitted to the size the event sends (not the larger stored copy) and shape-checked on restore, and the restored event sends it without capturing or masking it again. A later report captures the value again. Native raw bytes are stripped. Ordinary serializer text, including base64, follows masking and capture controls.
 
 A serializer error, panic, invalid JSON or re-entry produces JSON `null`; its fields are never walked and the event still arrives. Top-level fields that forbid null are omitted. Span context is captured at span start, even with content capture off; admitted manual attributes are captured at End. Disabled content attributes run no serializers. OTel attributes retain byte stripping. See [observed MCP results](mcp.md#observed-result-capture).
 
 App callbacks, rules, classifiers, request controls and return values keep their inputs. Serializers an app serializer calls itself are outside the SDK's count. Go by-value receivers without stable identity run once per occurrence; named maps and slices reuse serialized output.
+
+Declared tool properties are captured afresh after `Properties` returns, so serializers can run again. For a reported object, keys absent from the report copy stay out, including keys added to a reported map after the report. By-value items have no identity and are captured as returned. With an observed MCP write, handler values mapped to the delivered result still send the delivered copy, even if the rule edits those values (SDK-7692). An item paired with a different list position because an earlier item was stripped is left out rather than sending its neighbour's copy.
 
 Content capture is off by default: no prompt, answer, feedback or failure text is sent. `ContentCapture` turns kinds on one at a time; a nil key takes `Default`, then the level above:
 

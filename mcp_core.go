@@ -1047,7 +1047,7 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 	extra := map[string]any{}
 	status := "success"
 	var result map[string]any
-	var resultContent captureReport
+	var ruleSeed captureSeed
 	switch {
 	case o.Cancelled:
 		status = "error"
@@ -1070,14 +1070,17 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 	default:
 		size := 0
 		if _, declared := rc.declaredRule(); declared && !failed {
-			// Rule properties reuse this report's content instead of serializing again.
-			resultContent = captureResolved(o.Result, func(resolved any) { result = resolvedObject(resolved) })
+			resultContent := captureResolved(o.Result, func(resolved any) { result = resolvedObject(resolved) })
 			size = resultContent.size
 			source := o.Result
+			memo := resultContent.memo
+			ruleSeed = captureSeed{memo: memo, layouts: resultContent.layouts}
 			if original != nil {
 				source = original
+				memo = make(map[visit]any)
+				ruleSeed.delivered = memo
 			}
-			seedMCPResult(&walk{memo: resultContent.memo}, source, resultContent.whole)
+			seedMCPResult(&walk{memo: memo, layouts: resultContent.layouts}, source, resultContent.whole)
 		} else {
 			// Nothing is stored: the base encoding gives the classification inputs and size.
 			b, _ := captureEncoded(o.Result)
@@ -1130,7 +1133,7 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 		}
 	}
 	rc.finish("mcp_tool_called", "tool_name", rc.toolName, status, extra)
-	rc.declaredEvent(result, status, resultContent)
+	rc.declaredEvent(result, status, ruleSeed)
 }
 
 func (rc *reqCtx) Finished(method, name string, size int, errorType string) {
@@ -1307,7 +1310,7 @@ func toolResultValue(result map[string]any) any {
 	return result["content"]
 }
 
-func (rc *reqCtx) declaredEvent(result map[string]any, status string, captured ...captureReport) {
+func (rc *reqCtx) declaredEvent(result map[string]any, status string, seeds ...captureSeed) {
 	rule, ok := rc.declaredRule()
 	if !ok {
 		return
@@ -1369,10 +1372,6 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, captured .
 				}
 			}
 		}
-	}
-	var seeds []captureSeed
-	if len(captured) > 0 {
-		seeds = append(seeds, captureSeed{memo: captured[0].memo, layouts: captured[0].layouts})
 	}
 	sdk := map[string]any{}
 	for _, key := range []string{"argument_keys", "invalid_arguments", "request_id", "tool_name", "client_title"} {
@@ -2044,7 +2043,7 @@ func mcpWireErrorType(code int) string {
 // must not hide the identities of app values inside structuredContent from this report.
 func seedMCPResult(w *walk, original, captured any) {
 	rv := reflect.ValueOf(original)
-	w.seed(rv, captured, 0)
+	w.seed(rv, captured, 0, false)
 	for rv.IsValid() && (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface) {
 		if rv.IsNil() {
 			return
@@ -2061,7 +2060,7 @@ func seedMCPResult(w *walk, original, captured any) {
 	m, _ := captured.(map[string]any)
 	for field, key := range map[string]string{"StructuredContent": "structuredContent", "Content": "content"} {
 		if value := rv.FieldByName(field); value.IsValid() {
-			w.seed(value, m[key], 0)
+			w.seed(value, m[key], 0, false)
 		}
 	}
 }
