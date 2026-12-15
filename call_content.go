@@ -269,6 +269,9 @@ type walk struct {
 	// the one that copied the container being walked (0 outside any).
 	seeds  []map[visit]any
 	seedAt int
+	// Containers an MCP report seeded with the content it delivered in their place: rule
+	// properties reuse those, like serializer output.
+	aliases map[visit]bool
 
 	budget bool // the walk keeps at most maxWalkNodes values of each captured value
 	fields bool // the root map holds separate captured values, each with its own budget
@@ -561,6 +564,7 @@ type captureSeed struct {
 	original, captured any
 	memo               map[visit]any
 	layouts            map[unsafe.Pointer]*layout // the layouts of the copies in memo
+	aliases            map[visit]bool
 }
 
 type captureReport struct {
@@ -570,6 +574,7 @@ type captureReport struct {
 	sizes   map[string]int
 	memo    map[visit]any
 	layouts map[unsafe.Pointer]*layout // the layouts of the copies in memo and whole
+	aliases map[visit]bool             // containers seeded with the delivered content they stand for
 }
 
 // The recursion guard contains only identities while app code is on the current stack. It
@@ -634,8 +639,14 @@ func resolveCapture(v any, seeds []captureSeed, budget, fields bool) (any, *walk
 		// Only serializer output is reused: it runs once per report. A plain container is
 		// captured as returned, since the app may have changed it since the report.
 		w.seeds = append(w.seeds, seed.memo)
+		for key := range seed.aliases {
+			if w.aliases == nil {
+				w.aliases = map[visit]bool{}
+			}
+			w.aliases[key] = true
+		}
 		for key, value := range seed.memo {
-			if serializes(key.typ) {
+			if w.reuses(key) {
 				w.memo[key] = value
 			}
 		}
@@ -1376,6 +1387,9 @@ func (w *walk) seed(rv reflect.Value, captured any, depth int) {
 			return
 		}
 		w.memo[key] = captured
+		if w.aliases != nil {
+			w.aliases[key] = true
+		}
 	}
 	switch rv.Kind() {
 	case reflect.Pointer:
@@ -1451,16 +1465,19 @@ func (w *walk) within(key visit) (restore func()) {
 	return func() { w.seedAt = at }
 }
 
+// reuses is whether rule properties take a report's output for key instead of reading it again.
+func (w *walk) reuses(key visit) bool { return serializes(key.typ) || w.aliases[key] }
+
 // passKey is a container's memo key: in a rule-properties pass, per report it reads from.
 func (w *walk) passKey(key visit) visit {
-	if w.seeds != nil && key.ptr != nil && !serializes(key.typ) {
+	if w.seeds != nil && key.ptr != nil && !w.reuses(key) {
 		key.seed = w.seedAt
 	}
 	return key
 }
 
 func (w *walk) seeded(key visit) (any, bool) {
-	if w.seedAt == 0 || !serializes(key.typ) {
+	if w.seedAt == 0 || !w.reuses(key) {
 		return nil, false
 	}
 	value, ok := w.seeds[w.seedAt-1][key]
@@ -1868,6 +1885,9 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 					return nil, false
 				}
 				w.visits += rv.Len() // a [N]byte encodes as N numbers
+				if w.seeds != nil && rv.Kind() == reflect.Slice {
+					return []byte{}, true // rule properties strip native bytes, so their content is never read
+				}
 				b := make([]byte, rv.Len())
 				reflect.Copy(reflect.ValueOf(b), rv)
 				if rv.Kind() == reflect.Array {
