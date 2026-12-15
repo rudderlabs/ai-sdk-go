@@ -678,10 +678,9 @@ func plain(value any) bool {
 	return false
 }
 
-// captureProperties captures custom event properties in one pass. They are one captured value, so
-// one budget covers them all, in key order; each is stripped on its own, so the map's own shape
-// never drops them all.
-func captureProperties(p map[string]any, seeds ...captureSeed) map[string]any {
+// capturePropertiesWithOmissions captures custom event properties under one budget, in key order.
+// Each property is stripped on its own; marked properties still count toward event size limits.
+func capturePropertiesWithOmissions(p map[string]any, seeds ...captureSeed) (map[string]any, map[string]bool) {
 	// Plain values run no app code and are copied as they are; the rest resolve in one pass.
 	var typed, resolved map[string]any
 	for k, value := range p {
@@ -719,11 +718,11 @@ func captureProperties(p map[string]any, seeds ...captureSeed) map[string]any {
 		if !ok {
 			continue
 		}
-		if v, keep := c.strip(value); keep && !omitted[k] {
+		if v, keep := c.strip(value); keep {
 			out[k] = v
 		}
 	}
-	return out
+	return out, omitted
 }
 
 // finishReasons is the span attribute the span summary reads. It is captured whole, as on main

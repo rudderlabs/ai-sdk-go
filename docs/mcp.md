@@ -342,7 +342,7 @@ A tool that already has a `request_context` argument keeps its own and receives 
 
 `EventRules.Tools` maps a tool name to a `ToolEventRule{Event, Properties, When}`. `Properties(args, result)` and `When(args, result)` see the call's arguments without the injected `request_context` when enabled (unchanged when disabled or declared by the tool) and the result's `structuredContent`, else its single text block parsed as JSON. The event carries `tool_name`, `tool_status`, the common MCP fields and the rule's properties (it cannot override the integration's own). If `Properties` panics, or its output would take the event over the 30,000-byte properties budget, the event is sent without them; if `When` panics the event is not sent.
 
-A value `Properties` returns from a reported argument or result may be sent as its report-time copy, so fields the rule deletes can still be sent. Build a fresh object with only the fields you intend to send.
+If `Properties` returns a handler object it reaches outside its parameters, the SDK may send the object's report-time copy, including fields the rule deleted. MCP `args` and `result` are the SDK's own decoded copies, so changes to values returned from those copies are sent as made.
 
 Without `When`, declared events fire for every call, including failures and successful no-ops. Idempotent write tools may return `created:false`, `skipped`, `already_*` (such as `already_exists`) or `blocked` without writing. Check the tool's result contract in `When` to count completed writes. For a tool returning `{ "created": true }` only when it creates an audience:
 

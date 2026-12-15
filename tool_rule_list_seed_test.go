@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,11 +20,11 @@ func TestPairedToolRuleArgumentListSeeds(t *testing.T) {
 			private := map[string]any{"label": "PRIVATE"}
 			args := map[string]any{"items": []any{ruleSeedBuffer(), private, public, private}}
 			report := captureResolved(args, func(any) {})
-			props := captureProperties(map[string]any{"selected": public}, captureSeed{
+			props, omitted := capturePropertiesWithOmissions(map[string]any{"selected": public}, captureSeed{
 				original: args, captured: report.whole, layouts: report.layouts,
 			})
-			if got := mustJSON(props); got != `{}` {
-				t.Errorf("properties = %s, want {}", got)
+			if !omitted["selected"] {
+				t.Errorf("selected property was not marked for omission: %v", props)
 			}
 		})
 	}
@@ -108,11 +109,118 @@ func TestOmittedRulePropertyStillConsumesBudget(t *testing.T) {
 			setupAI(t, WithEmitSpans(spans))
 			value := new(string)
 			key, _ := serializerIdentity(reflect.ValueOf(value))
-			props := captureProperties(map[string]any{"a": value, "z": "tail"}, captureSeed{
+			props, omitted := capturePropertiesWithOmissions(map[string]any{"a": value, "z": "tail"}, captureSeed{
 				memo: map[visit]any{key: omitRuleSeed{filler(maxWalkNodes - 2)}},
 			})
-			if got := mustJSON(props); got != `{}` {
-				t.Errorf("properties = %s, want {}", got)
+			if _, kept := props["z"]; kept || !omitted["a"] {
+				t.Errorf("tail present = %t, a marked = %t; want false, true", kept, omitted["a"])
+			}
+		})
+	}
+}
+
+func TestAgentToolRuleListSeedSizeParity(t *testing.T) {
+	for _, tc := range []struct {
+		name, middlePadding, lastKey, lastPadding string
+		eventPadding                              int
+		wantLast                                  bool
+	}{
+		{name: "properties", middlePadding: strings.Repeat("x", 31_000), lastKey: "last"},
+		{name: "escaped", middlePadding: strings.Repeat("<", 6_000), lastKey: "last"},
+		{name: "message", middlePadding: strings.Repeat("<", 5_000), lastKey: "output_text", lastPadding: strings.Repeat("x", 1_500), eventPadding: 1_500},
+		{name: "fits", lastKey: "last", wantLast: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := map[string]any{"label": "first"}
+			middle := map[string]any{"padding": tc.middlePadding}
+			last := map[string]any{"label": "last", "padding": tc.lastPadding}
+			event := "looked_up" + strings.Repeat("x", tc.eventPadding)
+			rule := ToolEventRule{Event: event, Properties: func(map[string]any, any) map[string]any {
+				return map[string]any{"first": first, tc.lastKey: last}
+			}}
+			recorder := setupAI(t, WithCaptureContent(true), WithEventRules(EventRules{Tools: map[string]ToolEventRule{"lookup": rule}}))
+			_, interaction := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+			result := []any{ruleSeedBuffer(), first, middle, last}
+			report := captureResolved(result, func(any) {})
+			walker := &walk{memo: map[visit]any{}, layouts: report.layouts}
+			walker.seed(reflect.ValueOf(result), report.whole, 0)
+			report.memo = walker.memo
+			tool := recordedTool{id: "t", name: "lookup", err: Ptr(false), result: result, hasResult: true, resultContent: report, settled: true, calls: 1}
+			direct := tool
+			interaction.toolEvent(rule, direct, &direct)
+			interaction.End(EndOptions{})
+			check := func(t *testing.T) {
+				t.Helper()
+				props := recorder.props(t, event)
+				if _, kept := props["first"]; kept {
+					t.Error("marked first property was sent")
+				}
+				if got, kept := props[tc.lastKey]; kept != tc.wantLast {
+					t.Errorf("%s present = %t, want %t", tc.lastKey, kept, tc.wantLast)
+				} else if kept && mustJSON(got) != mustJSON(last) {
+					t.Errorf("last = %s, want %s", mustJSON(got), mustJSON(last))
+				}
+			}
+			check(t)
+			t.Run("restored", func(t *testing.T) {
+				recorder.reset()
+				_, paused := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+				sdk6945DuringDelivery(recorder, func() {
+					paused.mu.Lock()
+					paused.tools = append(paused.tools, &tool)
+					paused.mu.Unlock()
+				})
+				snapshot, ok := paused.Pause(PauseOptions{})
+				if !ok || len(snapshot.PendingTools) != 1 {
+					t.Fatal("did not snapshot the pending tool")
+				}
+				stored := sdk6945Stored(t, snapshot, nil)
+				_, restored := StartInteraction(context.Background(), InteractionOptions{Resume: &stored})
+				restored.End(EndOptions{})
+				check(t)
+			})
+		})
+	}
+}
+
+func TestObservedMCPRuleListSeedSizeParity(t *testing.T) {
+	for _, spans := range []bool{false, true} {
+		t.Run(fmt.Sprintf("spans=%t", spans), func(t *testing.T) {
+			for _, tc := range []struct {
+				name, middlePadding, lastKey, lastPadding string
+				wantLast                                  bool
+			}{
+				{name: "properties", middlePadding: strings.Repeat("x", 31_000), lastKey: "last"},
+				{name: "escaped", middlePadding: strings.Repeat("<", 6_000), lastKey: "last"},
+				{name: "message", middlePadding: strings.Repeat("<", 5_000), lastKey: "output_text", lastPadding: strings.Repeat("x", 1_500)},
+				{name: "fits", lastKey: "last", wantLast: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					setupAI(t, WithEmitSpans(spans))
+					first := map[string]any{"label": "first"}
+					middle := map[string]any{"padding": tc.middlePadding}
+					last := map[string]any{"label": "last", "internal": "handler-only", "padding": tc.lastPadding}
+					deliveredLast := maps.Clone(last)
+					delete(deliveredLast, "internal")
+					result := &mcp.CallToolResult{StructuredContent: []any{ruleSeedBuffer(), first, middle, last}}
+					delivered := []any{ruleSeedBuffer(), first, middle, deliveredLast}
+					event := "looked_up"
+					if tc.name == "message" {
+						event += strings.Repeat("x", 1_500)
+					}
+					rule := ToolEventRule{Event: event, Properties: func(map[string]any, any) map[string]any {
+						return map[string]any{"first": first, tc.lastKey: last}
+					}}
+					props := recordObservedRuleSeed(t, result, rule, delivered)
+					if _, kept := props["first"]; kept {
+						t.Error("marked first property was sent")
+					}
+					if got, kept := props[tc.lastKey]; kept != tc.wantLast {
+						t.Errorf("%s present = %t, want %t", tc.lastKey, kept, tc.wantLast)
+					} else if kept && mustJSON(got) != mustJSON(last) {
+						t.Errorf("last = %s, want the handler's value %s", mustJSON(got), mustJSON(last))
+					}
+				})
 			}
 		})
 	}
@@ -220,16 +328,19 @@ func TestFunctionListSeedPositions(t *testing.T) {
 			source := []any{func() {}, maps.Clone(private), maps.Clone(public), maps.Clone(private)}
 			walker := &walk{memo: map[visit]any{}, layouts: report.layouts}
 			walker.seed(reflect.ValueOf(source), report.whole, 0)
-			wantSize, want := 4, `{"selected":{"label":"PUBLIC"}}`
+			wantSize := 4
 			if !spans {
-				wantSize, want = 3, `{}`
+				wantSize = 3
 			}
 			if got := len(walker.memo); got != wantSize {
 				t.Errorf("seed memo size = %d, want %d", got, wantSize)
 			}
-			props := captureProperties(map[string]any{"selected": source[2]}, captureSeed{memo: walker.memo, layouts: report.layouts})
-			if got := mustJSON(props); got != want {
-				t.Errorf("properties = %s, want %s", got, want)
+			props, omitted := capturePropertiesWithOmissions(map[string]any{"selected": source[2]}, captureSeed{memo: walker.memo, layouts: report.layouts})
+			if omitted["selected"] == spans {
+				t.Errorf("selected marked = %t, want %t", omitted["selected"], !spans)
+			}
+			if spans && mustJSON(props["selected"]) != `{"label":"PUBLIC"}` {
+				t.Errorf("selected = %v, want PUBLIC", props["selected"])
 			}
 		})
 	}

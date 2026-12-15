@@ -275,7 +275,7 @@ func TestEachFieldHasItsOwnBudget(t *testing.T) {
 	if len(attrs["a"].([]any))+len(attrs["b"].([]any)) != 2*part {
 		t.Fatal("span attributes share a budget")
 	}
-	props := captureProperties(map[string]any{"a": big, "b": big})
+	props, _ := capturePropertiesWithOmissions(map[string]any{"a": big, "b": big})
 	if n := nodeCount(props); n != maxWalkNodes {
 		t.Fatalf("custom properties kept %d values", n)
 	}
@@ -347,11 +347,12 @@ func TestCustomPropertiesCountEntriesTheCaptureLeavesOut(t *testing.T) {
 	for i := range maxWalkNodes - 1 {
 		props[fmt.Sprintf("a%06d", i)] = func() {}
 	}
-	if _, kept := captureProperties(props)["z"]; kept {
+	captured, _ := capturePropertiesWithOmissions(props)
+	if _, kept := captured["z"]; kept {
 		t.Fatal("a scalar survived after functions spent the whole budget")
 	}
 	exact := map[string]any{"v": filler(maxWalkNodes - 2)} // the map, its key and 99,998 strings
-	if got := captureProperties(exact); len(got["v"].([]any)) != maxWalkNodes-2 {
+	if got, _ := capturePropertiesWithOmissions(exact); len(got["v"].([]any)) != maxWalkNodes-2 {
 		t.Fatalf("kept %d", len(got["v"].([]any)))
 	}
 }
@@ -684,8 +685,9 @@ func TestNonContentFieldsMatchMain(t *testing.T) {
 						t.Errorf("content-only leaf encodes=%d", budgetByteCalls)
 					}
 					props := map[string]any{"p": c.value, "s": "x"}
-					if got, want := captureProperties(props), mainProperties(props); !same(got, want) {
-						t.Errorf("properties=%v, main %v", got, want)
+					captured, _ := capturePropertiesWithOmissions(props)
+					if want := mainProperties(props); !same(captured, want) {
+						t.Errorf("properties=%v, main %v", captured, want)
 					}
 					if got, want := captureAttributes(props), mainProperties(props); !same(got, want) {
 						t.Errorf("attributes=%v, main %v", got, want)
@@ -809,7 +811,7 @@ func TestSeededStructKeepsFieldOrder(t *testing.T) {
 	for _, spans := range []bool{false, true} {
 		setupAI(t, WithEmitSpans(spans))
 		for name, report := range map[string]captureReport{"value": captureValue(result), "fields": captureValueFields(map[string]any{"result": result})} {
-			got := captureProperties(map[string]any{"r": result}, captureSeed{memo: report.memo, layouts: report.layouts})
+			got, _ := capturePropertiesWithOmissions(map[string]any{"r": result}, captureSeed{memo: report.memo, layouts: report.layouts})
 			r, _ := got["r"].(map[string]any)
 			if _, kept := r["Alpha"]; kept || r == nil {
 				t.Errorf("spans=%t %s: kept Alpha", spans, name)
@@ -1039,7 +1041,7 @@ func TestSpanAttributesStopAtTheirBudget(t *testing.T) {
 // A plain property is copied as it is, as before: a NaN still reaches the unencodable report.
 func TestPlainPropertiesAreNotResolved(t *testing.T) {
 	setupAI(t, WithEmitSpans(false))
-	got := captureProperties(map[string]any{"n": math.NaN(), "typed": []any{1}})
+	got, _ := capturePropertiesWithOmissions(map[string]any{"n": math.NaN(), "typed": []any{1}})
 	if n, ok := got["n"].(float64); !ok || !math.IsNaN(n) {
 		t.Fatalf("n=%v", got["n"])
 	}
@@ -1066,7 +1068,8 @@ func TestCopiesCountLeftOutValues(t *testing.T) {
 		for n := range funcs {
 			funcs[n] = func() {}
 		}
-		if _, kept := captureProperties(map[string]any{"a": map[string]any{"f": funcs}, "b": "plain"})["b"]; kept && !spans {
+		props, _ := capturePropertiesWithOmissions(map[string]any{"a": map[string]any{"f": funcs}, "b": "plain"})
+		if _, kept := props["b"]; kept && !spans {
 			// In legacy mode functions in a list are left out; with spans they are null placeholders.
 			t.Errorf("spans=%t: a plain property kept after left-out values spent the budget", spans)
 		}
@@ -1112,7 +1115,7 @@ func TestSeededValuesCountWhatTheirReportLeftOut(t *testing.T) {
 		setupAI(t, WithEmitSpans(spans))
 		for name, v := range map[string]any{"cycles": self, "bytes": bytesList, "byte entries": bytesMap} {
 			report := captureValueFields(map[string]any{"args": map[string]any{"a": v}, "result": nil})
-			got := captureProperties(map[string]any{"a": v, "z": "SENTINEL"}, captureSeed{memo: report.memo, layouts: report.layouts})
+			got, _ := capturePropertiesWithOmissions(map[string]any{"a": v, "z": "SENTINEL"}, captureSeed{memo: report.memo, layouts: report.layouts})
 			if _, kept := got["z"]; kept {
 				t.Errorf("spans=%t %s: z kept after the seeded value's left-out values", spans, name)
 			}
@@ -1133,7 +1136,7 @@ func TestSDKObjectsAreNeverSeeds(t *testing.T) {
 	props := map[string]any{"z": []any{"fresh"}}
 	key, _ := serializerIdentity(reflect.ValueOf(props))
 	stale := captureSeed{memo: map[visit]any{key: map[string]any{"stale": "CONTENT"}}}
-	if got := captureProperties(props, stale); !reflect.DeepEqual(got, map[string]any{"z": []any{"fresh"}}) {
+	if got, _ := capturePropertiesWithOmissions(props, stale); !reflect.DeepEqual(got, map[string]any{"z": []any{"fresh"}}) {
 		t.Fatalf("properties=%v", got)
 	}
 }
@@ -1227,7 +1230,7 @@ func TestSeededCopyKeepsKeysItAdded(t *testing.T) {
 	setupAI(t, WithEmitSpans(true))
 	part := map[string]any{"type": "uri", "uri": "data:image/png;base64,AAAA", "skip": func() {}}
 	report := captureValueFields(map[string]any{"args": map[string]any{"p": part}, "result": nil})
-	got := captureProperties(map[string]any{"p": part}, captureSeed{memo: report.memo, layouts: report.layouts})
+	got, _ := capturePropertiesWithOmissions(map[string]any{"p": part}, captureSeed{memo: report.memo, layouts: report.layouts})
 	want := map[string]any{"type": "blob", "mime_type": "image/png"}
 	if !reflect.DeepEqual(got["p"], want) {
 		t.Fatalf("p=%v", got["p"])
@@ -1623,15 +1626,17 @@ func TestSeededByteItemsMatchMain(t *testing.T) {
 					in.RecordToolCalls(ToolCall{ID: "t", Name: "t", Result: c.value, Error: Ptr(false)})
 					in.End(EndOptions{})
 					mcp := captureResolved(c.value, func(any) {})
+					props, _ := capturePropertiesWithOmissions(map[string]any{"p": c.value})
+					seeded, _ := capturePropertiesWithOmissions(map[string]any{"p": c.value}, captureSeed{original: c.value, captured: mcp.whole, memo: mcp.memo, layouts: mcp.layouts})
 					want := mustJSON(c.want)
 					for site, got := range map[string]any{
 						"rule property": r.props(t, "bytes_reused")["reused"],
 						"tool result":   captureValueFields(map[string]any{"args": map[string]any{}, "result": c.value}).value.(map[string]any)["result"],
 						"value":         captureValue(c.value).value,
 						"content":       captureContent(c.value),
-						"property":      captureProperties(map[string]any{"p": c.value})["p"],
+						"property":      props["p"],
 						"MCP whole":     mcp.whole,
-						"MCP seed":      captureProperties(map[string]any{"p": c.value}, captureSeed{original: c.value, captured: mcp.whole, memo: mcp.memo, layouts: mcp.layouts})["p"],
+						"MCP seed":      seeded["p"],
 					} {
 						if got := mustJSON(got); got != want {
 							t.Errorf("%s=%s, main %s", site, got, want)

@@ -1381,11 +1381,12 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, captured .
 			delete(p, key)
 		}
 	}
-	p = captureProperties(p, seeds...)
+	p, omitted := capturePropertiesWithOmissions(p, seeds...)
 	maps.Copy(p, sdk)
 	custom := slices.Collect(maps.Keys(p))
 	for k, v := range rc.base {
 		p[k] = v
+		delete(omitted, k)
 	}
 	p["tool_name"] = rc.toolName
 	p["tool_status"] = status
@@ -1396,7 +1397,7 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, captured .
 	if at.IsZero() {
 		at = time.Now()
 	}
-	rc.send(event, fitted, func() { emitRatesAt(client, event, identity, fitted, rates, at) })
+	rc.send(event, fitted, func() { emitRatesAt(client, event, identity, fitted, omitted, rates, at) })
 }
 
 // inputKey scopes a pending elicitation to its caller and session or interaction, so another
