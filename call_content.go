@@ -1408,6 +1408,9 @@ func (w *walk) seed(rv reflect.Value, captured any, depth int) {
 			if lay := w.layouts[reflect.ValueOf(list).UnsafePointer()]; lay != nil {
 				skips = lay.skips
 			}
+			if len(list)+len(skips) != rv.Len() {
+				return // not a copy of this list item for item, such as one middleware rebuilt
+			}
 			for n, at := 0, 0; n < rv.Len() && at < len(list); n++ {
 				if len(skips) > 0 && skips[0] == at {
 					skips = skips[1:]

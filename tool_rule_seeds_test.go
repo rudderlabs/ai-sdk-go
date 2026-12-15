@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"testing"
+	"unsafe"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -88,5 +90,19 @@ func TestMCPRulePropertySeeds(t *testing.T) {
 				t.Fatalf("properties=%v calls=%d", p, public.calls)
 			}
 		})
+	}
+}
+
+// A copy whose items and skips do not add up to the original's seeds none of its items: middleware
+// that put an item the copy dropped ahead of them would otherwise shift every later one.
+func TestSeedSkipsMisalignedList(t *testing.T) {
+	s1, s2 := &seedItem{label: "s1"}, &seedItem{label: "s2"}
+	copied := []any{"S1-OUT", "S2-OUT"}
+	w := &walk{memo: map[visit]any{}, layouts: map[unsafe.Pointer]*layout{reflect.ValueOf(copied).UnsafePointer(): {skips: []int{0}}}}
+	w.seed(reflect.ValueOf([]any{s1, s2}), copied, 0)
+	for key, value := range w.memo {
+		if key.typ == reflect.TypeOf(s1) {
+			t.Fatalf("seeded %v with %v", key, value)
+		}
 	}
 }
