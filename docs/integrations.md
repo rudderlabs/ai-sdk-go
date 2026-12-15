@@ -213,8 +213,9 @@ With `WithEmitSpans(true)`, Google GenAI retries and connection-error retries al
 invocation span. Failed attempts settle after a bounded retry grace even if their context never
 ends: 10 seconds for Google GenAI, which covers the gaps of its default retries, and one second
 for other clients. A retry arriving later, such as one under longer Google GenAI retry options,
-can start another span. `Flush`, `Shutdown` and the OpenTelemetry exporter's flush wait at most one second for a held
-Google GenAI attempt's retry, as for other clients, then record it as a failed call.
+can start another span. `Flush`, `Shutdown` and the OpenTelemetry exporter's flush wait at most
+one second for a held Google GenAI attempt's retry, as for other clients, then record it as a
+failed call.
 
 A failed attempt counts as retried when the client sends it again or closes its response unread, which is how both clients behave. With spans disabled, a connection error (no response) outside an interaction is recorded per attempt. A retried failed response that a middleware added before `WithTracking` (outside it) reads is also recorded per attempt.
 

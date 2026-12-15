@@ -244,7 +244,8 @@ without changing product-event behavior. Normal completion records request, resp
 - Framework integrations and skipped cases: [Go platform limits](integrations.md#go-platform-limits). Bound-stream completion APIs also have no Go wrapper.
 - Retry grouping and interception constraints: [Retries](integrations.md#retries).
   With spans enabled, every failed attempt has a retry grace (10 seconds for Google GenAI, one
-  second for other clients), even without cancellation. This settles calls with retries disabled or exhausted. Ending an interaction
+  second for other clients), even without cancellation. This settles calls with retries disabled
+  or exhausted. Ending an interaction
   during that grace, or a later retry, can split spans. HTTP middleware measures individual
   requests and response consumption.
 - Shared fixture substitutions and skips: [Compatibility](integrations.md#compatibility).

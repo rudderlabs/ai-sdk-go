@@ -95,7 +95,7 @@ type Spec struct {
 	// RetryScope is a stable, comparable owner when a Spec is built per transport entry.
 	RetryScope any
 	// RetryGrace replaces the one-second wait for a held attempt's retry, for an SDK that may wait
-	// longer between attempts. A flush records such attempts at once instead of waiting it out.
+	// longer between attempts. A flush cuts it back to the one-second grace.
 	RetryGrace  time.Duration
 	Details     rudderstackai.CallDetails
 	Provider    string
