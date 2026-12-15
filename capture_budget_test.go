@@ -1090,9 +1090,8 @@ func TestCopiesCountLeftOutValues(t *testing.T) {
 	}
 }
 
-// A rule property reusing a tool value counts what the tool report's resolution and copy left
-// out, as a fresh capture of the value does.
-func TestSeededValuesCountWhatTheirReportLeftOut(t *testing.T) {
+// A rule counts skipped list items, but discards excluded map keys before charging their values.
+func TestSeededValuesCountSkippedListItemsNotDroppedMapKeys(t *testing.T) {
 	smallBudget(t)
 	self := make([]any, maxWalkNodes)
 	for n := range self {
@@ -1113,8 +1112,8 @@ func TestSeededValuesCountWhatTheirReportLeftOut(t *testing.T) {
 		for name, v := range map[string]any{"cycles": self, "bytes": bytesList, "byte entries": bytesMap} {
 			report := captureValueFields(map[string]any{"args": map[string]any{"a": v}, "result": nil})
 			got := captureProperties(map[string]any{"a": v, "z": "SENTINEL"}, captureSeed{memo: report.memo, layouts: report.layouts})
-			if _, kept := got["z"]; kept {
-				t.Errorf("spans=%t %s: z kept after the seeded value's left-out values", spans, name)
+			if _, kept := got["z"]; kept != (name == "byte entries") {
+				t.Errorf("spans=%t %s: z kept=%t", spans, name, kept)
 			}
 		}
 	}

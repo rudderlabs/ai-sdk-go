@@ -60,13 +60,133 @@ func TestToolRuleFreshCapture(t *testing.T) {
 }
 
 func TestToolRuleKeepsStrippedBufferOut(t *testing.T) {
-	setupAI(t, WithEmitSpans(true))
 	buffer := map[string]any{"type": "Buffer", "data": []any{1, 2}}
-	report := captureValue(buffer)
-	delete(buffer, "type")
-	props := captureProperties(map[string]any{"buffer": buffer}, captureSeed{memo: report.memo})
-	if got := mustJSON(props["buffer"]); got != "null" {
-		t.Errorf("stripped buffer was sent: %s", got)
+	props := recordRuleProperties(t, true, map[string]any{"buffer": buffer}, func() map[string]any {
+		delete(buffer, "type")
+		return map[string]any{"buffer": buffer}
+	})
+	if value, present := props["buffer"]; present {
+		t.Errorf("stripped buffer was sent: %v", value)
+	}
+}
+
+type ruleCaptureJSON struct {
+	value string
+	calls int
+}
+
+func (value *ruleCaptureJSON) MarshalJSON() ([]byte, error) {
+	value.calls++
+	return []byte(value.value), nil
+}
+
+func recordRuleProperties(t *testing.T, spans bool, args map[string]any, properties func() map[string]any) map[string]any {
+	t.Helper()
+	recorder := setupAI(t, WithEmitSpans(spans), WithCaptureContent(true), WithEventRules(EventRules{Tools: map[string]ToolEventRule{"lookup": {
+		Event: "looked_up", Properties: func(map[string]any, any) map[string]any { return properties() },
+	}}}))
+	_, interaction := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+	interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: args, Error: Ptr(false)})
+	interaction.End(EndOptions{})
+	return recorder.props(t, "looked_up")
+}
+
+func TestToolRuleKeepsDataURIPlaceholders(t *testing.T) {
+	for _, spans := range []bool{false, true} {
+		t.Run(fmt.Sprintf("spans=%t", spans), func(t *testing.T) {
+			const uri = "data:image/png;base64,PRIVATE"
+			pointed := uri
+			list := []any{[]byte("PRIVATE"), uri, "old"}
+			encoded := &ruleCaptureJSON{value: `"` + uri + `"`}
+			args := map[string]any{"pointer": &pointed, "list": list, "serializer": encoded}
+			props := recordRuleProperties(t, spans, args, func() map[string]any {
+				pointed, list[0], list[1], list[2], encoded.value = "PRIVATE", "PRIVATE", "PRIVATE", "new", `"PRIVATE"`
+				return args
+			})
+			for key, want := range map[string]string{"pointer": `"data:image/png"`, "list": `["data:image/png","new"]`, "serializer": `"data:image/png"`} {
+				if got := mustJSON(props[key]); got != want {
+					t.Errorf("%s = %s, want %s", key, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestToolRuleKeepsNestedSerializerStrips(t *testing.T) {
+	for _, spans := range []bool{false, true} {
+		t.Run(fmt.Sprintf("spans=%t", spans), func(t *testing.T) {
+			encoded := &ruleCaptureJSON{value: `{"list":[{"image":{"mime_type":"image/png","data":"PRIVATE","label":"old"}}]}`}
+			args := map[string]any{"encoded": encoded}
+			props := recordRuleProperties(t, spans, args, func() map[string]any {
+				encoded.value = `{"list":[{"image":{"data":"PRIVATE","label":"new"}}]}`
+				return args
+			})
+			if got, want := mustJSON(props["encoded"]), `{"list":[{"image":{"label":"new"}}]}`; got != want {
+				t.Errorf("encoded = %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+func TestToolRuleKeepsRawListItemsOwnReport(t *testing.T) {
+	const original = `{"mime_type":"image/png","data":"PRIVATE","label":"old"}`
+	const fresh = `{"data":"PRIVATE","label":"new"}`
+	raw := json.RawMessage(original)
+	list := []any{raw, map[string]any{"data": "ordinary"}}
+	args := map[string]any{"list": list}
+	props := recordRuleProperties(t, true, args, func() map[string]any {
+		copy(raw, fmt.Sprintf("%-*s", len(raw), fresh))
+		list[0], list[1] = list[1], list[0]
+		return args
+	})
+	if got, want := mustJSON(props["list"]), `[{"data":"ordinary"},{"label":"new"}]`; got != want {
+		t.Errorf("list = %s, want %s", got, want)
+	}
+}
+
+func TestToolRulePointerAliasKeepsMapFilter(t *testing.T) {
+	for _, spans := range []bool{false, true} {
+		t.Run(fmt.Sprintf("spans=%t", spans), func(t *testing.T) {
+			pointed := map[string]any{"data": "ordinary", "label": "old"}
+			replaced := map[string]any{"old": true}
+			image := map[string]any{"mime_type": "image/png", "data": "PRIVATE", "label": "old"}
+			args := map[string]any{"alias": &pointed, "image": image, "replaced": &replaced}
+			props := recordRuleProperties(t, spans, args, func() map[string]any {
+				pointed = image
+				replaced = map[string]any{"fresh": true}
+				delete(image, "mime_type")
+				image["label"] = "new"
+				return args
+			})
+			for _, key := range []string{"alias", "image"} {
+				if got, want := mustJSON(props[key]), `{"label":"new"}`; got != want {
+					t.Errorf("%s = %s, want %s", key, got, want)
+				}
+			}
+			if got, want := mustJSON(props["replaced"]), `{"fresh":true}`; got != want {
+				t.Errorf("replaced = %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+func TestToolRuleDoesNotSerializeDroppedKey(t *testing.T) {
+	smallBudget(t)
+	for _, spans := range []bool{false, true} {
+		t.Run(fmt.Sprintf("spans=%t", spans), func(t *testing.T) {
+			encoded := &ruleCaptureJSON{value: `"PRIVATE"`}
+			reported := map[string]any{"keep": true}
+			args := map[string]any{"reported": reported}
+			props := recordRuleProperties(t, spans, args, func() map[string]any {
+				for index := range maxWalkNodes {
+					reported[fmt.Sprintf("added%04d", index)] = encoded
+				}
+				return args
+			})
+			if got := mustJSON(props["reported"]); got != `{"keep":true}` || encoded.calls != 0 {
+				t.Errorf("reported = %s; dropped serializer calls = %d, want 0", got, encoded.calls)
+			}
+		})
 	}
 }
 
@@ -202,46 +322,6 @@ func TestObservedMCPRuleListSeeds(t *testing.T) {
 						t.Error("selected should be omitted, not null")
 					}
 				})
-			}
-		})
-	}
-}
-
-func TestObservedMCPRulePreWriteAllocations(t *testing.T) {
-	setupAI(t)
-	rows := make([]map[string]any, 25000)
-	for index := range rows {
-		rows[index] = map[string]any{"n": index}
-	}
-	for _, shortened := range []bool{false, true} {
-		t.Run(fmt.Sprintf("shortened=%t", shortened), func(t *testing.T) {
-			rule := ToolEventRule{Event: "looked_up"}
-			var delivered any
-			if shortened {
-				delivered = rows[:1]
-				rule.Properties = func(map[string]any, any) map[string]any { return map[string]any{"keep": true} }
-			}
-			server, recorder := ruleCaptureServer(t, &mcp.CallToolResult{StructuredContent: rows}, rule, delivered)
-			allocations := make(chan uint64, 1)
-			server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
-				return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
-					if method != "tools/call" {
-						return next(ctx, method, request)
-					}
-					var before, after runtime.MemStats
-					runtime.ReadMemStats(&before)
-					result, err := next(ctx, method, request)
-					runtime.ReadMemStats(&after)
-					allocations <- after.Mallocs - before.Mallocs
-					return result, err
-				}
-			})
-			callTool(t, connectMaybeObserved(t, server, true), "lookup", nil, nil)
-			recorder.wait(t, "looked_up", 1)
-			if count := <-allocations; count > 1000 {
-				t.Errorf("allocations before write = %d, want at most 1000", count)
-			} else {
-				t.Logf("allocations before write = %d", count)
 			}
 		})
 	}

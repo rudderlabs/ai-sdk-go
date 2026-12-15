@@ -1074,7 +1074,7 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 			size = resultContent.size
 			source := o.Result
 			memo := resultContent.memo
-			ruleSeed = captureSeed{memo: memo, layouts: resultContent.layouts}
+			ruleSeed = resultContent.seed()
 			if original != nil {
 				source = original
 				memo = make(map[visit]any)

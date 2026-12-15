@@ -2236,11 +2236,11 @@ func (i *Interaction) recordToolCalls(fromSpan, outputFailure bool, calls ...Too
 			if tool.args == nil {
 				tool.args = call.Args
 				m, _ := captured[n].value.(map[string]any)
-				tool.argsContent = captureReport{value: m["args"], size: captured[n].sizes["args"], memo: captured[n].memo, layouts: captured[n].layouts}
+				tool.argsContent = captureReport{value: m["args"], size: captured[n].sizes["args"], memo: captured[n].memo, guides: captured[n].guides, layouts: captured[n].layouts}
 			}
 			if call.Result != nil && !tool.hasResult {
 				m, _ := captured[n].value.(map[string]any)
-				tool.resultContent = captureReport{value: m["result"], size: captured[n].sizes["result"], memo: captured[n].memo, layouts: captured[n].layouts}
+				tool.resultContent = captureReport{value: m["result"], size: captured[n].sizes["result"], memo: captured[n].memo, guides: captured[n].guides, layouts: captured[n].layouts}
 			}
 			mergeToolResult(tool, ToolResult{Error: call.Error, ErrorType: call.ErrorType, Duration: call.Duration, Result: call.Result}, call.Result != nil, outputFailure)
 			if tool.fired || tool.ruleOutcome != nil {
@@ -2423,6 +2423,8 @@ func allowToolEventProperty(key string, capture capture.Resolved) bool {
 func (t *recordedTool) releaseRuleInputs() {
 	t.args, t.result = nil, nil
 	t.argsContent.memo, t.resultContent.memo = nil, nil
+	t.argsContent.guides, t.resultContent.guides = nil, nil
+	t.argsContent.layouts, t.resultContent.layouts = nil, nil
 }
 
 // fireToolEvents sends the declared tool event of each settled call (any call when final), once.
@@ -2518,7 +2520,7 @@ func evaluateToolRule(rule ToolEventRule, t recordedTool, capture capture.Resolv
 			}
 		}
 	}
-	properties := captureProperties(custom, captureSeed{memo: t.argsContent.memo}, captureSeed{memo: t.resultContent.memo})
+	properties := captureProperties(custom, t.argsContent.seed(), t.resultContent.seed())
 	resultSize := -1
 	if t.hasResult {
 		resultSize = t.resultContent.size
