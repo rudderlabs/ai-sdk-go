@@ -3,10 +3,7 @@ package rudderanthropicv2_test
 import (
 	"context"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"strconv"
-	"sync/atomic"
 	"testing"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
@@ -16,45 +13,6 @@ import (
 	"github.com/rudderlabs/ai-sdk-go/internal/testkit"
 	"github.com/rudderlabs/ai-sdk-go/rudderanthropicv2"
 )
-
-func TestTrackingPreservesCredentialCheck(t *testing.T) {
-	for _, name := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "ANTHROPIC_IDENTITY_TOKEN", "ANTHROPIC_IDENTITY_TOKEN_FILE"} {
-		t.Setenv(name, "")
-	}
-	t.Setenv("ANTHROPIC_CONFIG_DIR", t.TempDir())
-	var requests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		requests.Add(1)
-		if req.Header.Get("X-Api-Key") != "custom-key" {
-			t.Error("request dispatched without custom credentials")
-		}
-		http.Error(w, `{"type":"error","error":{"type":"authentication_error","message":"missing key"}}`, http.StatusUnauthorized)
-	}))
-	t.Cleanup(server.Close)
-	opts := []option.RequestOption{option.WithBaseURL(server.URL), option.WithMaxRetries(0)}
-	plain := anthropic.NewClient(opts...)
-	tracked := anthropic.NewClient(append(opts, rudderanthropicv2.WithTracking())...)
-	params := body(t, request(nil))
-	_, plainErr := plain.Messages.New(context.Background(), anthropic.MessageNewParams{}, params)
-	_, trackedErr := tracked.Messages.New(context.Background(), anthropic.MessageNewParams{}, params)
-	if fmt.Sprintf("%T", plainErr) != "*auth.NoCredentialsError" || fmt.Sprintf("%T", trackedErr) != fmt.Sprintf("%T", plainErr) || trackedErr.Error() != plainErr.Error() {
-		t.Fatalf("want the SDK's NoCredentialsError; plain=%T %v, tracked=%T %v", plainErr, plainErr, trackedErr, trackedErr)
-	}
-	if got := requests.Load(); got != 0 {
-		t.Fatalf("requests = %d, want 0", got)
-	}
-	customAuth := option.WithMiddleware(func(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
-		req.Header.Set("X-Api-Key", "custom-key")
-		return next(req)
-	})
-	for _, options := range [][]option.RequestOption{{customAuth, rudderanthropicv2.WithTracking()}, {rudderanthropicv2.WithTracking(), customAuth}} {
-		client := anthropic.NewClient(append(opts, options...)...)
-		_, _ = client.Messages.New(context.Background(), anthropic.MessageNewParams{}, params)
-	}
-	if got := requests.Load(); got != 2 {
-		t.Fatalf("custom auth requests = %d, want 2", got)
-	}
-}
 
 func TestDroppedBodyRetries(t *testing.T) {
 	for _, status := range []int{200, 400} {

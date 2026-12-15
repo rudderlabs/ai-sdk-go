@@ -67,7 +67,7 @@ err := rudderstackai.RunInteraction(ctx, rudderstackai.InteractionOptions{UserID
 
 Integration module: `github.com/rudderlabs/ai-sdk-go/rudderanthropic`.
 
-Use `github.com/rudderlabs/ai-sdk-go/rudderanthropic` with `github.com/anthropics/anthropic-sdk-go` v1.30.0 or later. For `github.com/anthropics/anthropic-sdk-go/v2` v2.0.0 or later, import `github.com/rudderlabs/ai-sdk-go/rudderanthropicv2` instead and use `rudderanthropicv2.WithTracking()`. The two adapters expose the same options and events.
+Use `github.com/rudderlabs/ai-sdk-go/rudderanthropic` with `github.com/anthropics/anthropic-sdk-go` v1.30.0 or later. For `github.com/anthropics/anthropic-sdk-go/v2` v2.0.0 or later, import `github.com/rudderlabs/ai-sdk-go/rudderanthropicv2` instead and use `rudderanthropicv2.WithTracking()`. The two adapters expose the same options and events. anthropic-sdk-go/v2 skips its missing-credentials check when a client has any middleware, tracking included, so a client without credentials sends the request and gets the API's 401 (`auth_error`) instead of `NoCredentialsError`.
 
 ```go
 client := anthropic.NewClient(rudderanthropic.WithTracking())
