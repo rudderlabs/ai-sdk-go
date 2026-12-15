@@ -162,9 +162,6 @@ func inlineFree(part map[string]any) map[string]any {
 		delete(part, "content")
 	case "uri":
 		uri, _ := part["uri"].(string)
-		if placeholder, ok := part["uri"].(dataURIPlaceholder); ok {
-			uri = string(placeholder)
-		}
 		if len(uri) >= 5 && strings.EqualFold(uri[:5], "data:") {
 			delete(part, "uri")
 			part["type"] = "blob"
@@ -267,7 +264,6 @@ type walk struct {
 	usedSerializer bool
 	incomplete     bool
 	memo           map[visit]any
-	ruleSeeds      []captureSeed
 
 	budget bool // the walk keeps at most maxWalkNodes values of each captured value
 	fields bool // the root map holds separate captured values, each with its own budget
@@ -299,12 +295,12 @@ type walk struct {
 	// app value is, so they are never memoised as seeds.
 	decoded int
 	// A copy counts the values its resolve left out once each, where it first reaches them.
-	countsLeftOut bool
-	leftOut       map[unsafe.Pointer]bool
-	layoutsOn     bool // resolve records layouts; a report's copy keeps them in copiedLayouts
-	reportCopy    bool
-	reportMaps    map[unsafe.Pointer]map[string]any
-	orders        map[unsafe.Pointer]*mapOrder // a copy orders each resolved map with a layout once
+	countsLeftOut      bool
+	leftOut            map[unsafe.Pointer]bool
+	ruleProperties     bool
+	ruleOmittedMapKeys int
+	layoutsOn          bool                         // resolve records layouts; a report's copy keeps them in copiedLayouts
+	orders             map[unsafe.Pointer]*mapOrder // a copy orders each resolved map with a layout once
 }
 
 // mapEntry is a map entry under its JSON name; a left-out one has no value.
@@ -329,14 +325,11 @@ type layout struct {
 	skips     []int
 	original  reflect.Value // unusual map keys: lazy encoding of the original map
 	orderOnly bool          // a struct's static field order: names it lacks were never values
-	inlineURI string        // a stripped URI part's original placeholder
 	index     map[string]int
 	rejected  bool                     // it held a value encoding/json rejects: the original encoding fails
 	refused   []string                 // the entries whose own value encoding/json rejects
 	written   map[string]reflect.Value // original entries resolution left out
 	items     []writtenItem            // original list items resolution left out
-
-	reportKeys map[string]any // keys retained by the budgeted report, if cut
 }
 
 type writtenItem struct {
@@ -392,7 +385,7 @@ func (w *walk) keepLayout(container any, lay *layout) {
 		w.copiedLayouts = map[unsafe.Pointer]*layout{}
 	}
 	if lay.original.IsValid() || len(lay.written) > 0 || len(lay.items) > 0 {
-		lay = &layout{names: lay.names, lead: lay.lead, skips: lay.skips, orderOnly: lay.orderOnly, index: lay.index, inlineURI: lay.inlineURI}
+		lay = &layout{names: lay.names, lead: lay.lead, skips: lay.skips, orderOnly: lay.orderOnly, index: lay.index}
 	}
 	w.copiedLayouts[reflect.ValueOf(container).UnsafePointer()] = lay
 }
@@ -498,37 +491,23 @@ func normalizeSpanValue(v any) (any, bool) {
 
 // strip returns the stripped value; keep is false when the value is bytes or cannot be sent.
 func (w *walk) strip(v any) (out any, keep bool) {
-	return w.stripReported(v, nil)
-}
-
-func (w *walk) stripReported(v, report any) (out any, keep bool) {
-	if placeholder, ok := report.(dataURIPlaceholder); ok {
-		return string(placeholder), true
-	}
 	switch x := v.(type) {
 	case string:
 		if m := dataURIPrefix.FindStringSubmatch(x); !w.resolve && m != nil {
-			placeholder := "data:" + m[1]
-			if w.reportCopy {
-				return dataURIPlaceholder(placeholder), true
-			}
-			return placeholder, true
+			return "data:" + m[1], true
 		}
 		return x, true
 	case nil, bool, int, int64, float64, json.Number:
 		return v, true
 	case []byte:
 		if w.resolve {
-			if w.budget {
-				return []byte(nil), true
-			}
 			w.visits += len(x)
 			return append([]byte(nil), x...), true
 		}
 		return nil, false
 	}
 	// Plain containers and typed values alike go through the reflective walk; it never panics.
-	return w.typed(reflect.ValueOf(v), report)
+	return w.typed(reflect.ValueOf(v))
 }
 
 // stripMap applies the media-object rules to an already generic map.
@@ -578,10 +557,10 @@ func customTarget(rv reflect.Value) (reflect.Value, bool) {
 type captureSeed struct {
 	original, captured any
 	memo               map[visit]any
-	guides             map[visit]any
-	delivered          map[visit]any
 	layouts            map[unsafe.Pointer]*layout // the layouts of the copies in memo
 }
+
+type omitRuleSeed struct{}
 
 type captureReport struct {
 	value   any
@@ -589,16 +568,8 @@ type captureReport struct {
 	size    int
 	sizes   map[string]int
 	memo    map[visit]any
-	guides  map[visit]any
 	layouts map[unsafe.Pointer]*layout // the layouts of the copies in memo and whole
 }
-
-func (report captureReport) seed() captureSeed {
-	return captureSeed{memo: report.memo, guides: report.guides, layouts: report.layouts}
-}
-
-type dataURIPlaceholder string
-type omitRuleSeed struct{}
 
 // The recursion guard contains only identities while app code is on the current stack. It
 // never caches an output or receiver, and concurrent goroutines never wait on one another.
@@ -613,6 +584,10 @@ func captureRunning() bool {
 	captureActive.Lock()
 	defer captureActive.Unlock()
 	return captureActive.passes[id] > 0
+}
+
+func captureValue(v any, seeds ...captureSeed) captureReport {
+	return captureResolved(v, nil, seeds...)
 }
 
 // enterCapture marks a capture pass on this goroutine, so an app serializer it runs is refused
@@ -649,18 +624,25 @@ func captureEncoded(v any) (b []byte, err error) {
 // of the root map a captured value of its own.
 func resolveCapture(v any, seeds []captureSeed, budget, fields bool) (any, *walk) {
 	w := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, resolve: true, serializers: true, memo: map[visit]any{},
-		budget: budget, fields: fields, layoutsOn: true, ruleSeeds: seeds}
+		budget: budget, fields: fields, layoutsOn: true, ruleProperties: seeds != nil}
 	for _, seed := range seeds {
-		if seed.original == nil && len(seed.delivered) == 0 {
-			continue
-		}
 		for p, lay := range seed.layouts {
 			if w.layouts == nil {
 				w.layouts = make(map[unsafe.Pointer]*layout, len(seed.layouts))
 			}
 			w.layouts[p] = lay
 		}
-		w.seed(reflect.ValueOf(seed.original), seed.captured, 0, false)
+		w.seed(reflect.ValueOf(seed.original), seed.captured, 0)
+		if len(seed.memo) > 0 {
+			w.usedSerializer = true
+		}
+		for key, value := range seed.memo {
+			if value == (omitRuleSeed{}) {
+				w.putSeed(key, value, true)
+			} else {
+				w.memo[key] = value
+			}
+		}
 	}
 	resolved, _ := w.strip(v)
 	return resolved, w
@@ -669,72 +651,6 @@ func resolveCapture(v any, seeds []captureSeed, budget, fields bool) (any, *walk
 // contentWalk is a budgeted copy of resolved captured content, the only form a report sends.
 func (w *walk) contentWalk() *walk {
 	return &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true, budget: true, layouts: w.layouts, countsLeftOut: true}
-}
-
-func (w *walk) ruleSeed(key visit) (value any, reuse, found bool) {
-	for _, seed := range slices.Backward(w.ruleSeeds) {
-		if value, ok := seed.delivered[key]; ok {
-			return value, true, true
-		}
-		if value, ok := seed.guides[key]; ok {
-			return value, value == (omitRuleSeed{}), true
-		}
-		if value, ok := seed.memo[key]; ok {
-			return value, value == (omitRuleSeed{}), true
-		}
-	}
-	return nil, false, false
-}
-
-func (w *walk) ruleLayout(ptr unsafe.Pointer) *layout {
-	for _, seed := range slices.Backward(w.ruleSeeds) {
-		if guide := seed.layouts[ptr]; guide != nil {
-			return guide
-		}
-	}
-	return nil
-}
-
-func ruleReportHasKey(report map[string]any, lay *layout, name string) bool {
-	if lay != nil && lay.reportKeys != nil {
-		if _, kept := lay.reportKeys[name]; !kept {
-			return false
-		}
-	}
-	_, kept := report[name]
-	return kept
-}
-
-// noteReportMap keeps the keys seen across a map's budgeted copies. A complete copy needs no filter.
-func (w *walk) noteReportMap(ptr unsafe.Pointer, value map[string]any, cut bool) {
-	previous, seen := w.reportMaps[ptr]
-	if !cut {
-		w.reportMaps[ptr] = nil
-	} else if !seen {
-		w.reportMaps[ptr] = maps.Clone(value)
-	} else if previous != nil {
-		blob := previous["type"] == "blob"
-		maps.Copy(previous, value)
-		if blob {
-			previous["type"] = "blob"
-		}
-	}
-}
-
-func (w *walk) memoValue(key visit) (value any, reuse, found bool) {
-	if value, seen := w.memo[key]; seen {
-		w.memoHits++
-		return value, true, true
-	}
-	return w.ruleSeed(key)
-}
-
-func (w *walk) keepRuleSeed(value any) bool {
-	if value == (omitRuleSeed{}) {
-		w.omitted = true
-		return false
-	}
-	return true
 }
 
 // entry copies one value of a holder map as stripping the holder would: false when it is left out.
@@ -778,6 +694,7 @@ func captureProperties(p map[string]any, seeds ...captureSeed) map[string]any {
 	} else {
 		c = (&walk{}).contentWalk()
 	}
+	c.ruleProperties = true
 	out := make(map[string]any, len(p))
 	for _, k := range slices.Sorted(maps.Keys(p)) {
 		if !c.take() {
@@ -793,6 +710,8 @@ func captureProperties(p map[string]any, seeds ...captureSeed) map[string]any {
 		if v, keep := c.strip(value); keep {
 			out[k] = v
 		}
+		c.nodes -= c.ruleOmittedMapKeys
+		c.ruleOmittedMapKeys = 0
 	}
 	return out
 }
@@ -850,16 +769,17 @@ func captureContent(v any) any {
 func captureFields(v map[string]any) map[string]any {
 	defer enterCapture()()
 	r, w := resolveCapture(v, nil, true, true)
-	return w.contentWalk().fieldsContent(r)
+	return w.fieldsContent(r)
 }
 
 func (w *walk) fieldsContent(resolved any) map[string]any {
 	m, _ := resolved.(map[string]any)
 	out := make(map[string]any, len(m))
+	c := w.contentWalk()
 	for k, value := range m {
-		w.newRoot()
-		w.depth = holderDepth
-		if v, keep := w.entry(value); keep {
+		c.newRoot()
+		c.depth = holderDepth
+		if v, keep := c.entry(value); keep {
 			out[k] = v
 		}
 	}
@@ -873,10 +793,16 @@ const holderDepth = 2
 // consume reads the resolved tree synchronously, for base wire-shaped callback inputs. The
 // report stores only the stripped snapshot; neither this tree nor its bytes survive the pass.
 func captureResolved(v any, consume func(any), seeds ...captureSeed) captureReport {
-	return captureResolvedWith(v, false, true, consume, seeds)
+	return captureResolvedWith(v, false, consume, seeds)
 }
 
-func captureResolvedWith(v any, fields, keepRuleGuide bool, consume func(any), seeds []captureSeed) captureReport {
+// captureValueFields is captureValue for a map whose values are separate captured values, such as
+// a tool call's arguments and result.
+func captureValueFields(v map[string]any) captureReport {
+	return captureResolvedWith(v, true, nil, nil)
+}
+
+func captureResolvedWith(v any, fields bool, consume func(any), seeds []captureSeed) captureReport {
 	defer enterCapture()()
 	// Whole, as on main: sizes, status and rule seeds read all of it. The walk is memoised, so
 	// linear in distinct containers; only the content copy below is budgeted.
@@ -917,59 +843,25 @@ func captureResolvedWith(v any, fields, keepRuleGuide bool, consume func(any), s
 		}
 	}
 	var out any
-	content := w.contentWalk()
-	if keepRuleGuide {
-		content.reportMaps = make(map[unsafe.Pointer]map[string]any)
-	}
 	if fields {
-		out = content.fieldsContent(resolved)
+		out = w.fieldsContent(resolved)
 	} else {
-		out, _ = content.strip(resolved)
-	}
-	if !keepRuleGuide {
-		return captureReport{value: out, size: size, sizes: sizes}
+		out, _ = w.contentWalk().strip(resolved)
 	}
 	// One pass copies each memoised container once per depth and reuses the copy where it appears,
 	// so the work is linear in distinct containers. The copies are whole: a later captured value
 	// that reuses one keeps its own budget.
 	shared := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true, layouts: w.layouts, layoutsOn: true,
-		reportCopy: true, reportMaps: content.reportMaps, copies: map[copyKey]copied{}}
+		copies: map[copyKey]copied{}}
 	memo := make(map[visit]any, len(w.memo))
-	var guides map[visit]any
 	for key, value := range w.memo {
-		stripped, keep := shared.strip(value)
-		if !keep || shared.isBytes(stripped) {
-			if guides == nil {
-				guides = map[visit]any{}
-			}
-			guides[key] = omitRuleSeed{}
-		}
-		memo[key] = stripped
-	}
-	if len(w.rawMemo) > 0 {
-		if guides == nil {
-			guides = map[visit]any{}
-		}
-		shallow := make(map[visit]copyKey)
-		for key := range w.rawMemo {
-			if previous, seen := shallow[key.visit]; !seen || key.depth < previous.depth {
-				shallow[key.visit] = key
-			}
-		}
-		for identity, key := range shallow {
-			raw := w.rawMemo[key]
-			stripped, keep := shared.strip(raw.out)
-			if !raw.keep || !keep || shared.isBytes(stripped) {
-				stripped = omitRuleSeed{}
-			}
-			guides[identity] = stripped
-		}
+		memo[key], _ = shared.strip(value)
 	}
 	var whole any
 	if consume != nil { // only an MCP result seeds rule properties from its whole copy
 		whole, _ = shared.strip(resolved)
 	}
-	return captureReport{value: out, whole: whole, size: size, sizes: sizes, memo: memo, guides: guides, layouts: shared.copiedLayouts}
+	return captureReport{value: out, whole: whole, size: size, sizes: sizes, memo: memo, layouts: shared.copiedLayouts}
 }
 
 // wholeSizes measures sizes as main did, by encoding, while the measured value's JSON holds at most
@@ -1462,6 +1354,12 @@ func captureSize(v any) int {
 	return -1
 }
 
+// Seeds pair base-retained rule inputs with their report snapshots. They are inspected only
+// during this pass, and are never added to retained capture state.
+func (w *walk) seed(rv reflect.Value, captured any, depth int) {
+	w.seedPair(rv, captured, depth, false)
+}
+
 func (w *walk) putSeed(key visit, captured any, omit bool) bool {
 	previous, seen := w.memo[key]
 	if !seen || previous == (omitRuleSeed{}) && !omit {
@@ -1473,7 +1371,7 @@ func (w *walk) putSeed(key visit, captured any, omit bool) bool {
 	return !seen
 }
 
-func (w *walk) seed(rv reflect.Value, captured any, depth int, omit bool) {
+func (w *walk) seedPair(rv reflect.Value, captured any, depth int, omit bool) {
 	if !rv.IsValid() || depth >= maxWalkDepth {
 		return
 	}
@@ -1486,7 +1384,7 @@ func (w *walk) seed(rv reflect.Value, captured any, depth int, omit bool) {
 	}
 	if rv.Kind() == reflect.Interface {
 		if !rv.IsNil() {
-			w.seed(rv.Elem(), captured, depth+1, omit)
+			w.seedPair(rv.Elem(), captured, depth+1, omit)
 		}
 		return
 	}
@@ -1496,7 +1394,6 @@ func (w *walk) seed(rv reflect.Value, captured any, depth int, omit bool) {
 			if rv.Kind() == reflect.Slice && rv.Len() == 0 {
 				return
 			}
-			// Keep main's traversal guard for IsZero without binding a rule value.
 			seed, skip = nil, false
 		}
 		if !w.putSeed(key, seed, skip) {
@@ -1506,7 +1403,7 @@ func (w *walk) seed(rv reflect.Value, captured any, depth int, omit bool) {
 	switch rv.Kind() {
 	case reflect.Pointer:
 		if !rv.IsNil() {
-			w.seed(rv.Elem(), captured, depth+1, omit)
+			w.seedPair(rv.Elem(), captured, depth+1, omit)
 		}
 	case reflect.Map:
 		if m, ok := captured.(map[string]any); ok {
@@ -1514,7 +1411,7 @@ func (w *walk) seed(rv reflect.Value, captured any, depth int, omit bool) {
 				// Only keys named without app code; a missing entry is never seeded as null.
 				if name, ok := jsonKeyName(it.Key()); ok {
 					if child, present := m[name]; present {
-						w.seed(it.Value(), child, depth+1, omit)
+						w.seedPair(it.Value(), child, depth+1, omit)
 					}
 				}
 			}
@@ -1523,7 +1420,7 @@ func (w *walk) seed(rv reflect.Value, captured any, depth int, omit bool) {
 		if m, ok := captured.(map[string]any); ok {
 			for _, f := range cachedJSONFields(rv.Type()) {
 				if fv, ok := jsonFieldValue(rv, f); ok {
-					w.seed(fv, m[f.name], depth+1, omit)
+					w.seedPair(fv, m[f.name], depth+1, omit)
 				}
 			}
 		}
@@ -1534,9 +1431,8 @@ func (w *walk) seed(rv reflect.Value, captured any, depth int, omit bool) {
 			if lay := w.layouts[reflect.ValueOf(list).UnsafePointer()]; lay != nil && len(lay.skips) > 0 {
 				firstSkipped = lay.skips[0]
 			}
-			// After the first skip, main's positions pair with their neighbors.
 			for index := range paired {
-				w.seed(rv.Index(index), list[index], depth+1, omit || index >= firstSkipped)
+				w.seedPair(rv.Index(index), list[index], depth+1, omit || index >= firstSkipped)
 			}
 		}
 	}
@@ -1555,13 +1451,6 @@ func serializerIdentity(rv reflect.Value) (visit, bool) {
 		return key, true
 	}
 	return visit{}, false
-}
-
-func captureIdentity(rv reflect.Value, rule bool) (visit, bool) {
-	if rule && !ruleValueHasIdentity(rv) {
-		return visit{}, false
-	}
-	return serializerIdentity(rv)
 }
 
 func ruleValueHasIdentity(rv reflect.Value) bool {
@@ -1618,13 +1507,19 @@ func serializerMemoIdentity(rv, target reflect.Value, rule bool) (visit, bool) {
 			return visit{}, false
 		}
 		elem := target.Elem()
-		key, stable := captureIdentity(elem, rule)
+		if rule && !ruleValueHasIdentity(elem) {
+			return visit{}, false
+		}
+		key, stable := serializerIdentity(elem)
 		if stable && textByStaticType(target) && elem.Type().Implements(marshalerType) {
 			key.n = -1
 		}
 		return key, stable
 	}
-	key, stable := captureIdentity(target, rule)
+	if rule && !ruleValueHasIdentity(target) {
+		return visit{}, false
+	}
+	key, stable := serializerIdentity(target)
 	if rv.Kind() != reflect.Pointer {
 		valueReceiver := rv.Type().Implements(marshalerType)
 		if !target.Type().Implements(marshalerType) {
@@ -1666,7 +1561,7 @@ func decodeSerializer(target reflect.Value) (decoded any, raw []byte) {
 	return decoded, raw
 }
 
-func (w *walk) custom(rv reflect.Value, report any) (any, bool) {
+func (w *walk) custom(rv reflect.Value) (any, bool) {
 	target, ok := customTarget(rv)
 	if !ok {
 		return nil, false
@@ -1675,19 +1570,14 @@ func (w *walk) custom(rv reflect.Value, report any) (any, bool) {
 	if target.Kind() == reflect.Pointer && target.IsNil() {
 		return nil, true
 	}
-	key, stable := serializerMemoIdentity(rv, target, w.ruleSeeds != nil)
+	key, stable := serializerMemoIdentity(rv, target, w.ruleProperties)
 	if stable {
-		if value, reuse, found := w.memoValue(key); found {
-			if reuse {
-				return value, true
-			}
-			if placeholder, ok := value.(dataURIPlaceholder); ok {
-				return string(placeholder), true
-			}
-			report = value
+		if value, seen := w.memo[key]; seen {
+			w.memoHits++
+			return value, true
 		}
 		if d, seen := w.dumped[key]; seen {
-			return w.finishCustom(key, stable, d.decoded, d.raw, report), true
+			return w.finishCustom(key, stable, d.decoded, d.raw), true
 		}
 		w.memo[key] = nil
 	}
@@ -1717,16 +1607,16 @@ func (w *walk) custom(rv reflect.Value, report any) (any, bool) {
 		captureActive.Unlock()
 	}()
 	decoded, raw := decodeSerializer(target)
-	return w.finishCustom(key, stable, decoded, raw, report), true
+	return w.finishCustom(key, stable, decoded, raw), true
 }
 
 // finishCustom captures a serializer's output. An output the budget cut is not memoised: another
 // captured value of the report reads it again, whole, without running the serializer again.
-func (w *walk) finishCustom(key visit, stable bool, decoded any, raw []byte, report any) any {
+func (w *walk) finishCustom(key visit, stable bool, decoded any, raw []byte) any {
 	cuts := w.cuts
 	w.visits += len(raw) // encoding writes every raw byte, even past the depth its copy keeps
 	w.decoded++
-	out, _ := w.stripReported(decoded, report)
+	out, _ := w.strip(decoded)
 	w.decoded--
 	if w.resolve && raw != nil {
 		out = serialized{value: out, raw: raw}
@@ -1801,7 +1691,7 @@ func mapKey(k reflect.Value) (string, bool) {
 // complex numbers, maps with unsupported key types). A json.RawMessage that is valid JSON is
 // decoded; other containers are inspected without invoking serializers that could encode bytes.
 // A panic drops the value.
-func (w *walk) typed(rv reflect.Value, report any) (out any, keep bool) {
+func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			out, keep = nil, false
@@ -1813,24 +1703,15 @@ func (w *walk) typed(rv reflect.Value, report any) (out any, keep bool) {
 	w.omitted = false
 	w.rejected = false
 	w.written = nil
-	if placeholder, ok := report.(dataURIPlaceholder); ok {
-		return string(placeholder), true
-	}
-	var identity visit
-	if w.serializers && w.decoded == 0 {
-		if key, stable := captureIdentity(rv, w.ruleSeeds != nil); stable {
-			identity = key
-			value, reuse, _ := w.memoValue(key)
-			if reuse {
+	if w.serializers && w.decoded == 0 && (!w.ruleProperties || ruleValueHasIdentity(rv)) {
+		if key, stable := serializerIdentity(rv); stable {
+			if value, seen := w.memo[key]; seen {
+				w.memoHits++
 				return value, w.keepRuleSeed(value)
 			}
-			report = value
 		}
 	}
 	t := rv.Type()
-	if placeholder, ok := report.(dataURIPlaceholder); ok {
-		return string(placeholder), true
-	}
 	if t == serializedType {
 		return w.strip(rv.Interface().(serialized).value)
 	}
@@ -1839,7 +1720,7 @@ func (w *walk) typed(rv reflect.Value, report any) (out any, keep bool) {
 	}
 	if w.serializers {
 		if t == reflect.TypeFor[time.Time]() || t == reflect.TypeFor[*time.Time]() {
-			if out, custom := w.custom(rv, report); custom {
+			if out, custom := w.custom(rv); custom {
 				return out, w.keepRuleSeed(out)
 			}
 		}
@@ -1877,7 +1758,7 @@ func (w *walk) typed(rv reflect.Value, report any) (out any, keep bool) {
 			return nil, false
 		}
 		w.decoded++
-		out, keep := w.stripReported(decoded, report)
+		out, keep := w.strip(decoded)
 		w.decoded--
 		if !w.resolve || w.budget {
 			return out, keep
@@ -1886,7 +1767,7 @@ func (w *walk) typed(rv reflect.Value, report any) (out any, keep bool) {
 		return rawJSON{value: out, original: rv}, keep
 	}
 	if w.serializers {
-		if out, custom := w.custom(rv, report); custom {
+		if out, custom := w.custom(rv); custom {
 			return out, w.keepRuleSeed(out)
 		}
 	}
@@ -1910,10 +1791,10 @@ func (w *walk) typed(rv reflect.Value, report any) (out any, keep bool) {
 		}
 		defer func() { w.copies[at] = copied{out, keep, w.omitted} }()
 	}
-	if key.ptr != nil && identity.ptr != nil {
+	if w.serializers && key.ptr != nil && w.decoded == 0 && (!w.ruleProperties || ruleValueHasIdentity(rv)) {
 		defer func() {
-			if keep && !w.cutOpen[identity] {
-				w.memo[identity] = out
+			if keep && !w.cutOpen[key] {
+				w.memo[key] = out
 			}
 		}()
 	}
@@ -1922,7 +1803,7 @@ func (w *walk) typed(rv reflect.Value, report any) (out any, keep bool) {
 		if rv.IsNil() {
 			return nil, true
 		}
-		return w.typed(rv.Elem(), report)
+		return w.typed(rv.Elem())
 	case reflect.String:
 		if t == jsonNumberType {
 			return json.Number(rv.String()), true
@@ -1962,16 +1843,13 @@ func (w *walk) typed(rv reflect.Value, report any) (out any, keep bool) {
 					w.refuse(leaf)
 					return nil, false
 				}
-				if w.budget {
-					if rv.Kind() == reflect.Array {
-						return byteArray(nil), true
-					}
-					return []byte(nil), true
-				}
 				w.visits += rv.Len() // a [N]byte encodes as N numbers
 				b := make([]byte, rv.Len())
 				reflect.Copy(reflect.ValueOf(b), rv)
 				if rv.Kind() == reflect.Array {
+					if w.budget {
+						return byteArray(b), true
+					}
 					return rawJSON{value: byteArray(b), original: rv}, true
 				}
 				if rv.IsNil() && !w.budget {
@@ -1989,13 +1867,6 @@ func (w *walk) typed(rv reflect.Value, report any) (out any, keep bool) {
 		var skips []int // resolve, or a report's copy: where items were left out
 		var lay *layout // a copy: where resolve left items out, still counted here
 		var src *layout // a report's copy: where resolve left items out, carried to the copy
-		reportList, _ := report.([]any)
-		var reportSkips []int
-		if cap(reportList) > 0 {
-			if guide := w.ruleLayout(reflect.ValueOf(reportList).UnsafePointer()); guide != nil {
-				reportSkips = guide.skips
-			}
-		}
 		if !w.resolve && rv.Kind() == reflect.Slice && rv.Cap() > 0 {
 			if w.layoutsOn {
 				src = w.layouts[rv.UnsafePointer()]
@@ -2008,7 +1879,7 @@ func (w *walk) typed(rv reflect.Value, report any) (out any, keep bool) {
 			size = 1 // an empty list keyed by its own array
 		}
 		list := make([]any, 0, size)
-		at, carried, skipped := 0, 0, 0
+		at, carried := 0, 0
 		for n := 0; n <= rv.Len(); n++ {
 			if lay != nil && !w.takeSkips(lay, &at, n) {
 				break
@@ -2030,24 +1901,7 @@ func (w *walk) typed(rv reflect.Value, report any) (out any, keep bool) {
 				}
 				continue
 			}
-			var itemReport any
-			if reportList != nil {
-				index := n - skipped
-				leftOut := skipped < len(reportSkips) && reportSkips[skipped] == index
-				if leftOut {
-					skipped++
-				}
-				if _, identity := captureIdentity(item, true); w.decoded > 0 || !identity {
-					if leftOut {
-						skips = append(skips, len(list))
-						continue
-					}
-					if index < len(reportList) {
-						itemReport = reportList[index]
-					}
-				}
-			}
-			e, ok := w.typed(rv.Index(n), itemReport)
+			e, ok := w.typed(rv.Index(n))
 			rejected = rejected || w.rejected
 			if w.resolve && w.written != nil {
 				items = append(items, writtenItem{at: len(list), value: *w.written, placeholder: !ok && !w.omitted && !w.legacy})
@@ -2081,14 +1935,7 @@ func (w *walk) typed(rv reflect.Value, report any) (out any, keep bool) {
 			w.rejected = rejected
 			return nil, true
 		}
-		reportMap, _ := report.(map[string]any)
-		limit := rv.Len()
-		reportLayout := w.ruleLayout(reflect.ValueOf(reportMap).UnsafePointer())
-		if reportMap != nil {
-			limit = min(limit, len(reportMap))
-		}
-		m := make(map[string]any, w.capacity(limit))
-		var droppedMedia, droppedBlob, hasURI bool
+		m := make(map[string]any, w.capacity(rv.Len()))
 		// A resolved map this copy already ordered: its other references reuse that order.
 		order := w.orders[rv.UnsafePointer()]
 		var entries []mapEntry
@@ -2097,7 +1944,7 @@ func (w *walk) typed(rv reflect.Value, report any) (out any, keep bool) {
 			entries, dropped = order.all, order.dropped
 		} else {
 			// Resolve key names before visiting values, as encoding/json does.
-			entries = make([]mapEntry, 0, limit)
+			entries = make([]mapEntry, 0, rv.Len())
 			for it := rv.MapRange(); it.Next(); {
 				name, ok := mapKey(it.Key())
 				if w.serializers && legacyValidMapKey(it.Key().Type()) {
@@ -2111,16 +1958,6 @@ func (w *walk) typed(rv reflect.Value, report any) (out any, keep bool) {
 						return nil, false
 					}
 					dropped++
-					continue
-				}
-				if reportMap != nil && !ruleReportHasKey(reportMap, reportLayout, name) {
-					hasURI = hasURI || name == "uri"
-					if name == "type" {
-						media, blob := markers(name, it.Value())
-						droppedMedia, droppedBlob = droppedMedia || media, droppedBlob || blob
-					} else if mediaKeys[name] && (reportLayout == nil || !slices.Contains(reportLayout.names, name)) {
-						droppedMedia = true
-					}
 					continue
 				}
 				entries = append(entries, mapEntry{name, it.Value()})
@@ -2191,6 +2028,9 @@ func (w *walk) typed(rv reflect.Value, report any) (out any, keep bool) {
 				break
 			}
 		}
+		if count && w.ruleProperties {
+			w.ruleOmittedMapKeys += lead - dropped
+		}
 		for _, entry := range walked {
 			if !entry.value.IsValid() && !count {
 				continue // left out where it was resolved, and counted there
@@ -2203,9 +2043,12 @@ func (w *walk) typed(rv reflect.Value, report any) (out any, keep bool) {
 			}
 			visited++
 			if !entry.value.IsValid() {
+				if w.ruleProperties {
+					w.ruleOmittedMapKeys++
+				}
 				continue // left out where it was resolved: counts once, here
 			}
-			if e, ok := w.typed(entry.value, reportMap[entry.name]); ok && !w.isBytes(e) {
+			if e, ok := w.typed(entry.value); ok && !w.isBytes(e) {
 				m[entry.name] = e
 			} else {
 				omitted = true
@@ -2242,20 +2085,10 @@ func (w *walk) typed(rv reflect.Value, report any) (out any, keep bool) {
 			w.omitted = true
 			return nil, false
 		}
-		var inlineURI string
 		if !w.resolve && !w.legacy {
-			if w.reportCopy && m["type"] == "uri" {
-				placeholder, _ := m["uri"].(dataURIPlaceholder)
-				inlineURI = string(placeholder)
-			}
 			m = inlineFree(m)
 		}
 		if w.resolve {
-			w.cutPayload(m, droppedMedia, droppedBlob)
-			if hasURI && reportLayout != nil && reportLayout.inlineURI != "" && m["type"] == "uri" {
-				m["uri"] = reportLayout.inlineURI
-				m = inlineFree(m)
-			}
 			if !w.budget && !legacyValidMapKey(t.Key()) {
 				lay := w.layouts[reflect.ValueOf(m).UnsafePointer()]
 				if lay == nil {
@@ -2282,37 +2115,15 @@ func (w *walk) typed(rv reflect.Value, report any) (out any, keep bool) {
 			case lay != nil:
 				w.keepLayout(m, lay)
 			}
-			keys := w.reportMaps[rv.UnsafePointer()]
-			if inlineURI != "" || keys != nil {
-				kept := layout{}
-				if lay := w.copiedLayouts[reflect.ValueOf(m).UnsafePointer()]; lay != nil {
-					kept = *lay
-				}
-				kept.reportKeys = keys
-				if keys == nil || keys["type"] == "blob" {
-					kept.inlineURI = inlineURI
-				}
-				w.keepLayout(m, &kept)
-			}
 		}
-		m = stripMap(m)
-		if w.reportMaps != nil && !w.reportCopy {
-			w.noteReportMap(rv.UnsafePointer(), m, w.cuts != cuts)
-		}
-		return m, true
+		return stripMap(m), true
 	case reflect.Struct:
 		m := map[string]any{}
 		cuts := w.cuts
-		reportMap, _ := report.(map[string]any)
-		reportLayout := w.ruleLayout(reflect.ValueOf(reportMap).UnsafePointer())
-		names, omitted, rejected, written := w.structFields(rv, m, reportMap, reportLayout)
-		if cut := w.cuts != cuts; cut || reportMap != nil {
-			media, blob, hasURI := structMarkers(rv, reportMap, reportLayout, cut)
+		names, omitted, rejected, written := w.structFields(rv, m)
+		if w.cuts != cuts {
+			media, blob := structMarkers(rv)
 			w.cutPayload(m, media, blob)
-			if hasURI && reportLayout != nil && reportLayout.inlineURI != "" && m["type"] == "uri" {
-				m["uri"] = reportLayout.inlineURI
-				m = inlineFree(m)
-			}
 		}
 		if w.resolve && w.layoutsOn && omitted {
 			w.setLayout(m, &layout{names: names, rejected: rejected, written: written})
@@ -2334,6 +2145,14 @@ func (w *walk) typed(rv reflect.Value, report any) (out any, keep bool) {
 	// Channels, funcs, complex numbers, unsafe pointers: json cannot encode them either.
 	w.refuse(rv)
 	return nil, false
+}
+
+func (w *walk) keepRuleSeed(value any) bool {
+	if value == (omitRuleSeed{}) {
+		w.omitted = true
+		return false
+	}
+	return true
 }
 
 // refuse retains a leaf main's resolve leaves out. Only the bounded original-size fallback
@@ -2399,7 +2218,7 @@ func (w *walk) leafSize(rv reflect.Value) int {
 
 // structFields follows encoding/json selection, promotion, conflicts and omission rules. It
 // returns the names of the fields it visited, in field order, and whether it left any out.
-func (w *walk) structFields(rv reflect.Value, m, report map[string]any, reportLayout *layout) (names []string, omitted, rejected bool, written map[string]reflect.Value) {
+func (w *walk) structFields(rv reflect.Value, m map[string]any) (names []string, omitted, rejected bool, written map[string]reflect.Value) {
 	fields := cachedJSONFields(rv.Type())
 	var at [16]int
 	visited := at[:0]
@@ -2413,9 +2232,6 @@ func (w *walk) structFields(rv reflect.Value, m, report map[string]any, reportLa
 		}
 	}()
 	for i, f := range fields {
-		if report != nil && !ruleReportHasKey(report, reportLayout, f.name) {
-			continue
-		}
 		fv, ok := jsonFieldValue(rv, f)
 		if !ok {
 			continue
@@ -2424,7 +2240,7 @@ func (w *walk) structFields(rv reflect.Value, m, report map[string]any, reportLa
 			break
 		}
 		visited = append(visited, i)
-		e, ok := w.typed(fv, report[f.name])
+		e, ok := w.typed(fv)
 		rejected = rejected || w.rejected
 		w.rejected = false
 		if w.resolve && w.written != nil {
@@ -2938,29 +2754,14 @@ func typeText(v reflect.Value) (text string, known bool) {
 	return "", true
 }
 
-// structMarkers reads cut fields conservatively and checks JSON omission for fields skipped by the report.
-func structMarkers(rv reflect.Value, report map[string]any, lay *layout, cut bool) (media, blob, hasURI bool) {
+// structMarkers is markers over a struct's JSON fields, read without their omission rules, so no
+// app IsZero runs.
+func structMarkers(rv reflect.Value) (media, blob bool) {
 	for _, f := range cachedJSONFields(rv.Type()) {
-		skipped := report != nil && !ruleReportHasKey(report, lay, f.name)
-		if !cut && !skipped {
-			continue
-		}
-		value := fieldAt(rv, f.index)
-		if !value.IsValid() && !cut {
-			continue
-		}
-		hasURI = hasURI || skipped && f.name == "uri" && value.IsValid()
-		if !mediaKeys[f.name] && f.name != "type" {
-			continue
-		}
-		// Only a field the encoder omits as empty is no marker, as in the map branch.
-		if !cut && f.omits(value) {
-			continue
-		}
-		m, b := markers(f.name, value)
+		m, b := markers(f.name, fieldAt(rv, f.index))
 		media, blob = media || m, blob || b
 	}
-	return media, blob, hasURI
+	return media, blob
 }
 
 // fieldAt follows a field's promotion path; invalid past a nil embedded pointer.

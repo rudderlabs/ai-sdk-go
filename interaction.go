@@ -2144,13 +2144,11 @@ func (i *Interaction) recordToolCalls(fromSpan, outputFailure bool, calls ...Too
 		if ended {
 			return
 		}
-		rules := cfg().toolRules
-		keepRuleGuide := len(rules) != 0
 		captured := make([]captureReport, len(calls))
 		for n, call := range calls {
-			_, rule := rules[names[n]]
-			if captureOn || rule || (names[n] == "" && keepRuleGuide) {
-				captured[n] = captureResolvedWith(map[string]any{"args": call.Args, "result": call.Result}, true, keepRuleGuide, nil, nil)
+			_, rule := cfg().toolRules[names[n]]
+			if captureOn || rule {
+				captured[n] = captureValueFields(map[string]any{"args": call.Args, "result": call.Result})
 			}
 		}
 		var fire []*recordedTool
@@ -2238,11 +2236,11 @@ func (i *Interaction) recordToolCalls(fromSpan, outputFailure bool, calls ...Too
 			if tool.args == nil {
 				tool.args = call.Args
 				m, _ := captured[n].value.(map[string]any)
-				tool.argsContent = captureReport{value: m["args"], size: captured[n].sizes["args"], memo: captured[n].memo, guides: captured[n].guides, layouts: captured[n].layouts}
+				tool.argsContent = captureReport{value: m["args"], size: captured[n].sizes["args"], memo: captured[n].memo, layouts: captured[n].layouts}
 			}
 			if call.Result != nil && !tool.hasResult {
 				m, _ := captured[n].value.(map[string]any)
-				tool.resultContent = captureReport{value: m["result"], size: captured[n].sizes["result"], memo: captured[n].memo, guides: captured[n].guides, layouts: captured[n].layouts}
+				tool.resultContent = captureReport{value: m["result"], size: captured[n].sizes["result"], memo: captured[n].memo, layouts: captured[n].layouts}
 			}
 			mergeToolResult(tool, ToolResult{Error: call.Error, ErrorType: call.ErrorType, Duration: call.Duration, Result: call.Result}, call.Result != nil, outputFailure)
 			if tool.fired || tool.ruleOutcome != nil {
@@ -2303,18 +2301,15 @@ func (i *Interaction) recordToolResult(id string, result ToolResult, hasResult, 
 			f.fold(result.Error, result.ErrorType, result.Duration)
 			i.foldedByID[id] = f
 		}
-		rules := cfg().toolRules
-		keepRuleGuide := len(rules) != 0
-		var needed bool
+		needed := false
 		if tool != nil && !i.ended && !tool.capped {
-			toolName := first(tool.rawName, tool.name)
-			_, rule := rules[toolName]
-			needed = i.capture.Any || rule || (toolName == "" && keepRuleGuide)
+			_, rule := cfg().toolRules[first(tool.rawName, tool.name)]
+			needed = i.capture.Any || rule
 		}
 		i.mu.Unlock()
 		var content captureReport
 		if needed && hasResult {
-			content = captureResolvedWith(result.Result, false, keepRuleGuide, nil, nil)
+			content = captureValue(result.Result)
 		}
 		i.mu.Lock()
 		if tool != nil && tool.capped {
@@ -2327,8 +2322,8 @@ func (i *Interaction) recordToolResult(id string, result ToolResult, hasResult, 
 				tool.resultContent = content
 			}
 			mergeToolResult(tool, result, hasResult, outputFailure)
-			if i.ended || tool.fired || tool.ruleOutcome != nil {
-				tool.releaseRuleInputs()
+			if tool.fired || tool.ruleOutcome != nil {
+				tool.releaseRuleInputs() // its rule ran: nothing reads its inputs again
 			}
 		}
 		i.mu.Unlock()
@@ -2428,8 +2423,6 @@ func allowToolEventProperty(key string, capture capture.Resolved) bool {
 func (t *recordedTool) releaseRuleInputs() {
 	t.args, t.result = nil, nil
 	t.argsContent.memo, t.resultContent.memo = nil, nil
-	t.argsContent.guides, t.resultContent.guides = nil, nil
-	t.argsContent.layouts, t.resultContent.layouts = nil, nil
 }
 
 // fireToolEvents sends the declared tool event of each settled call (any call when final), once.
@@ -2515,8 +2508,11 @@ func evaluateToolRule(rule ToolEventRule, t recordedTool, capture capture.Resolv
 		}
 	}
 	custom := map[string]any{}
+	var snapshot ruleSnapshot
 	if rule.Properties != nil {
 		var out map[string]any
+		snapshot.take(t.args, t.argsContent)
+		snapshot.take(t.result, t.resultContent)
 		if callback("ToolEventRule.Properties", func() error { out = rule.Properties(args, t.result); return nil }) {
 			for k, v := range out {
 				if allowToolEventProperty(k, capture) {
@@ -2525,7 +2521,9 @@ func evaluateToolRule(rule ToolEventRule, t recordedTool, capture capture.Resolv
 			}
 		}
 	}
-	properties := captureProperties(custom, t.argsContent.seed(), t.resultContent.seed())
+	// Rule callbacks see the originals above. Encoding sees their detached report snapshots.
+	seeds := snapshot.apply(captureSeed{memo: t.argsContent.memo, layouts: t.argsContent.layouts}, captureSeed{memo: t.resultContent.memo, layouts: t.resultContent.layouts})
+	properties := captureProperties(custom, seeds...)
 	resultSize := -1
 	if t.hasResult {
 		resultSize = t.resultContent.size
@@ -3846,7 +3844,6 @@ func (i *Interaction) end(o EndOptions) {
 		if !tool.structuredPending() && !unrun {
 			return false
 		}
-		tool.releaseRuleInputs()
 		if !unrun {
 			excluded = append(excluded, tool)
 		}
@@ -3884,7 +3881,6 @@ func (i *Interaction) end(o EndOptions) {
 	answer := first(o.ResponseText, i.answer)
 	snap := turnSnapshot{prompt: i.prompt, answer: answer, messages: i.messages}
 	for _, t := range append(slices.Clone(i.tools), i.toolOverflow...) {
-		t.releaseRuleInputs()
 		if t.name != "" {
 			snap.toolNames = append(snap.toolNames, t.name)
 		}

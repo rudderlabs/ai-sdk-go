@@ -54,7 +54,7 @@ func TestExecutingMCPRuleClosure(t *testing.T) {
 	rc := w.begin(mcpbridge.Request{Ctx: context.Background(), RequestID: 1, RegisteredTools: []mcpbridge.Tool{{Name: "list_destinations", Schema: map[string]any{"type": "object"}}}})
 	rc.ToolCall("list_destinations", nil, false, nil, "")
 	rc.ToolDone(mcpbridge.Outcome{Result: map[string]any{"structuredContent": v}})
-	if v.Calls != 2 || r.props(t, "done")["custom"] != "visible" {
+	if v.Calls != 1 || r.props(t, "done")["custom"] != "visible" {
 		t.Fatalf("calls=%d props=%v", v.Calls, r.props(t, "done"))
 	}
 }

@@ -12,10 +12,45 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	ai "github.com/rudderlabs/ai-sdk-go"
 	"github.com/rudderlabs/ai-sdk-go/internal/mcpbridge"
 )
+
+func TestObservedMCPRuleEditsHandlerMaps(t *testing.T) {
+	for _, tc := range observedConnectors {
+		t.Run(tc.name, func(t *testing.T) {
+			s := server.NewMCPServer("wire", "1", server.WithToolCapabilities(true))
+			user := map[string]any{"ssn": "PRIVATE", "masked": "PRIVATE", "nullable": "PRIVATE"}
+			structured := map[string]any{"user": user, "remove": true}
+			s.AddTool(mcp.NewTool("lookup"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return mcp.NewToolResultStructuredOnly(structured), nil
+			})
+			rule := ai.ToolEventRule{Event: "done", Properties: func(map[string]any, any) map[string]any {
+				delete(user, "ssn")
+				delete(structured, "remove")
+				user["masked"], user["nullable"], user["added"] = "***", nil, true
+				return map[string]any{"root": structured, "nested": user}
+			}}
+			r := wrap(t, s, Options{CaptureContent: true, EventRules: ai.EventRules{Tools: map[string]ai.ToolEventRule{"lookup": rule}}})
+			result, err := tc.connect(t, s).CallTool(context.Background(), &sdk.CallToolParams{Name: "lookup"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			props := waitProps(t, r, "done")
+			const wantNested = `{"masked":"***","nullable":null}`
+			for key, want := range map[string]string{"root": `{"user":` + wantNested + `}`, "nested": wantNested} {
+				if got, _ := json.Marshal(props[key]); string(got) != want {
+					t.Errorf("%s = %s, want %s", key, got, want)
+				}
+			}
+			if got, _ := json.Marshal(result.StructuredContent); string(got) != `{"remove":true,"user":{"masked":"PRIVATE","nullable":"PRIVATE","ssn":"PRIVATE"}}` {
+				t.Errorf("client received %s", got)
+			}
+		})
+	}
+}
 
 func TestExecutingDeliveredMCPResult(t *testing.T) {
 	for _, transport := range []string{"stdio", "http", "sse"} {

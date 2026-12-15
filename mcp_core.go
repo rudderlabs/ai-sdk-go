@@ -1047,7 +1047,8 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 	extra := map[string]any{}
 	status := "success"
 	var result map[string]any
-	var ruleSeed captureSeed
+	var resultContent captureReport
+	var ruleSource any
 	switch {
 	case o.Cancelled:
 		status = "error"
@@ -1069,18 +1070,18 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 		extra["error_type"] = "api_error"
 	default:
 		size := 0
-		if _, declared := rc.declaredRule(); declared && !failed {
-			resultContent := captureResolved(o.Result, func(resolved any) { result = resolvedObject(resolved) })
+		if rule, declared := rc.declaredRule(); declared && !failed {
+			// Rule properties reuse this report's content instead of serializing again.
+			resultContent = captureResolved(o.Result, func(resolved any) { result = resolvedObject(resolved) })
 			size = resultContent.size
 			source := o.Result
-			memo := resultContent.memo
-			ruleSeed = resultContent.seed()
 			if original != nil {
 				source = original
-				memo = make(map[visit]any)
-				ruleSeed.delivered = memo
 			}
-			seedMCPResult(&walk{memo: memo, layouts: resultContent.layouts}, source, resultContent.whole)
+			seedMCPResult(&walk{memo: resultContent.memo, layouts: resultContent.layouts}, source, resultContent.whole)
+			if rule.Properties != nil {
+				ruleSource = source
+			}
 		} else {
 			// Nothing is stored: the base encoding gives the classification inputs and size.
 			b, _ := captureEncoded(o.Result)
@@ -1133,7 +1134,7 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 		}
 	}
 	rc.finish("mcp_tool_called", "tool_name", rc.toolName, status, extra)
-	rc.declaredEvent(result, status, ruleSeed)
+	rc.declaredEvent(result, status, ruleSource, resultContent)
 }
 
 func (rc *reqCtx) Finished(method, name string, size int, errorType string) {
@@ -1310,7 +1311,7 @@ func toolResultValue(result map[string]any) any {
 	return result["content"]
 }
 
-func (rc *reqCtx) declaredEvent(result map[string]any, status string, seeds ...captureSeed) {
+func (rc *reqCtx) declaredEvent(result map[string]any, status string, source any, captured captureReport) {
 	rule, ok := rc.declaredRule()
 	if !ok {
 		return
@@ -1325,8 +1326,15 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, seeds ...c
 		}
 	}
 	p := map[string]any{}
+	var snapshot ruleSnapshot
 	if rule.Properties != nil {
 		var out map[string]any
+		if len(captured.memo) != 0 {
+			snapshot.pair(reflect.ValueOf(source), captured.whole, captured, 0)
+			forMCPResultField(source, captured.whole, func(value reflect.Value, reported any) {
+				snapshot.pair(value, reported, captured, 0)
+			})
+		}
 		if callback("ToolEventRule.Properties", func() error { out = rule.Properties(args, value); return nil }) {
 			// Sorted so aliases of one property resolve the same way every time.
 			keys := slices.Sorted(maps.Keys(out))
@@ -1373,6 +1381,7 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, seeds ...c
 			}
 		}
 	}
+	seeds := snapshot.apply(captureSeed{memo: captured.memo, layouts: captured.layouts})
 	sdk := map[string]any{}
 	for _, key := range []string{"argument_keys", "invalid_arguments", "request_id", "tool_name", "client_title"} {
 		if value, ok := p[key]; ok {
@@ -2042,8 +2051,12 @@ func mcpWireErrorType(code int) string {
 // The MCP libraries' result envelopes have fixed field projections. Their own MarshalJSON
 // must not hide the identities of app values inside structuredContent from this report.
 func seedMCPResult(w *walk, original, captured any) {
+	w.seed(reflect.ValueOf(original), captured, 0)
+	forMCPResultField(original, captured, func(value reflect.Value, reported any) { w.seed(value, reported, 0) })
+}
+
+func forMCPResultField(original, captured any, visitField func(reflect.Value, any)) {
 	rv := reflect.ValueOf(original)
-	w.seed(rv, captured, 0, false)
 	for rv.IsValid() && (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface) {
 		if rv.IsNil() {
 			return
@@ -2060,7 +2073,7 @@ func seedMCPResult(w *walk, original, captured any) {
 	m, _ := captured.(map[string]any)
 	for field, key := range map[string]string{"StructuredContent": "structuredContent", "Content": "content"} {
 		if value := rv.FieldByName(field); value.IsValid() {
-			w.seed(value, m[key], 0, false)
+			visitField(value, m[key])
 		}
 	}
 }
