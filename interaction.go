@@ -3554,6 +3554,18 @@ func (i *Interaction) restorePending(snapshot *PausedInteraction) {
 		if _, present := p["cost_explicit"]; !present {
 			c.costExplicit = c.costUSD != nil && c.errorType != ""
 		}
+		if c.errorType != "" {
+			if !c.costExplicit {
+				c.costUSD = nil
+			}
+			if !c.creditsExplicit {
+				c.credits = nil
+			}
+		}
+		if c.unpriced {
+			c.costUSD = nil
+			c.errorType = ""
+		}
 		if c.costUSD != nil {
 			c.costSource = leastCertainCost(pendingText(p, "cost_source"), "")
 			if c.costSource == "" {
@@ -3563,13 +3575,10 @@ func (i *Interaction) restorePending(snapshot *PausedInteraction) {
 				}
 			}
 		}
-		if c.errorType != "" && !c.creditsExplicit {
-			c.credits = nil
-		}
 		c.responseID = pendingText(p, "response_id")
 		c.serviceTier = pendingText(p, "service_tier")
 		c.serverToolCallCount = int(pendingNumber(p, "server_tool_call_count"))
-		if p["server_tool_cost_usd"] != nil {
+		if p["server_tool_cost_usd"] != nil && !c.feesUnknown {
 			c.serverToolCostUSD = Ptr(pendingNumber(p, "server_tool_cost_usd"))
 		}
 		c.callCount = max(c.callCount, 1)

@@ -55,7 +55,7 @@ type price struct {
 	rates
 	tiers       map[string]float64
 	longContext *rates
-	threshold   float64
+	threshold   int
 	serverTools map[string]float64
 }
 
@@ -102,7 +102,7 @@ func priceEntry(model string, p ModelPrice) (string, price, error) {
 		if err != nil {
 			return "", price{}, err
 		}
-		entry.longContext, entry.threshold = &lr, float64(lc.ThresholdTokens)
+		entry.longContext, entry.threshold = &lr, lc.ThresholdTokens
 	}
 	if p.ServerToolPerCall != nil {
 		entry.serverTools = map[string]float64{}
@@ -274,7 +274,7 @@ func priceCall(provider, model string, input, output, cached, cacheWrite, cacheW
 		return 0, nil, ""
 	}
 	r := pr.rates
-	if pr.longContext != nil && float64(input) > pr.threshold {
+	if pr.longContext != nil && input > pr.threshold {
 		r = *pr.longContext
 	}
 	uncached := max(input-cached-cacheWrite, 0)

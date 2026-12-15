@@ -52,7 +52,7 @@ func expectEvents(msgs []dataplane.Message, res result) error {
 			"usage_breakdown": []map[string]any{{
 				"provider": "anthropic", "model": "claude-haiku-4-5",
 				"call_count": 1, "input_tokens": 1166, "output_tokens": 14, "total_tokens": 1180, "cached_input_tokens": 1024,
-				"cache_write_tokens": 120, "service_tier": "standard", "error_count": 0, "cost_usd": cost,
+				"cache_write_tokens": 120, "service_tier": "standard", "error_count": 0, "cost_usd": cost, "cost_source": "registered",
 			}},
 		}},
 	}

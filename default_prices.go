@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"math"
 	"regexp"
 	"strings"
 	"sync"
@@ -93,7 +94,6 @@ func parseDefaultPrices(entries []json.RawMessage) priceTable {
 			continue
 		}
 		model := ModelPrice{Provider: row.Provider, TokenPrice: tokens, TierMultipliers: rateMap(row.TierMultipliers), ServerToolPerCall: rateMap(row.ServerTools)}
-		var threshold float64
 		if row.LongContext != nil {
 			var context struct {
 				defaultRates
@@ -106,14 +106,16 @@ func parseDefaultPrices(entries []json.RawMessage) priceTable {
 			if !ok {
 				continue
 			}
-			model.LongContext = &LongContextPrice{TokenPrice: tokens}
-			threshold = *context.Threshold.value
+			threshold := math.MaxInt
+			if value := *context.Threshold.value; value < float64(math.MaxInt) {
+				threshold = int(value)
+			}
+			model.LongContext = &LongContextPrice{TokenPrice: tokens, ThresholdTokens: threshold}
 		}
 		key, entry, err := priceEntry(row.Model, model)
 		if err != nil {
 			continue
 		}
-		entry.threshold = threshold
 		label := service(strings.ToLower(row.Provider))
 		if table[label] == nil {
 			table[label] = make(map[string]price)

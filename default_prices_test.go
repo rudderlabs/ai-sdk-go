@@ -3,6 +3,7 @@ package rudderstackai
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"testing"
 )
 
@@ -82,6 +83,35 @@ func TestDefaultPriceEmbeddingAndRateDetails(t *testing.T) {
 	cost, fees, source := priceCall("anthropic", "m", 1_000_000, 100_000, 100_000, 200_000, 100_000, "batch", map[string]int{"web_search": 2})
 	if cost != 2.02 || fees == nil || *fees != 0.02 || source != costDefault {
 		t.Fatalf("cost, fees, source = %v, %v, %q", cost, fees, source)
+	}
+}
+
+func TestLongContextThresholds(t *testing.T) {
+	setupAI(t)
+	useDefaultPrices(t, `[
+		{"provider":"openai","model":"fractional","input_per_mtok":0,"output_per_mtok":0,
+		 "long_context":{"threshold_tokens":1.5,"input_per_mtok":1,"output_per_mtok":0}},
+		{"provider":"openai","model":"clamped","input_per_mtok":0,"output_per_mtok":0,
+		 "long_context":{"threshold_tokens":1e30,"input_per_mtok":1,"output_per_mtok":0}}
+	]`)
+	mustPrice(t, "registered", ModelPrice{
+		LongContext: &LongContextPrice{ThresholdTokens: math.MaxInt - 1, TokenPrice: TokenPrice{InputPerMtok: 1}},
+	})
+	for _, test := range []struct {
+		model string
+		input int
+		above bool
+	}{
+		{"fractional", 1, false},
+		{"fractional", 2, true},
+		{"clamped", math.MaxInt, false},
+		{"registered", math.MaxInt - 1, false},
+		{"registered", math.MaxInt, true},
+	} {
+		cost, ok := EstimateCost("openai", test.model, test.input, 0, 0, 0)
+		if !ok || (cost > 0) != test.above {
+			t.Errorf("%s at %d: cost=%v priced=%t, want priced and above=%t", test.model, test.input, cost, ok, test.above)
+		}
 	}
 }
 

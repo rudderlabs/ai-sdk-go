@@ -1052,6 +1052,52 @@ func TestSDK6111R1CancelledRepeatsCannotAcquireExplicitCredits(t *testing.T) {
 	}
 }
 
+func TestRestoreFailedPendingCallCost(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+			r := setupAI(t, WithLLMCallEvents(true))
+			_, turn := StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
+			snapshot, ok := turn.Pause(PauseOptions{})
+			if !ok {
+				t.Fatal("pause failed")
+			}
+			pending := map[string]any{
+				"provider": "openai", "model": "m", "error_type": "timeout", "error_count": 1,
+				"cost_usd": 0.5, "call_event_pending": true, "last": true,
+			}
+			if !legacy {
+				pending["cost_explicit"] = false
+				pending["cost_source"] = costDefault
+			}
+			snapshot.PendingCalls = []map[string]any{pending}
+
+			resumed := round3Resume(t, turn, snapshot, true)
+			if len(resumed.calls) != 1 || resumed.calls[0].costExplicit != legacy {
+				t.Fatalf("expected one restored call with cost_explicit=%t", legacy)
+			}
+			resumed.End(EndOptions{})
+			events := r.named("ai_llm_response_received")
+			if len(events) != 1 || events[0].Properties["error_type"] != "timeout" {
+				t.Fatalf("expected one failed call event, got %v", events)
+			}
+			response := lastResponse(t, r)
+			if legacy {
+				auditAssertSubset(t, events[0].Properties, map[string]any{"cost_usd": 0.5, "cost_source": costReported})
+				auditAssertSubset(t, response, map[string]any{"total_cost_usd": 0.5, "total_cost_source": costReported})
+				return
+			}
+			for _, key := range []string{"cost_usd", "cost_source"} {
+				if value, present := events[0].Properties[key]; present {
+					t.Errorf("failed call retained %s=%v", key, value)
+				}
+				if value, present := response["total_"+key]; present {
+					t.Errorf("response retained total_%s=%v", key, value)
+				}
+			}
+		})
+	}
+}
+
 func TestSDK6111R2LegacyFailedPendingCallsKeepExplicitCredits(t *testing.T) {
 	raw, err := os.ReadFile("spec/fixtures/pause-pending-usage-v0.1.json")
 	if err != nil {
@@ -1399,8 +1445,12 @@ func TestSDK6111R8RestoredFractionalTimingRoundsHalfUp(t *testing.T) {
 			i.End(EndOptions{})
 			resp := lastResponse(t, r)
 			for k, v := range fixture.Expected.Response {
-				if sdk6111Num(resp[k]) != v.(float64) {
-					t.Errorf("%s=%v want %v", k, resp[k], v)
+				got := resp[k]
+				if _, ok := v.(float64); ok {
+					got = sdk6111Num(got)
+				}
+				if !reflect.DeepEqual(got, v) {
+					t.Errorf("%s=%v want %v", k, got, v)
 				}
 			}
 			events := r.named("ai_llm_response_received")
