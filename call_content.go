@@ -265,6 +265,9 @@ type walk struct {
 	incomplete     bool
 	memo           map[visit]any
 
+	propertySeedHits  int
+	propertyOmissions map[string]bool
+
 	budget bool // the walk keeps at most maxWalkNodes values of each captured value
 	fields bool // the root map holds separate captured values, each with its own budget
 	nodes  int  // values counted in the current captured value; its root counts itself
@@ -558,6 +561,8 @@ type captureSeed struct {
 	layouts            map[unsafe.Pointer]*layout // the layouts of the copies in memo
 }
 
+type omitRuleSeed struct{ value any }
+
 type captureReport struct {
 	value   any
 	whole   any // the whole value, copied without a budget, for rule seeds; never sent
@@ -619,9 +624,21 @@ func captureEncoded(v any) (b []byte, err error) {
 // memoised. budget bounds a walk whose output is only captured content; fields makes each value
 // of the root map a captured value of its own.
 func resolveCapture(v any, seeds []captureSeed, budget, fields bool) (any, *walk) {
+	w := newCaptureWalk(seeds, budget, fields)
+	resolved, _ := w.strip(v)
+	return resolved, w
+}
+
+func newCaptureWalk(seeds []captureSeed, budget, fields bool) *walk {
 	w := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, resolve: true, serializers: true, memo: map[visit]any{},
 		budget: budget, fields: fields, layoutsOn: true}
 	for _, seed := range seeds {
+		for p, lay := range seed.layouts {
+			if w.layouts == nil {
+				w.layouts = make(map[unsafe.Pointer]*layout, len(seed.layouts))
+			}
+			w.layouts[p] = lay
+		}
 		w.seed(reflect.ValueOf(seed.original), seed.captured, 0)
 		if len(seed.memo) > 0 {
 			w.usedSerializer = true
@@ -629,15 +646,8 @@ func resolveCapture(v any, seeds []captureSeed, budget, fields bool) (any, *walk
 		for key, value := range seed.memo {
 			w.memo[key] = value
 		}
-		for p, lay := range seed.layouts {
-			if w.layouts == nil {
-				w.layouts = make(map[unsafe.Pointer]*layout, len(seed.layouts))
-			}
-			w.layouts[p] = lay
-		}
 	}
-	resolved, _ := w.strip(v)
-	return resolved, w
+	return w
 }
 
 // contentWalk is a budgeted copy of resolved captured content, the only form a report sends.
@@ -675,10 +685,16 @@ func captureProperties(p map[string]any, seeds ...captureSeed) map[string]any {
 		}
 	}
 	var c *walk
+	var omitted map[string]bool
 	if typed != nil {
 		defer enterCapture()()
-		r, w := resolveCapture(typed, seeds, true, false)
+		w := newCaptureWalk(seeds, true, false)
+		if len(seeds) > 0 {
+			w.propertyOmissions = make(map[string]bool)
+		}
+		r, _ := w.strip(typed)
 		resolved, _ = r.(map[string]any)
+		omitted = w.propertyOmissions
 		c = w.contentWalk()
 	} else {
 		c = (&walk{}).contentWalk()
@@ -695,7 +711,7 @@ func captureProperties(p map[string]any, seeds ...captureSeed) map[string]any {
 		if !ok {
 			continue
 		}
-		if v, keep := c.strip(value); keep {
+		if v, keep := c.strip(value); keep && !omitted[k] {
 			out[k] = v
 		}
 	}
@@ -1343,21 +1359,30 @@ func captureSize(v any) int {
 // Seeds pair base-retained rule inputs with their report snapshots. They are inspected only
 // during this pass, and are never added to retained capture state.
 func (w *walk) seed(rv reflect.Value, captured any, depth int) {
+	w.seedPair(rv, captured, depth, false)
+}
+
+// Each rule property is captured exactly as on main or left out if it reads a mispaired seed.
+func (w *walk) seedPair(rv reflect.Value, captured any, depth int, omit bool) {
 	if !rv.IsValid() || depth >= maxWalkDepth {
 		return
+	}
+	seed := captured
+	if omit {
+		seed = omitRuleSeed{captured}
 	}
 	if target, custom := customTarget(rv); custom {
 		w.usedSerializer = true
 		if key, stable := serializerMemoIdentity(rv, target); stable {
 			if _, seen := w.memo[key]; !seen {
-				w.memo[key] = captured
+				w.memo[key] = seed
 			}
 		}
 		return
 	}
 	if rv.Kind() == reflect.Interface {
 		if !rv.IsNil() {
-			w.seed(rv.Elem(), captured, depth+1)
+			w.seedPair(rv.Elem(), captured, depth+1, omit)
 		}
 		return
 	}
@@ -1365,12 +1390,12 @@ func (w *walk) seed(rv reflect.Value, captured any, depth int) {
 		if _, seen := w.memo[key]; seen {
 			return
 		}
-		w.memo[key] = captured
+		w.memo[key] = seed
 	}
 	switch rv.Kind() {
 	case reflect.Pointer:
 		if !rv.IsNil() {
-			w.seed(rv.Elem(), captured, depth+1)
+			w.seedPair(rv.Elem(), captured, depth+1, omit)
 		}
 	case reflect.Map:
 		if m, ok := captured.(map[string]any); ok {
@@ -1378,7 +1403,7 @@ func (w *walk) seed(rv reflect.Value, captured any, depth int) {
 				// Only keys named without app code; a missing entry is never seeded as null.
 				if name, ok := jsonKeyName(it.Key()); ok {
 					if child, present := m[name]; present {
-						w.seed(it.Value(), child, depth+1)
+						w.seedPair(it.Value(), child, depth+1, omit)
 					}
 				}
 			}
@@ -1387,14 +1412,19 @@ func (w *walk) seed(rv reflect.Value, captured any, depth int) {
 		if m, ok := captured.(map[string]any); ok {
 			for _, f := range cachedJSONFields(rv.Type()) {
 				if fv, ok := jsonFieldValue(rv, f); ok {
-					w.seed(fv, m[f.name], depth+1)
+					w.seedPair(fv, m[f.name], depth+1, omit)
 				}
 			}
 		}
 	case reflect.Slice, reflect.Array:
 		if list, ok := captured.([]any); ok {
-			for n := 0; n < min(rv.Len(), len(list)); n++ {
-				w.seed(rv.Index(n), list[n], depth+1)
+			paired := min(rv.Len(), len(list))
+			firstSkipped := paired
+			if lay := w.layouts[reflect.ValueOf(list).UnsafePointer()]; lay != nil && len(lay.skips) > 0 {
+				firstSkipped = lay.skips[0]
+			}
+			for index := range paired {
+				w.seedPair(rv.Index(index), list[index], depth+1, omit || index >= firstSkipped)
 			}
 		}
 	}
@@ -1413,6 +1443,18 @@ func serializerIdentity(rv reflect.Value) (visit, bool) {
 		return key, true
 	}
 	return visit{}, false
+}
+
+func (w *walk) lookupMemo(key visit) (any, bool) {
+	value, seen := w.memo[key]
+	if seen {
+		w.memoHits++
+		if seed, omit := value.(omitRuleSeed); omit {
+			w.propertySeedHits++
+			return seed.value, true
+		}
+	}
+	return value, seen
 }
 
 type staticTextProbe struct{}
@@ -1517,8 +1559,7 @@ func (w *walk) custom(rv reflect.Value) (any, bool) {
 	}
 	key, stable := serializerMemoIdentity(rv, target)
 	if stable {
-		if value, seen := w.memo[key]; seen {
-			w.memoHits++
+		if value, seen := w.lookupMemo(key); seen {
 			return value, true
 		}
 		if d, seen := w.dumped[key]; seen {
@@ -1650,8 +1691,7 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 	w.written = nil
 	if w.serializers && w.decoded == 0 {
 		if key, stable := serializerIdentity(rv); stable {
-			if value, seen := w.memo[key]; seen {
-				w.memoHits++
+			if value, seen := w.lookupMemo(key); seen {
 				return value, true
 			}
 		}
@@ -1737,9 +1777,14 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		defer func() { w.copies[at] = copied{out, keep, w.omitted} }()
 	}
 	if w.serializers && key.ptr != nil && w.decoded == 0 {
+		hits := w.propertySeedHits
 		defer func() {
 			if keep && !w.cutOpen[key] {
-				w.memo[key] = out
+				value := out
+				if w.propertySeedHits != hits {
+					value = omitRuleSeed{out}
+				}
+				w.memo[key] = value
 			}
 		}()
 	}
@@ -1967,6 +2012,7 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		omitted, lead := false, dropped
 		var refused []string
 		var written map[string]reflect.Value
+		properties := w.propertyOmissions != nil && w.depth == 1
 		// Entries whose keys are left out still count; with no place in the order they count first.
 		for ; dropped > 0; dropped-- {
 			if !w.take() {
@@ -1987,10 +2033,16 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 			if !entry.value.IsValid() {
 				continue // left out where it was resolved: counts once, here
 			}
+			if properties {
+				w.propertySeedHits = 0
+			}
 			if e, ok := w.typed(entry.value); ok && !w.isBytes(e) {
 				m[entry.name] = e
 			} else {
 				omitted = true
+			}
+			if properties && w.propertySeedHits > 0 {
+				w.propertyOmissions[entry.name] = true
 			}
 			if w.resolve && w.written != nil {
 				if written == nil {
