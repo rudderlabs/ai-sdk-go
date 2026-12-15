@@ -64,7 +64,7 @@ func emitAIRatesContext(client analytics.Client, event, userID, anonymousID stri
 			Event:             event,
 			UserId:            userID,
 			AnonymousId:       anonymousID,
-			Properties:        analytics.Properties(fitProperties(event, jsonSafeMap(properties))),
+			Properties:        analytics.Properties(fitProperties(event, jsonSafeProperties(event, properties))),
 			OriginalTimestamp: at.UTC(),
 			Context:           &analytics.Context{Extra: extra},
 		}
