@@ -131,6 +131,17 @@ func validPendingRecords(records []map[string]any, kinds map[string]string, call
 			if properties, ok := outcome["properties"].(map[string]any); !ok || properties == nil {
 				return false
 			}
+			if v, exists := outcome["omitted_properties"]; exists {
+				omitted, ok := v.(map[string]any)
+				if !ok || omitted == nil {
+					return false
+				}
+				for _, marked := range omitted {
+					if marked != true {
+						return false
+					}
+				}
+			}
 			if v, exists := outcome["error_type"]; exists && v != "api_error" {
 				return false
 			}

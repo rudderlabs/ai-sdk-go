@@ -754,9 +754,10 @@ type recordedTool struct {
 }
 
 type pendingEvent struct {
-	event string
-	props func() map[string]any
-	at    time.Time
+	event   string
+	props   func() map[string]any
+	omitted []string
+	at      time.Time
 	// rates is the snapshot a fitted event was sampled under, when pinned.
 	rates  map[string]float64
 	pinned bool
@@ -2484,6 +2485,7 @@ func (i *Interaction) runToolEvents(jobs []toolEventJob) {
 type toolRuleOutcome struct {
 	suppressed bool
 	properties map[string]any
+	omitted    map[string]bool
 	resultSize int
 	// errorType keeps the vendor output failure's category once pause discards the raw output.
 	errorType string
@@ -2520,12 +2522,12 @@ func evaluateToolRule(rule ToolEventRule, t recordedTool, capture capture.Resolv
 		}
 	}
 	// Rule callbacks see the originals above. Encoding sees their detached report snapshots.
-	properties := captureProperties(custom, captureSeed{memo: t.argsContent.memo, layouts: t.argsContent.layouts}, captureSeed{memo: t.resultContent.memo, layouts: t.resultContent.layouts})
+	properties, omitted := capturePropertiesWithOmissions(custom, captureSeed{memo: t.argsContent.memo, layouts: t.argsContent.layouts}, captureSeed{memo: t.resultContent.memo, layouts: t.resultContent.layouts})
 	resultSize := -1
 	if t.hasResult {
 		resultSize = t.resultContent.size
 	}
-	return &toolRuleOutcome{properties: jsonSafeMap(properties), resultSize: resultSize, errorType: errorType}
+	return &toolRuleOutcome{properties: jsonSafeMap(properties), omitted: omitted, resultSize: resultSize, errorType: errorType}
 }
 
 // Freeze deferred rules after paused-event delivery. Callbacks and encoding run outside mu.
@@ -2604,10 +2606,14 @@ func (i *Interaction) toolEvent(rule ToolEventRule, t recordedTool, original *re
 	}
 	// SDK overrides are no longer custom properties and must survive size trimming.
 	keys := make([]string, 0, len(custom))
+	var omitted []string
 	for k, v := range custom {
 		if _, sdkOwned := p[propertyName(k)]; !sdkOwned {
 			p[k] = v
 			keys = append(keys, k)
+			if outcome.omitted[k] {
+				omitted = append(omitted, k)
+			}
 		}
 	}
 	rates := cfg().sampleRates
@@ -2616,7 +2622,7 @@ func (i *Interaction) toolEvent(rule ToolEventRule, t recordedTool, original *re
 	i.mu.Lock()
 	defer i.unlock()
 	original.eventEmitted = true
-	i.sendLockedRates(rule.Event, func() map[string]any { return p }, rates, true)
+	i.sendLockedRates(rule.Event, func() map[string]any { return p }, omitted, rates, true)
 }
 
 func toolStatus(err *bool) string {
@@ -2636,15 +2642,15 @@ func roundMS(d time.Duration) int64 {
 // sendLocked queues an event; the prompt event is held until the first call or the end, so it
 // carries that call's integration tag and an integration's client.
 func (i *Interaction) sendLocked(event string, props func() map[string]any) {
-	i.sendLockedRates(event, props, nil, false)
+	i.sendLockedRates(event, props, nil, nil, false)
 }
 
-func (i *Interaction) sendLockedRates(event string, props func() map[string]any, rates map[string]float64, pinned bool) {
+func (i *Interaction) sendLockedRates(event string, props func() map[string]any, omitted []string, rates map[string]float64, pinned bool) {
 	now := time.Now()
 	if i.eventClock != nil {
 		now = i.eventClock()
 	}
-	i.pending = append(i.pending, pendingEvent{event, props, now, rates, pinned})
+	i.pending = append(i.pending, pendingEvent{event, props, omitted, now, rates, pinned})
 	if event != "ai_user_prompt_created" {
 		i.settled = true
 	}
@@ -2656,6 +2662,7 @@ type outgoing struct {
 	client      analytics.Client
 	event       string
 	props       map[string]any
+	omitted     []string
 	integration string
 	at          time.Time
 	rates       map[string]float64
@@ -2669,7 +2676,7 @@ func (i *Interaction) flushLocked() {
 	}
 	client := i.analytics()
 	for _, e := range i.pending {
-		i.outbox = append(i.outbox, outgoing{client, e.event, e.props(), i.integration, e.at, e.rates, e.pinned})
+		i.outbox = append(i.outbox, outgoing{client, e.event, e.props(), e.omitted, i.integration, e.at, e.rates, e.pinned})
 	}
 	i.pending = nil
 }
@@ -2699,7 +2706,7 @@ func (i *Interaction) unlockSpan(sendSpan func()) {
 			leave := i.enterCallback(false)
 			defer leave()
 			if e.pinned {
-				emitPreparedAIRates(e.client, e.event, i.userID, i.anonymousID, e.props, i.messageContext(), e.integration, e.at, e.rates)
+				emitPreparedAIRates(e.client, e.event, i.userID, i.anonymousID, e.props, e.omitted, i.messageContext(), e.integration, e.at, e.rates)
 				return
 			}
 			emitPreparedAI(e.client, e.event, i.userID, i.anonymousID, e.props, i.messageContext(), e.integration, e.at)
@@ -3399,6 +3406,13 @@ func pendingTool(c *recordedTool) map[string]any {
 	}
 	if c.ruleOutcome != nil {
 		outcome := map[string]any{"suppressed": c.ruleOutcome.suppressed, "properties": maps.Clone(c.ruleOutcome.properties)}
+		if len(c.ruleOutcome.omitted) > 0 {
+			omitted := make(map[string]any, len(c.ruleOutcome.omitted))
+			for key := range c.ruleOutcome.omitted {
+				omitted[key] = true
+			}
+			outcome["omitted_properties"] = omitted
+		}
 		if c.ruleOutcome.resultSize >= 0 {
 			outcome["result_size_bytes"] = c.ruleOutcome.resultSize
 		}
@@ -3658,6 +3672,12 @@ func (i *Interaction) restorePending(snapshot *PausedInteraction) {
 		c.calls = max(c.calls, 1)
 		if outcome, ok := p["rule_outcome"].(map[string]any); ok {
 			c.ruleOutcome = &toolRuleOutcome{suppressed: pendingBool(outcome, "suppressed"), properties: maps.Clone(outcome["properties"].(map[string]any)), resultSize: -1}
+			if omitted, ok := outcome["omitted_properties"].(map[string]any); ok {
+				c.ruleOutcome.omitted = make(map[string]bool, len(omitted))
+				for key := range omitted {
+					c.ruleOutcome.omitted[key] = true
+				}
+			}
 			if _, ok := outcome["result_size_bytes"]; ok {
 				c.ruleOutcome.resultSize = int(pendingNumber(outcome, "result_size_bytes"))
 			}
