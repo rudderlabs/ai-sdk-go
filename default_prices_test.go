@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math"
 	"testing"
+	"time"
 )
 
 func useDefaultPrices(t *testing.T, entries string) {
@@ -257,6 +258,76 @@ func TestPreferRegisteredPricesTwins(t *testing.T) {
 			})
 			assertPreferredCost(t, r.response(t), test.wantCost, test.wantSource)
 		})
+	}
+}
+
+func TestPreferRegisteredPricesFromMergedTwins(t *testing.T) {
+	const datedModel = "claude-sonnet-4-20250514"
+	type expected struct {
+		model, source string
+		input, tools  int
+		cost          float64
+		fees          *float64
+	}
+	for _, test := range []struct {
+		name, spanModel, wrapperModel, wrapperError string
+		wrapperInput                                int
+		failedTwins                                 bool
+		spanFirst, wrapperFirst                     expected
+	}{
+		{"cancelled", "m", "m", "cancelled", 500_000, false,
+			expected{"m", costReported, 500_000, 0, 0.5, nil}, expected{"m", costReported, 500_000, 0, 0.5, nil}},
+		{"zero tokens", "m", "m", "", 0, false,
+			expected{"m", costReported, 0, 0, 0.5, nil}, expected{"m", costReported, 0, 0, 0.5, nil}},
+		{"only dated model registered", datedModel, "m", "", 1_000_000, false,
+			expected{"claude-sonnet-4", costRegistered, 1_000_000, 0, 3, nil}, expected{"m", costReported, 1_000_000, 0, 0.5, nil}},
+		{"both failed", "m", "m", "api_error", 1_000_000, true,
+			expected{"m", costRegistered, 500_000, 1, 1.75, Ptr(0.25)}, expected{"m", costRegistered, 1_000_000, 2, 3.5, Ptr(0.5)}},
+	} {
+		for _, spanFirst := range []bool{true, false} {
+			order := "wrapper first"
+			if spanFirst {
+				order = "span first"
+			}
+			t.Run(test.name+"/"+order, func(t *testing.T) {
+				r := setupAI(t, WithPreferRegisteredPrices(true), WithLLMCallEvents(true))
+				useDefaultPrices(t, sampleDefaultPrice)
+				price := rate(3, 0)
+				price.ServerToolPerCall = map[string]float64{"web_search": 0.25}
+				mustPrice(t, test.spanModel, price)
+				span := LLMCall{Provider: "openai", Model: test.spanModel, Integration: "tracing", ResponseID: "twin", InputTokens: 500_000, CostUSD: Ptr(0.5), StartedAt: time.UnixMilli(100), EndedAt: time.UnixMilli(110)}
+				wrapper := LLMCall{Provider: "openai", Model: test.wrapperModel, Integration: "openai", ResponseID: "twin", InputTokens: test.wrapperInput, ErrorType: test.wrapperError}
+				if test.failedTwins {
+					span.ErrorType, wrapper.CostUSD = "api_error", Ptr(0.5)
+					span.ServerToolCalls = map[string]int{"web_search": 1}
+					wrapper.ServerToolCalls = map[string]int{"web_search": 2}
+				}
+				firstReport, twin, want := wrapper, span, test.wrapperFirst
+				if spanFirst {
+					firstReport, twin, want = span, wrapper, test.spanFirst
+				}
+				const callEvent = "ai_llm_response_received"
+				run(t, InteractionOptions{}, func(_ context.Context, turn *Interaction) {
+					turn.RecordCall(firstReport)
+					if emitted := len(r.named(callEvent)); (emitted == 0) != spanFirst {
+						t.Fatalf("unexpected call event count before merge: %d", emitted)
+					}
+					turn.RecordCall(twin)
+				})
+				response := r.response(t)
+				assertPreferredCost(t, response, Ptr(want.cost), want.source)
+				auditAssertEqual(t, response["total_input_tokens"], want.input)
+				usage := map[string]any{"model": want.model, "input_tokens": want.input,
+					"cost_usd": want.cost, "cost_source": want.source, "server_tool_cost_usd": want.fees}
+				if want.tools > 0 {
+					usage["server_tool_call_count"] = want.tools
+				}
+				auditAssertSubset(t, response["usage_breakdown"].([]map[string]any)[0], usage)
+				if spanFirst {
+					auditAssertSubset(t, r.props(t, callEvent), usage)
+				}
+			})
+		}
 	}
 }
 
