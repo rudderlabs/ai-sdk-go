@@ -95,6 +95,18 @@ func TestToolRuleStructStripsPayloadWhenMarkerIsSkipped(t *testing.T) {
 	}
 }
 
+func TestToolRuleStructKeepsDataWhenMarkerIsOmitted(t *testing.T) {
+	part := &struct {
+		MimeType string `json:"mime_type,omitempty"`
+		Data     string `json:"data"`
+	}{Data: "ordinary"}
+	args := map[string]any{"part": part}
+	props := recordRuleProperties(t, true, args, func() map[string]any { return args })
+	if got, want := mustJSON(props["part"]), `{"data":"ordinary"}`; got != want {
+		t.Errorf("part = %s, want %s", got, want)
+	}
+}
+
 func TestToolRuleKeepsBudgetedArgumentKeysOut(t *testing.T) {
 	args := map[string]any{"z": "SENTINEL"}
 	for index := range 100_000 {

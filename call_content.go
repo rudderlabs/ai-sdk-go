@@ -2945,7 +2945,7 @@ func typeText(v reflect.Value) (text string, known bool) {
 	return "", true
 }
 
-// structMarkers reads the cut or filtered fields without their omission rules, so no app IsZero runs.
+// structMarkers reads cut fields and fields encountered but dropped by the report, without rerunning IsZero.
 func structMarkers(rv reflect.Value, report map[string]any, lay *layout, cut bool) (media, blob, hasURI bool) {
 	for _, f := range cachedJSONFields(rv.Type()) {
 		skipped := report != nil && !ruleReportHasKey(report, lay, f.name)
@@ -2957,6 +2957,11 @@ func structMarkers(rv reflect.Value, report map[string]any, lay *layout, cut boo
 			continue
 		}
 		hasURI = hasURI || skipped && f.name == "uri" && value.IsValid()
+		if !cut {
+			if _, seen := report[f.name]; !seen && (lay == nil || lay.orderOnly || !slices.Contains(lay.names, f.name)) {
+				continue
+			}
+		}
 		m, b := markers(f.name, value)
 		media, blob = media || m, blob || b
 	}
