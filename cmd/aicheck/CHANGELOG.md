@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.10.0](https://github.com/rudderlabs/ai-sdk-go/compare/cmd/aicheck/v0.9.2...cmd/aicheck/v0.10.0) (2026-12-15)
+
+
+### Features
+
+* **mcp:** derive mcp_session_id for requests with no session [SDK-7667] ([#165](https://github.com/rudderlabs/ai-sdk-go/issues/165)) ([ac1e058](https://github.com/rudderlabs/ai-sdk-go/commit/ac1e058f55d3f125a12af1135cc1d97a6d6f6d42))
+* **mcp:** send requested field names on mcp_elicitation_completed [SDK-7662] ([#164](https://github.com/rudderlabs/ai-sdk-go/issues/164)) ([6c689dc](https://github.com/rudderlabs/ai-sdk-go/commit/6c689dc6831384a62b8f1e9d7a284fe5b76aaee9))
+* **pricing:** ship a default model price table [SDK-7666] ([#173](https://github.com/rudderlabs/ai-sdk-go/issues/173)) ([abcd4f3](https://github.com/rudderlabs/ai-sdk-go/commit/abcd4f3e48feecf1eca850b03d076bee8378a9cd))
+* **spec:** check mcp_session_id against its source [SDK-7668] ([#174](https://github.com/rudderlabs/ai-sdk-go/issues/174)) ([6f32880](https://github.com/rudderlabs/ai-sdk-go/commit/6f328805b99764222e95a8c56fa5ac5988d57f1a))
+
 ## [0.9.2](https://github.com/rudderlabs/ai-sdk-go/compare/cmd/aicheck/v0.9.1...cmd/aicheck/v0.9.2) (2026-12-11)
 
 
