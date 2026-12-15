@@ -28,7 +28,9 @@ type attempt struct {
 	call      *Call
 	errorType string
 	key       attemptKey
-	// closed: the SDK closed the response unread, so it means to retry.
+	// bodyReadFailed: the read error is known before the SDK cancels the attempt context.
+	bodyReadFailed bool
+	// closed: the SDK may retry after a transport failure or a response it closed unread.
 	closed atomic.Bool
 	mu     sync.Mutex
 	// stop cancels the context watch of an ephemeral attempt.
@@ -184,7 +186,7 @@ func (a *attempt) settle() {
 	defer a.release()
 	a.stopWatches()
 	t := a.errorType
-	if err := a.call.HTTPRequest.Context().Err(); err != nil {
+	if err := a.call.HTTPRequest.Context().Err(); err != nil && !a.bodyReadFailed {
 		t = ErrorTypeOfTransport(err) // the SDK returned the context error instead of retrying
 	}
 	a.spec.failed(a.call, t)
@@ -214,7 +216,7 @@ func (a *attempt) hold() {
 		a.done = hook.Track()
 		a.stop = context.AfterFunc(a.call.HTTPRequest.Context(), a.contextDone)
 	}
-	if a.call.Span != nil {
+	if a.call.Span != nil || (a.call.Ephemeral && a.bodyReadFailed) {
 		a.grace = time.AfterFunc(retryGrace, a.settleIfTaken)
 	}
 	a.mu.Unlock()

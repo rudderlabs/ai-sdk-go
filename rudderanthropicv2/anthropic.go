@@ -26,6 +26,8 @@ package rudderanthropicv2
 import (
 	"encoding/json"
 	"errors"
+	"net/http"
+	"reflect"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
 	"github.com/anthropics/anthropic-sdk-go/v2/option"
@@ -55,10 +57,44 @@ func WithAnalytics(client analytics.Client) Option { return func(c *config) { c.
 
 // WithTracking returns a client option that tracks Messages API calls (streamed or not).
 func WithTracking(opts ...Option) option.RequestOption {
-	return option.WithMiddleware(Middleware(opts...))
+	return newTrackingOption(option.RequestOption.Apply, Middleware(opts...))
+}
+
+type trackingOption[Config any] struct{ middleware option.Middleware }
+
+// newTrackingOption infers the SDK's internal request config type from Apply.
+func newTrackingOption[Config any](_ func(option.RequestOption, *Config) error, middleware option.Middleware) trackingOption[Config] {
+	return trackingOption[Config]{middleware: middleware}
+}
+
+// Apply composes tracking into the existing chain without counting it as an auth
+// middleware: the SDK's noCredentialsSentinel skips its check if the chain has more than one entry.
+func (o trackingOption[Config]) Apply(cfg *Config) error {
+	field := reflect.ValueOf(cfg).Elem().FieldByName("Middlewares")
+	if !field.CanAddr() || !field.Addr().CanInterface() {
+		return errors.New("rudderanthropicv2: cannot preserve SDK credential checks: middleware field unavailable")
+	}
+	chain, ok := field.Addr().Interface().(*[]option.Middleware)
+	if !ok {
+		return errors.New("rudderanthropicv2: cannot preserve SDK credential checks: unexpected middleware type")
+	}
+	middlewares := *chain
+	if len(middlewares) == 0 {
+		*chain = append(middlewares, o.middleware)
+		return nil
+	}
+	last := len(middlewares) - 1
+	previous := middlewares[last]
+	middlewares[last] = func(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+		return previous(req, func(req *http.Request) (*http.Response, error) {
+			return o.middleware(req, next)
+		})
+	}
+	return nil
 }
 
 // Middleware returns the tracking middleware, for option.WithMiddleware.
+// Prefer [WithTracking] to preserve the SDK's default missing-credentials check.
 func Middleware(opts ...Option) option.Middleware {
 	c := config{provider: "anthropic"}
 	for _, o := range opts {

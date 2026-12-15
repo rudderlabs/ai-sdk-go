@@ -236,53 +236,19 @@ func (s *Spec) Intercept(req *http.Request, send func(*http.Request) (*http.Resp
 		}
 	}
 	resp, err = next(req)
-	if err == nil && prepared != nil && len(prepared.Names) > 0 && refusedParams(resp, prepared.Names) != "" {
-		why := refusedParams(resp, prepared.Names)
-		_ = resp.Body.Close()
-		resp, err = next(original)
-		if err == nil && resp.StatusCode < 400 && why == "named" && prepared.Accepted != nil {
-			safe(prepared.Accepted)
+	if err == nil && prepared != nil && len(prepared.Names) > 0 {
+		if why := refusedParams(resp, prepared.Names); why != "" {
+			_ = resp.Body.Close()
+			resp, err = next(original)
+			if err == nil && resp.StatusCode < 400 && why == "named" && prepared.Accepted != nil {
+				safe(prepared.Accepted)
+			}
 		}
 	}
-	if err != nil {
-		c.EndedAt = time.Now()
-		t := ErrorTypeOfTransport(err)
-		safe(func() { NoteCallError(i, err, t) })
-		// Keep the invocation span across connection failures too. A per-attempt timeout
-		// can expire before the SDK retries; give it the same grace as an unread response.
-		if numbered && (!ephemeral || span != nil) && (req.Context().Err() == nil || (span != nil && errors.Is(err, context.DeadlineExceeded))) {
-			a := &attempt{spec: s, call: c, errorType: t, key: key}
-			a.closed.Store(true)
-			safe(a.hold)
-			return resp, err
-		}
-		s.failed(c, t)
-		return resp, err
+	if err == nil {
+		c.HTTPStatus = resp.StatusCode
 	}
-	c.HTTPStatus = resp.StatusCode
-	if resp.StatusCode >= 400 {
-		raw := peekBody(resp)
-		c.EndedAt = time.Now() // after the body read, as for successful responses
-		var decoded map[string]any
-		_ = json.Unmarshal(raw, &decoded)
-		t := ""
-		if s.ErrorType != nil {
-			safe(func() { t = s.ErrorType(resp.StatusCode, decoded) })
-		}
-		if t == "" {
-			t = HTTPErrorType(resp.StatusCode, decoded)
-		}
-		if numbered {
-			// Recorded once the SDK shows whether it retries (see retry.go).
-			a := &attempt{spec: s, call: c, errorType: t, key: key}
-			safe(a.hold)
-			resp.Body = &probeBody{ReadCloser: resp.Body, a: a}
-			return resp, nil
-		}
-		s.failed(c, t)
-		return resp, nil
-	}
-	if stream && s.NewStream != nil && isEventStream(resp) {
+	if err == nil && resp.StatusCode < 400 && stream && s.NewStream != nil && isEventStream(resp) {
 		var h StreamHandler
 		safe(func() { h = s.NewStream(c, resp) })
 		if h != nil {
@@ -321,7 +287,46 @@ func (s *Spec) Intercept(req *http.Request, send func(*http.Request) (*http.Resp
 			return resp, nil
 		}
 	}
-	reply := peekBody(resp)
+	var reply []byte
+	failure := err
+	if err == nil {
+		reply, failure = peekBody(resp)
+	}
+	if failure != nil {
+		c.EndedAt = time.Now()
+		t := ErrorTypeOfTransport(failure)
+		safe(func() { NoteCallError(i, failure, t) })
+		// Keep the invocation across connection or body-read failures if the SDK retries.
+		if numbered && (!ephemeral || span != nil || err == nil) && (req.Context().Err() == nil || (span != nil && errors.Is(failure, context.DeadlineExceeded))) {
+			a := &attempt{spec: s, call: c, errorType: t, key: key, bodyReadFailed: err == nil}
+			a.closed.Store(true)
+			safe(a.hold)
+			return resp, err
+		}
+		s.failed(c, t)
+		return resp, err
+	}
+	if resp.StatusCode >= 400 {
+		c.EndedAt = time.Now() // after the body read, as for successful responses
+		var decoded map[string]any
+		_ = json.Unmarshal(reply, &decoded)
+		t := ""
+		if s.ErrorType != nil {
+			safe(func() { t = s.ErrorType(resp.StatusCode, decoded) })
+		}
+		if t == "" {
+			t = HTTPErrorType(resp.StatusCode, decoded)
+		}
+		if numbered {
+			// Recorded once the SDK shows whether it retries (see retry.go).
+			a := &attempt{spec: s, call: c, errorType: t, key: key}
+			safe(a.hold)
+			resp.Body = &probeBody{ReadCloser: resp.Body, a: a}
+			return resp, nil
+		}
+		s.failed(c, t)
+		return resp, nil
+	}
 	safe(func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -410,7 +415,10 @@ func refusedParams(resp *http.Response, names []string) string {
 	if resp.StatusCode != 400 && resp.StatusCode != 422 {
 		return ""
 	}
-	raw := peekBody(resp)
+	raw, err := peekBody(resp)
+	if err != nil {
+		return ""
+	}
 	for _, n := range names {
 		if bytes.Contains(raw, []byte(n)) {
 			return "named"
@@ -450,15 +458,23 @@ func withBody(req *http.Request, b []byte) *http.Request {
 }
 
 // peekBody reads a response body and puts it back for the SDK.
-func peekBody(resp *http.Response) []byte {
+func peekBody(resp *http.Response) ([]byte, error) {
 	if resp.Body == nil {
-		return nil
+		return nil, nil
 	}
-	raw, _ := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	resp.Body = io.NopCloser(bytes.NewReader(raw))
-	return raw
+	var replay io.Reader = bytes.NewReader(raw)
+	if err != nil {
+		replay = io.MultiReader(replay, bodyReadError{err})
+	}
+	resp.Body = io.NopCloser(replay)
+	return raw, err
 }
+
+type bodyReadError struct{ err error }
+
+func (r bodyReadError) Read([]byte) (int, error) { return 0, r.err }
 
 func safe(fn func()) {
 	defer func() {

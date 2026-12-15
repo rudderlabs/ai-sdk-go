@@ -2,8 +2,11 @@ package rudderopenai_test
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -28,6 +31,38 @@ func retryingClient(llm *testkit.LLM) openai.Client {
 
 func retryPrices() rudderstackai.ConfigOption {
 	return rudderstackai.WithPrices(map[string]rudderstackai.ModelPrice{"gpt-4.1-mini": {TokenPrice: rudderstackai.TokenPrice{InputPerMtok: 2}}})
+}
+
+func TestDroppedBodyWithoutRetry(t *testing.T) {
+	for _, status := range []int{200, 400} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			rec, llm := setup(t)
+			dropped := reply(t, retriedAnswer)
+			dropped.Status = status
+			if status == 400 {
+				dropped.JSON = []byte(`{"error":{"message":"bad request","type":"invalid_request_error"}}`)
+			}
+			dropped.Headers = map[string]string{"Content-Length": strconv.Itoa(len(dropped.JSON) + 1)}
+			llm.Script("openai.chat", dropped, dropped)
+			opts := []option.RequestOption{option.WithBaseURL(llm.URL + "/v1"), option.WithAPIKey("sk-test"), option.WithMaxRetries(1), option.WithUnsafeAllowHTTP()}
+			plain := openai.NewClient(opts...)
+			tracked := openai.NewClient(append(opts, rudderopenai.WithTracking())...)
+			_, plainErr := plain.Chat.Completions.New(context.Background(), openai.ChatCompletionNewParams{}, body(chatBody))
+			trackedErr := inInteraction(t, func(ctx context.Context) error {
+				_, err := tracked.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{}, body(chatBody))
+				return err
+			})
+			if !errors.Is(plainErr, io.ErrUnexpectedEOF) || !errors.Is(trackedErr, io.ErrUnexpectedEOF) {
+				t.Fatalf("want unexpected EOF; plain=%v, tracked=%v", plainErr, trackedErr)
+			}
+			if got := len(llm.Requests("openai.chat")); got != 2 {
+				t.Fatalf("requests = %d, want 2", got)
+			}
+			if event := one(t, rec.events(t), "ai_response_received"); event["response_status"] != "error" {
+				t.Fatalf("unexpected event: %v", event)
+			}
+		})
+	}
 }
 
 // Node.js and Python wrap the SDK method: a retried call is one call, priced once.
