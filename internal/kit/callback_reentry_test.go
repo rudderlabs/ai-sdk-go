@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -190,5 +191,26 @@ func TestFlushWaitsForReservedStreamCompletion(t *testing.T) {
 	genAI := p["gen_ai"].(map[string]any)
 	if genAI["input_tokens"] != 10 {
 		t.Fatalf("usage: %v", genAI)
+	}
+}
+
+// Close from another goroutine returns after the reader's callbacks report the stream, so the
+// app's next step (a tracing twin, End) sees the call.
+func TestCloseWaitsForReaderReport(t *testing.T) {
+	h := &reentryHandler{}
+	body := io.NopCloser(strings.NewReader("data: value\n\ndata: more\n\n"))
+	b := &sseBody{src: body, reader: bufio.NewReader(body), h: h, ctx: context.Background()}
+	inEvent, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	h.event = func() { once.Do(func() { close(inEvent); <-release }) }
+	h.finish = func() { close(finished) }
+	go func() { _, _ = io.ReadAll(b) }()
+	<-inEvent
+	time.AfterFunc(20*time.Millisecond, func() { close(release) })
+	_ = b.Close()
+	select {
+	case <-finished:
+	default:
+		t.Fatal("Close returned before the reader reported the stream")
 	}
 }
