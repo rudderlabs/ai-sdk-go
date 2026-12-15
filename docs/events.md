@@ -249,12 +249,12 @@ Totals and usage entries omit credits when any successful call has no credit pri
 
 A call's cost is, in order:
 
-1. `LLMCall.CostUSD`, a cost the provider or gateway reported (OpenRouter and LiteLLM `usage.cost`, the LiteLLM proxy's `x-litellm-response-cost` header);
+1. `LLMCall.CostUSD`, a cost the provider or gateway reported (OpenRouter and LiteLLM `usage.cost`, the LiteLLM proxy's `x-litellm-response-cost` header), unless the [registered-price override](configuration.md#pricing) applies;
 2. otherwise a [registered price](configuration.md#pricing) matching the call;
 3. otherwise the default list price for the provider and model, if any;
 4. otherwise none: the call keeps its tokens and has no `cost_usd`.
 
-A failed or cancelled call (`ErrorType` set), or one with `UsageUnknown`, is priced only from a reported `CostUSD`. `total_cost_usd` is the sum of the priced calls, sent only when at least one call was priced and every successful call was, so a partial total never understates spend. A real priced `0` is sent as `0`. Costs are rounded half-up to 8 decimals.
+A failed or cancelled call (`ErrorType` set), or one with `UsageUnknown`, is priced only if it reported `CostUSD`. A failed call keeps the reported cost or the registered price that replaced it. `total_cost_usd` is the sum of the priced calls, sent only when at least one call was priced and every successful call was, so a partial total never understates spend. A real priced `0` is sent as `0`. Costs are rounded half-up to 8 decimals.
 
 `cost_source` is `reported`, `registered` or `default`, and is only sent with `cost_usd`. `total_cost_source` and each group's `cost_source` use the least certain source among the summed calls: `default`, then `registered`, then `reported`.
 

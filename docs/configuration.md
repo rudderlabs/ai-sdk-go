@@ -257,7 +257,7 @@ See [Product trace ID](tracing.md#product-trace-id).
 
 When `CreditCall.CostUSD` is set, `CreditCall.CostSource` is `reported`, `registered` or `default`; otherwise it is empty. For example, return nil for `default` if you don't want to convert a list-price estimate to credits.
 
-When a wrapper report and tracing span describe the same call, the SDK merges them before pricing the merged usage, metadata, and reported cost. The merge discards earlier hook-calculated credits and ignores any in-flight result for the old input. Explicit credits from either report, including zero, take precedence.
+When a wrapper report and tracing span describe the same call, the credits hook prices the merged usage and metadata with the merged call's USD cost. The merge discards earlier hook-calculated credits and ignores any in-flight result for the old input. Explicit credits from either report, including zero, take precedence.
 
 While a first report's credits hook runs, the report is available for twin matching but does not count toward usage or call limits unless its twin arrives. End does not wait for pricing: results from hooks already running when End starts are discarded. Reports submitted by response capture can still be priced.
 
@@ -265,9 +265,13 @@ The credits hook must be side-effect free and idempotent. It may run again if us
 
 Known limit: a same-source duplicate whose hook started before the twin merge can update `BYOK` or `FallbackUsed` after merging without triggering repricing. Calculated credits may then reflect the earlier metadata.
 
-The SDK ships default list prices from [genai-prices](https://github.com/pydantic/genai-prices) (MIT; see `THIRD-PARTY-NOTICES`). They refresh about monthly and ship in regular releases, so models released since your SDK version may have no default price. A provider, gateway or framework-reported cost wins. Next come your registered prices, then the defaults. Use `RegisterPrice` to override a default at runtime, for example for a negotiated rate. Unpriced calls retain tokens and have no cost ([rules](events.md#cost)).
+The SDK ships default list prices from [genai-prices](https://github.com/pydantic/genai-prices) (MIT; see `THIRD-PARTY-NOTICES`). They refresh about monthly and ship in regular releases, so models released since your SDK version may have no default price. A provider, gateway or framework-reported cost wins unless the registered-price override applies. Next come your registered prices, then the defaults. Use `RegisterPrice` to override a default at runtime, for example for a negotiated rate. Unpriced calls retain tokens and have no cost ([rules](events.md#cost)).
 
 Default prices are on unless you set `Configure(WithDefaultPrices(false))`. With them off, only reported costs and registered prices are used; `EstimateCost` returns `(0, false)` if no registered price matches.
+
+Reported costs can be wrong for you, for example when a provider bills above the list price a framework reports. Set `Configure(WithPreferRegisteredPrices(true))` and a matching registered price replaces a reported cost, on successful and failed calls, when the call's token usage is known and its input or output token count is nonzero (`cost_source: "registered"`). Default prices never replace a reported cost. Off by default.
+
+A failed call keeps a cost it reported or, with `WithPreferRegisteredPrices(true)`, the registered price that replaced it, and that cost counts in totals. The override does not apply to cancelled calls.
 
 ```go
 err := rudderstackai.RegisterPrice("claude-sonnet-4-5", rudderstackai.ModelPrice{

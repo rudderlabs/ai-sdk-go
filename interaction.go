@@ -147,7 +147,8 @@ type LLMCall struct {
 	CacheWriteTokens int
 	// CacheWrite1hTokens are Anthropic 1-hour cache writes (a subset of CacheWriteTokens).
 	CacheWrite1hTokens int
-	// CostUSD is a cost the provider, gateway or framework reported. Wins over estimated prices.
+	// CostUSD is a cost the provider, gateway or framework reported. Wins over estimated prices
+	// unless [WithPreferRegisteredPrices] applies.
 	CostUSD *float64
 	// ServiceTier as the provider reports it (default, flex, priority, batch...); normalised to
 	// batch, flex, standard, fast or other.
@@ -688,7 +689,7 @@ type recordedCall struct {
 	pricingStaged                                    *recordedCall
 	reportSequence                                   int
 	creditsExplicit                                  bool
-	costExplicit                                     bool
+	costExplicit, costReplaced                       bool
 	costSource                                       string
 	credits                                          *float64
 	callPurpose                                      string
@@ -1554,9 +1555,12 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 		costSource = costReported
 	}
 	costExplicit := cost != nil
-	if call.ErrorType == "" && cost == nil && !call.UsageUnknown {
-		if priced, fees, source := priceCall(call.Provider, call.Model, input, output, nonNegative(call.CachedInputTokens), cacheWrite, min(nonNegative(call.CacheWrite1hTokens), cacheWrite), tier, serverTools); source != "" {
+	overrideReported := c.preferRegisteredPrices && costExplicit && !call.UsageUnknown &&
+		(input > 0 || output > 0) && call.ErrorType != "cancelled"
+	if (call.ErrorType == "" && cost == nil && !call.UsageUnknown) || overrideReported {
+		if priced, fees, source := priceCall(call.Provider, call.Model, input, output, nonNegative(call.CachedInputTokens), cacheWrite, min(nonNegative(call.CacheWrite1hTokens), cacheWrite), tier, serverTools, overrideReported); source != "" {
 			cost, serverToolCost, costSource = &priced, fees, source
+			costExplicit = false
 		}
 	}
 	callCount := max(call.CallCount, 1)
@@ -1585,7 +1589,8 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 	r := &recordedCall{
 		startedAt: call.StartedAt, endedAt: call.EndedAt,
 		fromSpan: fromSpan, usageUnknown: call.UsageUnknown,
-		costExplicit: costExplicit, creditsExplicit: credits != nil, credits: credits, callPurpose: call.CallPurpose, fallbackUsed: call.FallbackUsed, byok: call.BYOK,
+		costExplicit: costExplicit, costReplaced: overrideReported && !costExplicit,
+		creditsExplicit: credits != nil, credits: credits, callPurpose: call.CallPurpose, fallbackUsed: call.FallbackUsed, byok: call.BYOK,
 		latency: latency, ttft: ttft, firstTokenAt: firstTokenAt,
 		provider: call.Provider, model: canonicalModel(call.Model), requestedModel: call.RequestedModel, agentName: call.AgentName,
 		rawModel:  call.Model,
@@ -1651,7 +1656,7 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 		if len(i.calls) >= cfg().limits.MaxCallsPerInteraction {
 			i.prepareCallLocked(r)
 			i.mergeCallAnswerLocked(twin, r)
-			mergeCallTwin(twin, r)
+			mergeCallTwin(twin, r, c.preferRegisteredPrices)
 			i.admitCallLocked(twin, c)
 			return !r.fromSpan
 		}
@@ -1683,7 +1688,7 @@ func (i *Interaction) priceTwinLocked(twin, later *recordedCall, c config) bool 
 	if mayPrice {
 		merged.pricingOriginal = &original
 	}
-	mergeCallTwin(merged, later)
+	mergeCallTwin(merged, later, c.preferRegisteredPrices)
 	i.priceCallCreditsLocked(merged, c.credits)
 	if i.ended || (mayPrice && merged.pricingOriginal != &original) {
 		return !later.fromSpan
@@ -1997,8 +2002,8 @@ func sameModel(a, b string) bool {
 	return isVersionOf(x, y) || isVersionOf(y, x)
 }
 
-func mergeCallTwin(kept, later *recordedCall) {
-	// Save explicit provider amounts before authoritative usage replaces twin pricing.
+func mergeCallTwin(kept, later *recordedCall, preferRegisteredPrices bool) {
+	// Save reported amounts and replaced costs before authoritative usage replaces twin pricing.
 	adapter, span := kept, later
 	if !later.fromSpan {
 		adapter, span = later, kept
@@ -2011,6 +2016,12 @@ func mergeCallTwin(kept, later *recordedCall) {
 		if explicitCredits == nil && report.creditsExplicit {
 			explicitCredits = report.credits
 		}
+	}
+	var replacedCost, replacedFees *float64
+	if later.costReplaced {
+		replacedCost, replacedFees = later.costUSD, later.serverToolCostUSD
+	} else if kept.costReplaced {
+		replacedCost, replacedFees = kept.costUSD, kept.serverToolCostUSD
 	}
 	if !kept.creditsExplicit {
 		kept.credits = nil
@@ -2056,12 +2067,14 @@ func mergeCallTwin(kept, later *recordedCall) {
 		kept.serverToolCallCount, kept.serverToolCostUSD = later.serverToolCallCount, later.serverToolCostUSD
 		// Amounts belong to the authoritative usage, including an unknown price.
 		kept.costUSD, kept.costExplicit, kept.costSource = later.costUSD, later.costExplicit, later.costSource
+		kept.costReplaced = later.costReplaced
 		kept.credits, kept.usageUnknown, kept.creditsExplicit = later.credits, false, later.creditsExplicit
 	} else {
 		fillString(&kept.serviceTier, later.serviceTier)
 	}
 	if kept.costUSD == nil && kept.usageUnknown && kept.errorType == "" {
 		kept.costUSD, kept.costExplicit, kept.costSource = later.costUSD, later.costExplicit, later.costSource
+		kept.costReplaced = later.costReplaced
 	}
 	// An unset or successful span cannot erase a wrapper's failure (native
 	// instrumentation may leave cancelled spans unset). A wrapper can still
@@ -2075,16 +2088,23 @@ func mergeCallTwin(kept, later *recordedCall) {
 	if later.finishReason != "" && finishErrors[kept.finishReason] != "length" {
 		kept.finishReason = later.finishReason
 	}
+	keepRegistered := preferRegisteredPrices && kept.costSource == costRegistered
 	if kept.errorType != "" {
-		kept.costUSD, kept.costExplicit = explicitCost, explicitCost != nil
-		kept.costSource = ""
-		if explicitCost != nil {
-			kept.costSource = costReported
+		kept.costReplaced = kept.errorType != "cancelled" && replacedCost != nil
+		if kept.costReplaced {
+			kept.costUSD, kept.serverToolCostUSD, kept.costSource = replacedCost, replacedFees, costRegistered
+			kept.costExplicit = false
+		} else {
+			kept.costUSD, kept.costExplicit = explicitCost, explicitCost != nil
+			kept.serverToolCostUSD, kept.costSource = nil, ""
+			if explicitCost != nil {
+				kept.costSource = costReported
+			}
 		}
 		kept.credits, kept.creditsExplicit = explicitCredits, explicitCredits != nil
-		kept.serverToolCostUSD = nil
-	} else if kept.costSource != costReported && explicitCost != nil {
+	} else if !keepRegistered && kept.costSource != costReported && explicitCost != nil {
 		kept.costUSD, kept.costExplicit, kept.costSource = explicitCost, true, costReported
+		kept.costReplaced = false
 		kept.serverToolCostUSD = nil
 	}
 	if !kept.creditsExplicit && explicitCredits != nil {
@@ -3527,12 +3547,13 @@ func (i *Interaction) restorePending(snapshot *PausedInteraction) {
 		}
 		c.finishReason = pendingText(p, "finish_reason")
 		c.errorType = pendingText(p, "error_type")
+		c.costReplaced = c.errorType != "" && c.errorType != "cancelled" && c.costUSD != nil && pendingText(p, "cost_source") == costRegistered
 		c.costExplicit = pendingBool(p, "cost_explicit")
 		if _, present := p["cost_explicit"]; !present {
-			c.costExplicit = c.costUSD != nil && c.errorType != ""
+			c.costExplicit = c.costUSD != nil && c.errorType != "" && !c.costReplaced
 		}
 		if c.errorType != "" {
-			if !c.costExplicit {
+			if !c.costExplicit && !c.costReplaced {
 				c.costUSD = nil
 			}
 			if !c.creditsExplicit {

@@ -17,27 +17,28 @@ import (
 
 // config is the process-wide configuration of the AI interaction events.
 type config struct {
-	credits             CreditsFunc
-	analytics           analytics.Client
-	captureContent      bool
-	contentCapture      *capture.Policy
-	emitLLMCalls        bool
-	emitSpans           bool
-	emitTaskStarted     bool
-	toolBreakdown       bool
-	identityFromCookies bool
-	defaultPrices       bool
-	redact              bool
-	redactHook          func(string) (string, error)
-	toolRules           map[string]ToolEventRule
-	classifier          *ClassifierOptions
-	azureDeployments    map[string]string
-	serverFeedback      bool
-	evaluator           EvaluateFunc
-	traceIDFrom         func(context.Context) string
-	onError             func(error, ErrorInfo)
-	limits              Limits
-	sampleRates         map[string]float64
+	credits                CreditsFunc
+	analytics              analytics.Client
+	captureContent         bool
+	contentCapture         *capture.Policy
+	emitLLMCalls           bool
+	emitSpans              bool
+	emitTaskStarted        bool
+	toolBreakdown          bool
+	identityFromCookies    bool
+	defaultPrices          bool
+	preferRegisteredPrices bool
+	redact                 bool
+	redactHook             func(string) (string, error)
+	toolRules              map[string]ToolEventRule
+	classifier             *ClassifierOptions
+	azureDeployments       map[string]string
+	serverFeedback         bool
+	evaluator              EvaluateFunc
+	traceIDFrom            func(context.Context) string
+	onError                func(error, ErrorInfo)
+	limits                 Limits
+	sampleRates            map[string]float64
 }
 
 func defaultConfig() config {
@@ -172,6 +173,15 @@ func WithIdentityFromCookies(on bool) ConfigOption {
 func WithDefaultPrices(on bool) ConfigOption {
 	return func(c *config, _ *pending) error {
 		c.defaultPrices = on
+		return nil
+	}
+}
+
+// WithPreferRegisteredPrices lets a matching registered price replace a reported cost
+// for a non-cancelled call with known token usage. Off by default.
+func WithPreferRegisteredPrices(on bool) ConfigOption {
+	return func(c *config, _ *pending) error {
+		c.preferRegisteredPrices = on
 		return nil
 	}
 }

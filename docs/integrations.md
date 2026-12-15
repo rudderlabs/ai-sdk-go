@@ -172,7 +172,7 @@ client := openai.NewClient(
 ```
 
 - `openrouter`, `litellm` and `gateway` are routers: a served model with a vendor prefix (`openai/gpt-4o`) is reported under that vendor (`openai`, through the shared alias table in `spec/fixtures/providers-v0.1.json`), with the full name in `model`, and `requested_model` holds the requested model when another one served the call.
-- Cost: `usage.cost` (OpenRouter, LiteLLM, in a body or a stream chunk) or the LiteLLM proxy's `x-litellm-response-cost` header is the reported cost, ahead of registered and default prices. The proxy's `x-litellm-model-name` header is the served model.
+- Cost: `usage.cost` (OpenRouter, LiteLLM, in a body or a stream chunk) or the LiteLLM proxy's `x-litellm-response-cost` header is the reported cost, ahead of registered and default prices unless the [registered-price override](configuration.md#pricing) applies. The proxy's `x-litellm-model-name` header is the served model.
 - Azure OpenAI: `WithProvider("azure.ai.openai")` plus [`WithAzureDeploymentModels`](configuration.md#pricing) for pricing. Other labels (`vllm`, `groq`, ...) are sent as given.
 
 ## Streaming and cancellation
@@ -266,7 +266,7 @@ err := rudderstackai.RunInteraction(ctx, rudderstackai.InteractionOptions{UserID
 | `InputTokens`, `OutputTokens`                     | Input includes cached and cache-write tokens; negative values count as 0                                  |
 | `ReasoningTokens`                                 | `*int`, a subset of output; nil when the provider reports none                                            |
 | `CachedInputTokens`, `CacheWriteTokens`, `CacheWrite1hTokens` | Subsets of input (1-hour writes a subset of cache writes), priced at their own rates           |
-| `CostUSD`                                         | `*float64`, a reported cost; wins over registered and default prices                                      |
+| `CostUSD`                                         | `*float64`, a reported cost; wins over registered and default prices unless the [registered-price override](configuration.md#pricing) applies |
 | `ServiceTier`                                     | As the provider reports it; [normalised](events.md#totals-and-usage_breakdown)                           |
 | `ServerToolCalls`                                 | Provider-hosted tool calls by kind, `{"web_search": 2}`                                                   |
 | `CallCount`, `ErrorCount`                         | An aggregate of several calls (zero means 1) and how many failed (nil: all when `ErrorType` is set)      |

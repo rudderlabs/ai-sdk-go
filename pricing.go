@@ -175,7 +175,7 @@ func leastCertainCost(first, second string) string {
 // lookupPrice checks runtime overrides before default prices. A name matches the model exactly
 // or followed by a version suffix; the longest name wins, then a price for the call's provider,
 // then one for its alias, then a generic one, then the more literal model form.
-func lookupPrice(provider, model string) (price, string) {
+func lookupPrice(provider, model string, registeredOnly bool) (price, string) {
 	if model == "" {
 		return price{}, ""
 	}
@@ -190,7 +190,7 @@ func lookupPrice(provider, model string) (price, string) {
 			return entry, costRegistered
 		}
 	}
-	if !global.cfg.defaultPrices {
+	if registeredOnly || !global.cfg.defaultPrices {
 		return price{}, ""
 	}
 	defaults := defaultPrices()[service(p)]
@@ -283,8 +283,8 @@ func or(v *float64, fallback float64) float64 {
 
 // priceCall returns the cost of a call and, separately, its server-tool fees (nil when it made
 // no server-tool call or one of a kind without a fee); source is empty for an unpriced model.
-func priceCall(provider, model string, input, output, cached, cacheWrite, cacheWrite1h int, tier string, serverTools map[string]int) (cost float64, serverToolCost *float64, source string) {
-	pr, source := lookupPrice(provider, model)
+func priceCall(provider, model string, input, output, cached, cacheWrite, cacheWrite1h int, tier string, serverTools map[string]int, registeredOnly bool) (cost float64, serverToolCost *float64, source string) {
+	pr, source := lookupPrice(provider, model, registeredOnly)
 	if source == "" {
 		return 0, nil, ""
 	}
@@ -353,7 +353,7 @@ func EstimateCost(provider, model string, inputTokens, outputTokens, cachedInput
 
 func estimateCost(provider, model string, inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens int, o CostOptions) (float64, string) {
 	input, output, cached, write := nonNegative(inputTokens), nonNegative(outputTokens), nonNegative(cachedInputTokens), nonNegative(cacheWriteTokens)
-	c, _, source := priceCall(provider, model, input, output, cached, write, min(nonNegative(o.CacheWrite1hTokens), write), normalizeServiceTier(provider, o.ServiceTier), o.ServerToolCalls)
+	c, _, source := priceCall(provider, model, input, output, cached, write, min(nonNegative(o.CacheWrite1hTokens), write), normalizeServiceTier(provider, o.ServiceTier), o.ServerToolCalls, false)
 	return c, source
 }
 

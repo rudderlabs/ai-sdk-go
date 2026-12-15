@@ -151,45 +151,45 @@ func TestPriceCacheLongContextTiersAndServerTools(t *testing.T) {
 	mustPrice(t, "plain", rate(3, 15))
 
 	// 1M input = 100k uncached + 400k cache read + 500k cache write (100k of them 1h).
-	got, fees, source := priceCall("anthropic", "claude", 100_000, 0, 0, 0, 0, "", nil)
+	got, fees, source := priceCall("anthropic", "claude", 100_000, 0, 0, 0, 0, "", nil, false)
 	if source != costRegistered || got != 0.3 || fees != nil {
 		t.Fatalf("base: %v %v %v", got, fees, source)
 	}
-	got, _, _ = priceCall("anthropic", "plain", 1_000_000, 0, 0, 500_000, 0, "", nil)
+	got, _, _ = priceCall("anthropic", "plain", 1_000_000, 0, 0, 500_000, 0, "", nil, false)
 	if got != 3 {
 		t.Fatalf("cache writes fall back to input: %v", got)
 	}
-	got, _, _ = priceCall("anthropic", "claude", 200_000, 0, 50_000, 100_000, 20_000, "", nil)
+	got, _, _ = priceCall("anthropic", "claude", 200_000, 0, 50_000, 100_000, 20_000, "", nil, false)
 	// uncached 50k*3 + cached 50k*0.3 + 5m writes 80k*3.75 + 1h writes 20k*6, per million
 	if want := round8((50_000*3 + 50_000*0.3 + 80_000*3.75 + 20_000*6.0) / 1e6); got != want {
 		t.Fatalf("cache: %v want %v", got, want)
 	}
 	// Above the threshold every token uses the long-context rates; cache rates fall back to its input.
-	got, _, _ = priceCall("anthropic", "claude", 300_000, 1000, 100_000, 0, 0, "", nil)
+	got, _, _ = priceCall("anthropic", "claude", 300_000, 1000, 100_000, 0, 0, "", nil, false)
 	if want := round8((300_000*6 + 1000*22.5) / 1e6); got != want {
 		t.Fatalf("long context: %v want %v", got, want)
 	}
-	got, _, _ = priceCall("anthropic", "claude", 1_000_000, 0, 0, 0, 0, "batch", nil)
+	got, _, _ = priceCall("anthropic", "claude", 1_000_000, 0, 0, 0, 0, "batch", nil, false)
 	if got != 3 { // long context 6 * batch 0.5
 		t.Fatalf("batch: %v", got)
 	}
-	got, _, _ = priceCall("anthropic", "claude", 100_000, 0, 0, 0, 0, "flex", nil)
+	got, _, _ = priceCall("anthropic", "claude", 100_000, 0, 0, 0, 0, "flex", nil, false)
 	if got != 0.3 {
 		t.Fatalf("a tier without a multiplier is priced at 1: %v", got)
 	}
-	got, fees, _ = priceCall("anthropic", "claude", 100_000, 0, 0, 0, 0, "fast", map[string]int{"web_search": 3, "unused": 0})
+	got, fees, _ = priceCall("anthropic", "claude", 100_000, 0, 0, 0, 0, "fast", map[string]int{"web_search": 3, "unused": 0}, false)
 	if got != 0.63 || fees == nil || *fees != 0.03 {
 		t.Fatalf("fees: %v %v", got, fees)
 	}
-	got, fees, _ = priceCall("anthropic", "claude", 100_000, 0, 0, 0, 0, "", map[string]int{"web_search": 1, "code_execution": 1})
+	got, fees, _ = priceCall("anthropic", "claude", 100_000, 0, 0, 0, 0, "", map[string]int{"web_search": 1, "code_execution": 1}, false)
 	if got != 0.3 || fees != nil {
 		t.Fatalf("an unpriced kind drops every fee: %v %v", got, fees)
 	}
-	got, fees, _ = priceCall("anthropic", "plain", 100_000, 0, 0, 0, 0, "", map[string]int{"web_search": 1})
+	got, fees, _ = priceCall("anthropic", "plain", 100_000, 0, 0, 0, 0, "", map[string]int{"web_search": 1}, false)
 	if got != 0.3 || fees != nil {
 		t.Fatalf("no fees: %v %v", got, fees)
 	}
-	if _, _, source := priceCall("anthropic", "unknown", 1, 1, 0, 0, 0, "", nil); source != "" {
+	if _, _, source := priceCall("anthropic", "unknown", 1, 1, 0, 0, 0, "", nil, false); source != "" {
 		t.Fatal("unknown model priced")
 	}
 }
@@ -259,7 +259,7 @@ func TestRegisterPriceValidation(t *testing.T) {
 	if err := RegisterPrice("", rate(1, 1)); err == nil {
 		t.Fatal("empty model accepted")
 	}
-	if _, source := lookupPrice("", "m"); source != "" {
+	if _, source := lookupPrice("", "m", false); source != "" {
 		t.Fatal("a bad price was registered")
 	}
 	if cfg().captureContent {
