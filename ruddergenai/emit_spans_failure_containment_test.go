@@ -36,7 +36,7 @@ func TestGoogleConnectionRefusalFinishesSpanAndFlush(t *testing.T) {
 				}
 				var config *genai.GenerateContentConfig
 				if attempts > 0 {
-					config = &genai.GenerateContentConfig{HTTPOptions: &genai.HTTPOptions{RetryOptions: &genai.HTTPRetryOptions{Attempts: &attempts, InitialDelay: rudderstackai.Ptr(0.001)}}}
+					config = &genai.GenerateContentConfig{HTTPOptions: &genai.HTTPOptions{RetryOptions: &genai.HTTPRetryOptions{Attempts: &attempts, InitialDelay: rudderstackai.Ptr(0.001), Jitter: rudderstackai.Ptr(0.0)}}}
 				}
 				_, err := client.Models.GenerateContent(ctx, model, genai.Text("hello"), config)
 				if err == nil {
