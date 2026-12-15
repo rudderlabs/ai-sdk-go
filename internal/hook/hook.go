@@ -5,6 +5,7 @@ package hook
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"time"
 
@@ -51,8 +52,10 @@ var (
 	MaxMapEntries func() int
 	// Caller identifies the calling goroutine; 0 when unknown.
 	Caller func() uint64
-	// Reset restores the defaults (tests only).
+	// Reset restores the test defaults, with no default prices.
 	Reset func()
+	// SetDefaultPrices replaces the fallback table for tests; nil restores the shipped table.
+	SetDefaultPrices func([]json.RawMessage)
 )
 
 var tracked struct {

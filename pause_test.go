@@ -203,6 +203,7 @@ func TestRestoreSharedPendingUsageWithoutReplayingCallEvents(t *testing.T) {
 			if unpriced {
 				fixture.Snapshot.PendingCalls[0]["unpriced"] = true
 				delete(fixture.Expected, "total_cost_usd")
+				delete(fixture.Expected, "total_cost_source")
 			}
 			_, i := StartInteraction(context.Background(), InteractionOptions{Resume: &fixture.Snapshot})
 			if len(r.names()) != 0 {
@@ -215,7 +216,7 @@ func TestRestoreSharedPendingUsageWithoutReplayingCallEvents(t *testing.T) {
 			}
 			i.End(EndOptions{})
 			got := lastResponse(t, r)
-			if unpriced && got["total_cost_usd"] != nil {
+			if unpriced && (got["total_cost_usd"] != nil || got["total_cost_source"] != nil) {
 				t.Fatal("partial pending cost became a known total", got)
 			}
 			for key, want := range fixture.Expected {

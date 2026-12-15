@@ -25,7 +25,7 @@ func TestTrackClassificationAllFields(t *testing.T) {
 	want := map[string]any{
 		"conversation_id": "conv", "interaction_id": "i", "intent": "refund", "outcome": "resolved",
 		"intent_summary": "Wants a refund.", "classifier": "custom", "classifier_model": "haiku",
-		"classifier_duration_ms": float64(640), "classifier_cost_usd": 0.0004, "trigger": "system",
+		"classifier_duration_ms": float64(640), "classifier_cost_usd": 0.0004, "classifier_cost_source": costReported, "trigger": "system",
 		"feature": "f", "surface": "email", "account_id": "acct", "on_behalf_of": "boss", "agent_version": "v1", "variant": "b",
 	}
 	for k, v := range want {
@@ -46,7 +46,7 @@ func TestTrackClassificationDefaultsAndAmbient(t *testing.T) {
 	if m.Properties["classifier"] != "model" || m.Properties["conversation_id"] != "conv" || m.AnonymousId != "anon" {
 		t.Fatalf("%+v", m)
 	}
-	for _, k := range []string{"intent_summary", "classifier_model", "classifier_duration_ms", "classifier_cost_usd", "trigger"} {
+	for _, k := range []string{"intent_summary", "classifier_model", "classifier_duration_ms", "classifier_cost_usd", "classifier_cost_source", "trigger"} {
 		if _, ok := m.Properties[k]; ok {
 			t.Errorf("%s sent unset", k)
 		}

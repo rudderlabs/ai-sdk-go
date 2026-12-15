@@ -1320,11 +1320,7 @@ func TestSDK6111R5AggregateTwinPricingRetainsMetadataWithUsage(t *testing.T) {
 					i.RecordCall(second)
 					i.End(EndOptions{})
 					resp := lastResponse(t, r)
-					for k, v := range fixture.Expected {
-						if sdk6111Num(resp[k]) != v.(float64) {
-							t.Errorf("%s=%v want %v", k, resp[k], v)
-						}
-					}
+					auditAssertSubset(t, resp, fixture.Expected)
 					var credits float64
 					for _, e := range r.named("ai_response_received") {
 						credits += sdk6111Num(e.Properties["total_credits"])

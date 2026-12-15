@@ -100,6 +100,7 @@ Publication and segment totals: [Pauses](#pauses) and [Interaction lifecycle](co
     "total_cached_input_tokens": 1024,
     "total_cache_write_tokens": 0,
     "total_cost_usd": 0.0008792,
+    "total_cost_source": "default",
     "finish_reason": "stop",
     "usage_breakdown": [
       {
@@ -113,7 +114,8 @@ Publication and segment totals: [Pauses](#pauses) and [Interaction lifecycle](co
         "cache_write_tokens": 0,
         "service_tier": "standard",
         "error_count": 0,
-        "cost_usd": 0.0008792
+        "cost_usd": 0.0008792,
+        "cost_source": "default"
       }
     ],
     "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736"
@@ -134,7 +136,7 @@ Publication and segment totals: [Pauses](#pauses) and [Interaction lifecycle](co
 | `time_to_first_token_ms` | From the same start to the first streamed token any integration saw, or the earliest `FirstTokenAt` of a successful timed `RecordCall`; absent without either |
 | `llm_call_count`         | Sum of `CallCount` (1 per call) over recorded calls, failed ones included                                    |
 | `tool_call_count`        | Tool calls the model made, de-duplicated by tool call ID, including provider-hosted tools                   |
-| `total_*_tokens`, `total_cost_usd` | See [Totals](#totals-and-usage_breakdown) and [Cost](#cost)                                         |
+| `total_*_tokens`, `total_cost_usd`, `total_cost_source` | See [Totals](#totals-and-usage_breakdown) and [Cost](#cost)                      |
 | `finish_reason`          | The last successful call's                                                                                   |
 | `error_type`             | Only when the status is not `success`; see [Error types](#error-types)                                      |
 | `intent`, `outcome`      | `InteractionOptions.Intent` / `SetIntent`, `SetOutcome`                                                      |
@@ -235,6 +237,7 @@ Token counts follow one convention for every provider: input includes cached and
 | `server_tool_cost_usd`   | Their fees, sent only when every call in the group that used one was priced                               |
 | `error_count`            | Failed calls, retries included                                                                            |
 | `cost_usd`               | Sum of the group's call costs, under the same rule as `total_cost_usd`                                    |
+| `cost_source`            | Least certain source among the summed calls, under the same rule as `total_cost_source`                  |
 
 Deduplication and router models: [integrations](integrations.md#deduplication) and [gateways](integrations.md#gateways-and-openai-compatible-endpoints).
 
@@ -245,10 +248,13 @@ Totals and usage entries omit credits when any successful call has no credit pri
 A call's cost is, in order:
 
 1. `LLMCall.CostUSD`, a cost the provider or gateway reported (OpenRouter and LiteLLM `usage.cost`, the LiteLLM proxy's `x-litellm-response-cost` header);
-2. otherwise the [registered price](configuration.md#pricing) of the call's provider and model, with its tier multiplier, long-context rates and server-tool fees;
-3. otherwise none: the call keeps its tokens and has no `cost_usd`.
+2. otherwise a [registered price](configuration.md#pricing) matching the call;
+3. otherwise the default list price for the provider and model, if any;
+4. otherwise none: the call keeps its tokens and has no `cost_usd`.
 
-A failed call (`ErrorType` set) or one with `UsageUnknown` is priced only from a reported `CostUSD`; a cancelled call is never priced. `total_cost_usd` is the sum of the priced calls, sent only when at least one call was priced and every successful call was, so a partial total never understates spend. A real priced `0` is sent as `0`. Costs are rounded half-up to 8 decimals.
+A failed or cancelled call (`ErrorType` set), or one with `UsageUnknown`, is priced only from a reported `CostUSD`. `total_cost_usd` is the sum of the priced calls, sent only when at least one call was priced and every successful call was, so a partial total never understates spend. A real priced `0` is sent as `0`. Costs are rounded half-up to 8 decimals.
+
+`cost_source` is `reported`, `registered` or `default`, and is only sent with `cost_usd`. `total_cost_source` and each group's `cost_source` use the least certain source among the summed calls: `default`, then `registered`, then `reported`.
 
 ## tool_breakdown
 
@@ -292,6 +298,7 @@ Only with `WithLLMCallEvents(true)`: one per recorded call. Retained, timed span
     "cache_write_tokens": 0,
     "service_tier": "standard",
     "cost_usd": 0.00052,
+    "cost_source": "default",
     "response_id": "msg_01XFDUDYJgAACzvnptvVoYEL",
     "finish_reason": "end_turn"
   }
@@ -371,13 +378,14 @@ Classifier setup, labels, eligible interactions, input and failures: [configurat
     "classifier": "model",
     "classifier_model": "claude-haiku-4-5-20251001",
     "classifier_duration_ms": 640,
-    "classifier_cost_usd": 0.00041
+    "classifier_cost_usd": 0.00041,
+    "classifier_cost_source": "default"
   }
 }
 ```
 
 - `classifier` is `model` for a `ClassifierClient`, `custom` for your `Classify` function. `classifier_model` is the model the reply named, else the configured one. `classifier_duration_ms` times the classification.
-- `classifier_cost_usd`: the classifier call priced with your registered prices, when its usage is known and its model priced. Never added to the interaction's totals; the classifier's own call is never tracked.
+- `classifier_cost_usd` and `classifier_cost_source`: the classifier call priced with a registered or default price, when its usage is known and its model is priced. Never added to the interaction's totals; the classifier's own call is never tracked.
 - `intent_summary`: with `IntentSummary` (model client) or from your `Classify` result. One sentence, at most 25 words and 280 characters, masked, and withheld when it still matches a sensitive pattern.
 
 ### Send your own classification
@@ -401,7 +409,7 @@ rudderstackai.TrackClassification(ctx, rudderstackai.TrackClassificationOptions{
 - `InteractionID`, `ConversationID` (falls back to the context) and a non-empty `Intent` are required; without them nothing is sent and one warning is logged (separately for missing IDs and a missing `Intent`). `Outcome` is a string.
 - Labels follow the hook: an `Intent` outside the configured `ClassifierOptions.Intents` becomes `other` (kept as given with none configured); an `Outcome` outside the configured `Outcomes` (default `DefaultOutcomes`) becomes `unclear`.
 - `IntentSummary` is masked, cut to one sentence of at most 25 words and 280 characters, and withheld when it still matches a sensitive pattern.
-- `Classifier` is `model` unless `ClassifierCustom`; another value is replaced by `model` with one warning. `ClassifierDurationMS` (not negative, rounded to the nearest whole number) and `ClassifierCostUSD` (finite, not negative) are dropped with one warning when invalid. The cost is never added to the interaction's `total_cost_usd`.
+- `Classifier` is `model` unless `ClassifierCustom`; another value is replaced by `model` with one warning. `ClassifierDurationMS` (not negative, rounded to the nearest whole number) and `ClassifierCostUSD` (finite, not negative) are dropped with one warning when invalid. A supplied cost has `classifier_cost_source: "reported"` and is never added to the interaction's `total_cost_usd`.
 - Identity and context options match `TrackScore`: `UserID`/`AnonymousID`, `AccountID`, `OnBehalfOf`, `Feature`, `Surface`, `AgentVersion`, `Variant`, `Analytics` and `Context`; each falls back to the context of `WithValues`. `Trigger` has no context fallback: it is sent only when set to `TriggerUser` or `TriggerSystem`. `WithSampleRates` for `ai_interaction_classified` applies.
 
 ## ai_interaction_scored

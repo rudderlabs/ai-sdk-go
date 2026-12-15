@@ -55,7 +55,7 @@ type price struct {
 	rates
 	tiers       map[string]float64
 	longContext *rates
-	threshold   int
+	threshold   float64
 	serverTools map[string]float64
 }
 
@@ -102,7 +102,7 @@ func priceEntry(model string, p ModelPrice) (string, price, error) {
 		if err != nil {
 			return "", price{}, err
 		}
-		entry.longContext, entry.threshold = &lr, lc.ThresholdTokens
+		entry.longContext, entry.threshold = &lr, float64(lc.ThresholdTokens)
 	}
 	if p.ServerToolPerCall != nil {
 		entry.serverTools = map[string]float64{}
@@ -116,8 +116,7 @@ func priceEntry(model string, p ModelPrice) (string, price, error) {
 	return strings.ToLower(p.Provider) + "|" + strings.ToLower(model), entry, nil
 }
 
-// RegisterPrice adds or replaces the price of a model. No prices ship with this package: list
-// prices change and customers negotiate their own, so cost is only reported for models you price.
+// RegisterPrice adds or replaces a runtime price, taking precedence over the default list prices.
 //
 // model prices calls to exactly that model, or to that model with a version suffix: "gpt-4o" also
 // prices "gpt-4o-2024-08-06" and a router's "openai/gpt-4o", never "gpt-4o-mini".
@@ -132,7 +131,7 @@ func RegisterPrice(model string, p ModelPrice) error {
 	return nil
 }
 
-// ClearPrices removes every registered price.
+// ClearPrices removes every registered price. The default list prices remain available.
 func ClearPrices() {
 	global.mu.Lock()
 	global.prices = map[string]price{}
@@ -154,12 +153,31 @@ func service(provider string) string {
 // Bedrock cross-region inference profile prefixes (us.anthropic.claude-...).
 var bedrockProfiles = []string{"us.", "us-gov.", "eu.", "apac.", "jp.", "au.", "in.", "global."}
 
-// lookupPrice finds the registered price of a call: a registered name matches the model exactly
+const (
+	costReported   = "reported"
+	costRegistered = "registered"
+	costDefault    = "default"
+)
+
+func leastCertainCost(first, second string) string {
+	switch {
+	case first == costDefault || second == costDefault:
+		return costDefault
+	case first == costRegistered || second == costRegistered:
+		return costRegistered
+	case first == costReported || second == costReported:
+		return costReported
+	default:
+		return ""
+	}
+}
+
+// lookupPrice checks runtime overrides before default prices. A name matches the model exactly
 // or followed by a version suffix; the longest name wins, then a price for the call's provider,
 // then one for its alias, then a generic one, then the more literal model form.
-func lookupPrice(provider, model string) (price, bool) {
+func lookupPrice(provider, model string) (price, string) {
 	if model == "" {
-		return price{}, false
+		return price{}, ""
 	}
 	global.mu.RLock()
 	defer global.mu.RUnlock()
@@ -186,12 +204,31 @@ func lookupPrice(provider, model string) (price, bool) {
 	if slash := strings.LastIndex(m, "/"); slash >= 0 && slash < len(m)-1 {
 		candidates = append(candidates, m[slash+1:])
 	}
+	if entry, ok := bestPrice(global.prices, p, candidates, false); ok {
+		return entry, costRegistered
+	}
+	if entry, ok := bestPrice(defaultPrices()[service(p)], p, candidates, true); ok {
+		return entry, costDefault
+	}
+	return price{}, ""
+}
+
+func bestPrice(prices map[string]price, p string, candidates []string, defaults bool) (price, bool) {
+	if len(prices) == 0 {
+		return price{}, false
+	}
 	type match struct {
 		length, rank, index int
 		price               price
 	}
 	var best *match
-	for key, pr := range global.prices {
+	var tagged [4]bool
+	if defaults {
+		for index, candidate := range candidates {
+			tagged[index] = defaultVariantTag.MatchString(candidate)
+		}
+	}
+	for key, pr := range prices {
 		sep := strings.Index(key, "|")
 		kp, km := key[:sep], key[sep+1:]
 		rank := 0
@@ -204,7 +241,7 @@ func lookupPrice(provider, model string) (price, bool) {
 			continue
 		}
 		for index, c := range candidates {
-			if !isVersionOf(c, km) {
+			if c != km && (tagged[index] || !isVersionOf(c, km)) {
 				continue
 			}
 			better := best == nil || len(km) > best.length ||
@@ -230,14 +267,14 @@ func or(v *float64, fallback float64) float64 {
 }
 
 // priceCall returns the cost of a call and, separately, its server-tool fees (nil when it made
-// no server-tool call or one of a kind without a fee); ok is false for an unpriced model.
-func priceCall(provider, model string, input, output, cached, cacheWrite, cacheWrite1h int, tier string, serverTools map[string]int) (cost float64, serverToolCost *float64, ok bool) {
-	pr, found := lookupPrice(provider, model)
-	if !found {
-		return 0, nil, false
+// no server-tool call or one of a kind without a fee); source is empty for an unpriced model.
+func priceCall(provider, model string, input, output, cached, cacheWrite, cacheWrite1h int, tier string, serverTools map[string]int) (cost float64, serverToolCost *float64, source string) {
+	pr, source := lookupPrice(provider, model)
+	if source == "" {
+		return 0, nil, ""
 	}
 	r := pr.rates
-	if pr.longContext != nil && input > pr.threshold {
+	if pr.longContext != nil && float64(input) > pr.threshold {
 		r = *pr.longContext
 	}
 	uncached := max(input-cached-cacheWrite, 0)
@@ -269,9 +306,9 @@ func priceCall(provider, model string, input, output, cached, cacheWrite, cacheW
 	if used > 0 && all {
 		f := round8(fees)
 		serverToolCost = &f
-		return round8(tokens*multiplier + f), serverToolCost, true
+		return round8(tokens*multiplier + f), serverToolCost, source
 	}
-	return round8(tokens * multiplier), nil, true
+	return round8(tokens * multiplier), nil, source
 }
 
 // CostOptions is the usage detail [EstimateCost] prices beyond tokens.
@@ -286,8 +323,8 @@ type CostOptions struct {
 	ServerToolCalls map[string]int
 }
 
-// EstimateCost estimates the cost of a call in USD from the registered prices, as a recorded call
-// is priced: long-context rates, the service tier's multiplier and server-tool fees apply.
+// EstimateCost estimates the cost of a call in USD from registered prices, then default prices.
+// As for a recorded call, long-context rates, tier multipliers and server-tool fees apply.
 // inputTokens includes cached and cache-write tokens. Only the first opts is used. ok is false
 // for an unpriced model.
 func EstimateCost(provider, model string, inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens int, opts ...CostOptions) (cost float64, ok bool) {
@@ -295,15 +332,14 @@ func EstimateCost(provider, model string, inputTokens, outputTokens, cachedInput
 	if len(opts) > 0 {
 		o = opts[0]
 	}
+	c, source := estimateCost(provider, model, inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens, o)
+	return c, source != ""
+}
+
+func estimateCost(provider, model string, inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens int, o CostOptions) (float64, string) {
 	input, output, cached, write := nonNegative(inputTokens), nonNegative(outputTokens), nonNegative(cachedInputTokens), nonNegative(cacheWriteTokens)
-	serverTools := map[string]int{}
-	for kind, n := range o.ServerToolCalls {
-		if n > 0 {
-			serverTools[kind] = n
-		}
-	}
-	c, _, ok := priceCall(provider, model, input, output, cached, write, min(nonNegative(o.CacheWrite1hTokens), write), normalizeServiceTier(provider, o.ServiceTier), serverTools)
-	return c, ok
+	c, _, source := priceCall(provider, model, input, output, cached, write, min(nonNegative(o.CacheWrite1hTokens), write), normalizeServiceTier(provider, o.ServiceTier), o.ServerToolCalls)
+	return c, source
 }
 
 // ReportedCost reads a cost a provider or gateway reported: a number, or a decimal string
@@ -346,9 +382,11 @@ type CreditCall struct {
 	CachedInputTokens, CacheWriteTokens int
 	ServiceTier                         string
 	CostUSD                             *float64
-	CallCount                           int
-	AgentName, CallPurpose              string
-	FallbackUsed, BYOK                  *bool
+	// CostSource is reported, registered or default; empty when CostUSD is absent.
+	CostSource             string
+	CallCount              int
+	AgentName, CallPurpose string
+	FallbackUsed, BYOK     *bool
 }
 
 // CreditsFunc returns app credits, or nil when the call has no credit price.

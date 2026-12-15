@@ -1,6 +1,6 @@
 # Anthropic example
 
-A support answer from a streamed Messages call (`claude-haiku-4-5`, small `max_tokens`) with the store policy as a cached system prompt, tracked by `rudderanthropic.WithTracking()` inside `rudderstackai.RunInteraction`. `RegisterPrice` sets cache read and cache write rates.
+A support answer from a streamed Messages call (`claude-haiku-4-5`, small `max_tokens`) with the store policy as a cached system prompt, tracked by `rudderanthropic.WithTracking()` inside `rudderstackai.RunInteraction`. `RegisterPrice` overrides the default list price, including cache read and write rates.
 
 See [setup](../README.md#setup).
 

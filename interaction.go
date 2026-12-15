@@ -147,7 +147,7 @@ type LLMCall struct {
 	CacheWriteTokens int
 	// CacheWrite1hTokens are Anthropic 1-hour cache writes (a subset of CacheWriteTokens).
 	CacheWrite1hTokens int
-	// CostUSD is a cost the provider, gateway or framework reported. Wins over registered prices.
+	// CostUSD is a cost the provider, gateway or framework reported. Wins over estimated prices.
 	CostUSD *float64
 	// ServiceTier as the provider reports it (default, flex, priority, batch...); normalised to
 	// batch, flex, standard, fast or other.
@@ -243,6 +243,7 @@ func foldCallInto(r *recordedCall, calls *[]*recordedCall) {
 	switch {
 	case r.costUSD != nil:
 		dst.costUSD = Ptr(round8(derefFloat(dst.costUSD) + *r.costUSD))
+		dst.costSource = leastCertainCost(dst.costSource, r.costSource)
 	case r.errorType == "":
 		dst.unpriced = true
 	}
@@ -685,6 +686,7 @@ type recordedCall struct {
 	reportSequence                                   int
 	creditsExplicit                                  bool
 	costExplicit                                     bool
+	costSource                                       string
 	credits                                          *float64
 	callPurpose                                      string
 	fallbackUsed, byok                               *bool
@@ -1403,7 +1405,7 @@ func (i *Interaction) enrichRepeatLocked(earlier *recordedCall, call LLMCall, ho
 				InputTokens: earlier.inputTokens, OutputTokens: earlier.outputTokens,
 				ReasoningTokens: earlier.reasoningTokens, CachedInputTokens: earlier.cachedInputTokens,
 				CacheWriteTokens: earlier.cacheWriteTokens, ServiceTier: earlier.serviceTier,
-				CostUSD: earlier.costUSD, CallCount: earlier.callCount,
+				CostUSD: earlier.costUSD, CostSource: earlier.costSource, CallCount: earlier.callCount,
 				AgentName: earlier.agentName, CallPurpose: earlier.callPurpose, FallbackUsed: earlier.fallbackUsed, BYOK: earlier.byok,
 			}
 			earlier.pricingActive = true
@@ -1525,13 +1527,15 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 		}
 	}
 	var cost, serverToolCost *float64
+	var costSource string
 	if call.CostUSD != nil && validRate(*call.CostUSD) {
 		cost = Ptr(*call.CostUSD)
+		costSource = costReported
 	}
 	costExplicit := cost != nil
 	if call.ErrorType == "" && cost == nil && !call.UsageUnknown {
-		if priced, fees, ok := priceCall(call.Provider, call.Model, input, output, nonNegative(call.CachedInputTokens), cacheWrite, min(nonNegative(call.CacheWrite1hTokens), cacheWrite), tier, serverTools); ok {
-			cost, serverToolCost = &priced, fees
+		if priced, fees, source := priceCall(call.Provider, call.Model, input, output, nonNegative(call.CachedInputTokens), cacheWrite, min(nonNegative(call.CacheWrite1hTokens), cacheWrite), tier, serverTools); source != "" {
+			cost, serverToolCost, costSource = &priced, fees, source
 		}
 	}
 	callCount := max(call.CallCount, 1)
@@ -1558,6 +1562,7 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 	liveTwin := responseBeforeCredits != nil && responseBeforeCredits.fromSpan != (call.Integration == "tracing") && !responseBeforeCredits.twinMatched
 	credits := creditsOf(call.Credits)
 	hookPriced := false
+	var pricedReportedCost *float64
 	// Retained credits apply only when the new report keeps the retained usage.
 	replacesTwin := pricingTwin != nil && !call.UsageUnknown && call.ErrorType == "" &&
 		(call.Integration != "tracing" || pricingTwin.usageUnknown)
@@ -1571,7 +1576,8 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 		return twin != nil && twin.errorType != "" &&
 			(twin != pricingTwin || call.Integration == "tracing" || !replacesTwin || twin.twinMatched || twin.pricingRevision != pricingTwinRevision)
 	}
-	if call.Credits == nil && call.ResponseID != "" && !replacesTwin {
+	newReportedCost := pricingTwin != nil && costSource == costReported && pricingTwin.costSource != costReported
+	if call.Credits == nil && call.ResponseID != "" && !replacesTwin && !newReportedCost {
 		if earlier := i.seen[call.Provider+"\x00"+call.ResponseID]; earlier != nil {
 			credits = earlier.credits
 		}
@@ -1582,29 +1588,14 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 	// A twin's explicit credits stand, unless this report's usage replaces the twin's.
 	explicitTwin := pricingTwin != nil && pricingTwin.creditsExplicit &&
 		(call.UsageUnknown || call.ErrorType != "" || (call.Integration == "tracing" && !pricingTwin.usageUnknown))
-	if credits == nil && c.credits != nil && call.ErrorType == "" && (!call.UsageUnknown || useTwinUsage) && !explicitTwin && (pricingTwin == nil || !pricingTwin.pricingActive) {
+	knownReportedTwinUsage := newReportedCost && !pricingTwin.usageUnknown
+	if credits == nil && c.credits != nil && call.ErrorType == "" && (!call.UsageUnknown || useTwinUsage || knownReportedTwinUsage) && !explicitTwin && (pricingTwin == nil || !pricingTwin.pricingActive) {
 		// App callbacks may inspect, update or end this interaction.
 		own := CreditCall{
 			Provider: call.Provider, Model: call.Model, InputTokens: input, OutputTokens: output,
 			ReasoningTokens: reasoning, CachedInputTokens: nonNegative(call.CachedInputTokens), CacheWriteTokens: cacheWrite,
-			ServiceTier: tier, CostUSD: cost, CallCount: callCount, AgentName: call.AgentName,
+			ServiceTier: tier, CostUSD: cost, CostSource: costSource, CallCount: callCount, AgentName: call.AgentName,
 			CallPurpose: call.CallPurpose, FallbackUsed: call.FallbackUsed, BYOK: call.BYOK,
-		}
-		creditCall := own
-		creditCall.CallCount = pricingCallCount
-		if useTwinUsage {
-			creditCall.AgentName = first(pricingTwin.agentName, creditCall.AgentName)
-			creditCall.CallPurpose = first(pricingTwin.callPurpose, creditCall.CallPurpose)
-			if pricingTwin.fallbackUsed != nil {
-				creditCall.FallbackUsed = pricingTwin.fallbackUsed
-			}
-			if pricingTwin.byok != nil {
-				creditCall.BYOK = pricingTwin.byok
-			}
-			creditCall.Model = first(pricingTwin.rawModel, pricingTwin.model)
-			creditCall.InputTokens, creditCall.OutputTokens = pricingTwin.inputTokens, pricingTwin.outputTokens
-			creditCall.ReasoningTokens, creditCall.CachedInputTokens = pricingTwin.reasoningTokens, pricingTwin.cachedInputTokens
-			creditCall.CacheWriteTokens, creditCall.ServiceTier, creditCall.CostUSD = pricingTwin.cacheWriteTokens, pricingTwin.serviceTier, pricingTwin.costUSD
 		}
 		for attempt := 0; attempt < 3; attempt++ {
 			if twinBlocksCredits(pricingTwin) {
@@ -1612,6 +1603,7 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 				break
 			}
 			version := 0
+			creditCall := own
 			if pricingTwin != nil {
 				version = pricingTwin.pricingRevision
 				creditCall.AgentName = first(pricingTwin.agentName, own.AgentName)
@@ -1628,6 +1620,15 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 					creditCall.InputTokens, creditCall.OutputTokens = pricingTwin.inputTokens, pricingTwin.outputTokens
 					creditCall.ReasoningTokens, creditCall.CachedInputTokens = pricingTwin.reasoningTokens, pricingTwin.cachedInputTokens
 					creditCall.CacheWriteTokens, creditCall.ServiceTier, creditCall.CostUSD = pricingTwin.cacheWriteTokens, pricingTwin.serviceTier, pricingTwin.costUSD
+					creditCall.CostSource = pricingTwin.costSource
+				}
+				if !pricingTwin.twinMatched && creditCall.CostSource != costReported {
+					switch {
+					case pricingTwin.costSource == costReported:
+						creditCall.CostUSD, creditCall.CostSource = pricingTwin.costUSD, costReported
+					case own.CostSource == costReported:
+						creditCall.CostUSD, creditCall.CostSource = own.CostUSD, costReported
+					}
 				}
 			}
 			if pricingTwin != nil {
@@ -1635,6 +1636,10 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 			}
 			i.mu.Unlock()
 			hookPriced = true
+			pricedReportedCost = nil
+			if creditCall.CostSource == costReported {
+				pricedReportedCost = creditCall.CostUSD
+			}
 			credits = priceCredits(c.credits, creditCall)
 			i.mu.Lock()
 			if pricingTwin != nil {
@@ -1738,7 +1743,7 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 		inputTokens: input, outputTokens: output, reasoningTokens: reasoning,
 		cachedInputTokens: nonNegative(call.CachedInputTokens), cacheWriteTokens: cacheWrite,
 		cacheWrite1: min(nonNegative(call.CacheWrite1hTokens), cacheWrite), serviceTier: tier,
-		serverToolCallCount: serverToolCalls, serverToolCostUSD: serverToolCost, costUSD: cost,
+		serverToolCallCount: serverToolCalls, serverToolCostUSD: serverToolCost, costUSD: cost, costSource: costSource,
 		finishReason: call.FinishReason, errorType: call.ErrorType, responseID: call.ResponseID,
 		spanSource: call.spanSource,
 		answerText: func() string {
@@ -1803,7 +1808,7 @@ func (i *Interaction) recordCall(call LLMCall) bool {
 			i.spanAnswerSource = twin
 		}
 		named := twin.agentName == ""
-		mergeCallTwin(twin, r)
+		mergeCallTwin(twin, r, pricedReportedCost)
 		// A filtered twin is not read at the answer, so this report's token marks now.
 		if !slices.Contains(i.calls, twin) {
 			i.firstTokenAtLocked(r.firstTokenAt)
@@ -2015,7 +2020,7 @@ func sameModel(a, b string) bool {
 	return isVersionOf(x, y) || isVersionOf(y, x)
 }
 
-func mergeCallTwin(kept, later *recordedCall) {
+func mergeCallTwin(kept, later *recordedCall, pricedReportedCost *float64) {
 	// Save explicit provider amounts before authoritative usage replaces twin pricing.
 	adapter, span := kept, later
 	if !later.fromSpan {
@@ -2023,13 +2028,18 @@ func mergeCallTwin(kept, later *recordedCall) {
 	}
 	var explicitCost, explicitCredits *float64
 	for _, report := range []*recordedCall{adapter, span} {
-		if explicitCost == nil && report.costExplicit {
+		if explicitCost == nil && report.costSource == costReported {
 			explicitCost = report.costUSD
 		}
 		if explicitCredits == nil && report.creditsExplicit {
 			explicitCredits = report.credits
 		}
 	}
+	var keptReportedCredits *float64
+	if kept.costSource == costReported && later.costSource != costReported {
+		keptReportedCredits = kept.credits
+	}
+	keptReportedCreditsExplicit := keptReportedCredits != nil && kept.creditsExplicit
 	if later.finishSpan != nil {
 		kept.finishSpan = later.finishSpan
 	}
@@ -2065,11 +2075,11 @@ func mergeCallTwin(kept, later *recordedCall) {
 		kept.cachedInputTokens, kept.cacheWriteTokens, kept.cacheWrite1 = later.cachedInputTokens, later.cacheWriteTokens, later.cacheWrite1
 		kept.serverToolCallCount, kept.serverToolCostUSD = later.serverToolCallCount, later.serverToolCostUSD
 		// Amounts belong to the authoritative usage, including an unknown price.
-		kept.costUSD, kept.costExplicit = later.costUSD, later.costExplicit
+		kept.costUSD, kept.costExplicit, kept.costSource = later.costUSD, later.costExplicit, later.costSource
 		kept.credits, kept.usageUnknown, kept.creditsExplicit = later.credits, false, later.creditsExplicit
 	}
 	if kept.costUSD == nil && kept.usageUnknown && kept.errorType == "" {
-		kept.costUSD, kept.costExplicit = later.costUSD, later.costExplicit
+		kept.costUSD, kept.costExplicit, kept.costSource = later.costUSD, later.costExplicit, later.costSource
 	}
 	// An unset or successful span cannot erase a wrapper's failure (native
 	// instrumentation may leave cancelled spans unset). A wrapper can still
@@ -2085,8 +2095,22 @@ func mergeCallTwin(kept, later *recordedCall) {
 	}
 	if kept.errorType != "" {
 		kept.costUSD, kept.costExplicit = explicitCost, explicitCost != nil
+		kept.costSource = ""
+		if explicitCost != nil {
+			kept.costSource = costReported
+		}
 		kept.credits, kept.creditsExplicit = explicitCredits, explicitCredits != nil
 		kept.serverToolCostUSD = nil
+	} else if kept.costSource != costReported && explicitCost != nil {
+		kept.costUSD, kept.costExplicit, kept.costSource = explicitCost, true, costReported
+		kept.serverToolCostUSD = nil
+		if !kept.creditsExplicit {
+			if later.creditsExplicit || (pricedReportedCost != nil && *pricedReportedCost == *explicitCost) {
+				kept.credits, kept.creditsExplicit = later.credits, later.creditsExplicit
+			} else {
+				kept.credits, kept.creditsExplicit = keptReportedCredits, keptReportedCreditsExplicit
+			}
+		}
 	}
 	fillString(&kept.model, later.model)
 	fillString(&kept.requestedModel, later.requestedModel)
@@ -2385,7 +2409,7 @@ var reservedProperties = set(
 	"spec_version", "conversation_id", "interaction_id", "feature", "response_status", "trigger",
 	"primary_model", "primary_provider", "latency_ms", "time_to_first_token_ms", "llm_call_count",
 	"tool_call_count", "total_input_tokens", "total_output_tokens", "total_reasoning_tokens",
-	"total_tokens", "total_cached_input_tokens", "total_cache_write_tokens", "total_cost_usd",
+	"total_tokens", "total_cached_input_tokens", "total_cache_write_tokens", "total_cost_usd", "total_cost_source",
 	"finish_reason", "error_type", "intent", "outcome", "usage_breakdown", "tool_breakdown",
 	"response_text", "prompt_text", "input_method", "trace_id", "account_id", "on_behalf_of",
 	"trigger_source", "task_name", "parent_interaction_id", "trigger_event_id", "source", "surface",
@@ -2772,6 +2796,7 @@ func (i *Interaction) callEventLocked(c *recordedCall) map[string]any {
 	}
 	if c.costUSD != nil && !c.unpriced {
 		p["cost_usd"] = *c.costUSD
+		p["cost_source"] = c.costSource
 	}
 	if c.credits != nil && !c.uncredited {
 		p["credits"] = *c.credits
@@ -3260,6 +3285,7 @@ func pendingCall(c *recordedCall) map[string]any {
 	p["cache_write_1h_tokens"] = c.cacheWrite1
 	if c.costUSD != nil && !c.unpriced {
 		p["cost_usd"] = *c.costUSD
+		p["cost_source"] = c.costSource
 	}
 	put(p, "finish_reason", c.finishReason)
 	put(p, "error_type", c.errorType)
@@ -3527,6 +3553,15 @@ func (i *Interaction) restorePending(snapshot *PausedInteraction) {
 		c.costExplicit = pendingBool(p, "cost_explicit")
 		if _, present := p["cost_explicit"]; !present {
 			c.costExplicit = c.costUSD != nil && c.errorType != ""
+		}
+		if c.costUSD != nil {
+			c.costSource = leastCertainCost(pendingText(p, "cost_source"), "")
+			if c.costSource == "" {
+				c.costSource = costRegistered
+				if c.costExplicit {
+					c.costSource = costReported
+				}
+			}
 		}
 		if c.errorType != "" && !c.creditsExplicit {
 			c.credits = nil
@@ -4078,8 +4113,9 @@ func (i *Interaction) buildLocked(o EndOptions, responseText string, responseOK,
 		p["total_cached_input_tokens"] = sum(func(c *recordedCall) int { return c.cachedInputTokens })
 		p["total_cache_write_tokens"] = sum(func(c *recordedCall) int { return c.cacheWriteTokens })
 	}
-	if total, ok := pricedTotal(calls); ok {
+	if total, source := pricedTotal(calls); source != "" {
 		p["total_cost_usd"] = total
+		p["total_cost_source"] = source
 	}
 	if lastOK != nil {
 		put(p, "finish_reason", lastOK.finishReason)
@@ -4114,24 +4150,24 @@ func (i *Interaction) buildLocked(o EndOptions, responseText string, responseOK,
 	return p
 }
 
-// pricedTotal sums the known costs; not ok when no call was priced or a successful call was not.
-func pricedTotal(calls []*recordedCall) (float64, bool) {
-	priced := false
+// pricedTotal sums the known costs; the source is empty when no call was priced or a successful call was not.
+func pricedTotal(calls []*recordedCall) (float64, string) {
+	var source string
 	total := 0.0
 	for _, c := range calls {
 		if c.unpriced {
-			return 0, false
+			return 0, ""
 		}
 		if c.costUSD == nil {
 			if c.errorType == "" {
-				return 0, false
+				return 0, ""
 			}
 			continue
 		}
-		priced = true
+		source = leastCertainCost(source, c.costSource)
 		total += *c.costUSD
 	}
-	return round8(total), priced
+	return round8(total), source
 }
 
 func usageBreakdown(calls []*recordedCall) []map[string]any {
@@ -4205,8 +4241,9 @@ func usageBreakdown(calls []*recordedCall) []map[string]any {
 			}
 		}
 		e["error_count"] = g.errors
-		if cost, ok := pricedTotal(g.calls); ok {
+		if cost, source := pricedTotal(g.calls); source != "" {
 			e["cost_usd"] = cost
+			e["cost_source"] = source
 		}
 		if credits, ok := creditedTotal(g.calls); ok {
 			e["credits"] = credits

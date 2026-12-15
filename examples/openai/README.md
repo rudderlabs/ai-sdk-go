@@ -1,6 +1,6 @@
 # OpenAI example
 
-A support answer from a streamed Chat Completions call (`gpt-4.1-mini`), tracked by `rudderopenai.WithTracking()` inside `rudderstackai.RunInteraction`, with a registered price, then the user's thumbs-up sent with `TrackAction`.
+A support answer from a streamed Chat Completions call (`gpt-4.1-mini`), tracked by `rudderopenai.WithTracking()` inside `rudderstackai.RunInteraction`, with a registered price overriding the default, then the user's thumbs-up sent with `TrackAction`.
 
 See [setup](../README.md#setup).
 

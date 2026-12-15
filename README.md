@@ -79,7 +79,7 @@ rudderstackai.TrackAction(ctx, rudderstackai.TrackActionOptions{
 })
 ```
 
-This sends `ai_user_prompt_created`, `ai_response_received` (models, tokens, latency, status, and cost once the model is [priced](docs/configuration.md#pricing)) and `ai_user_action`.
+This sends `ai_user_prompt_created`, `ai_response_received` (models, tokens, latency, status, and [cost](docs/configuration.md#pricing) from a reported, registered or default price) and `ai_user_action`.
 Pass the same context to every model call: a call made with a context that carries no interaction is reported as its own answer.
 See [event fields](docs/events.md) and [feedback](docs/events.md#ai_user_action).
 

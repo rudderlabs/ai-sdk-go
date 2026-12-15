@@ -1,6 +1,6 @@
 // Command anthropic answers a support question with a streamed Anthropic Messages call tracked by
 // rudderanthropic, inside a RudderStack interaction, with the store policy as a cached system
-// prompt and a registered price that covers cache reads and writes.
+// prompt and a runtime price override that covers cache reads and writes.
 //
 //	ANTHROPIC_API_KEY=... RUDDERSTACK_WRITE_KEY=... RUDDERSTACK_DATA_PLANE_URL=... go run ./examples/anthropic
 //

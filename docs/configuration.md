@@ -255,11 +255,13 @@ See [Product trace ID](tracing.md#product-trace-id).
 
 `WithCredits` accepts `func(CreditCall) (*float64, error)`. It prices successful calls with known usage after USD pricing; return nil for unknown credits. `LLMCall.Credits` overrides the hook.
 
+When `CreditCall.CostUSD` is set, `CreditCall.CostSource` is `reported`, `registered` or `default`; otherwise it is empty. For example, return nil for `default` if you don't want to convert a list-price estimate to credits.
+
 Credits retries preserve the newest retained call usage and metadata when a hook re-enters and matches a twin. The published credits belong to that same usage and metadata.
 
 The credits hook must be side-effect free and idempotent. It may run again if usage or pricing metadata changes during the hook, through re-entry or concurrent enrichment. After 3 attempts, continued changes omit credits and report `credits_unstable` with `where: credits`. A failing hook instead reports `user_callback`.
 
-Register the models you use: the SDK ships no prices, since list prices change and customers negotiate their own. Unpriced calls retain tokens and have no cost ([rules](events.md#cost)).
+The SDK ships default list prices from [genai-prices](https://github.com/pydantic/genai-prices) (MIT; see `THIRD-PARTY-NOTICES`). They refresh about monthly and ship in regular releases, so models released since your SDK version may have no default price. A provider, gateway or framework-reported cost wins. Next come your registered prices, then the defaults. Use `RegisterPrice` to override a default at runtime, for example for a negotiated rate. Unpriced calls retain tokens and have no cost ([rules](events.md#cost)).
 
 ```go
 err := rudderstackai.RegisterPrice("claude-sonnet-4-5", rudderstackai.ModelPrice{
@@ -279,7 +281,7 @@ err := rudderstackai.RegisterPrice("claude-sonnet-4-5", rudderstackai.ModelPrice
 })
 ```
 
-All rates are USD per million tokens and must be finite and non-negative; `RegisterPrice` returns an error otherwise and for an unknown tier. `WithPrices` registers several at once; `ClearPrices()` empties the table (the Azure mapping stays).
+All token rates are USD per million tokens and must be finite and non-negative; `RegisterPrice` returns an error otherwise and for an unknown tier. `WithPrices` registers several at once; `ClearPrices()` removes only registered prices (the defaults and Azure mapping stay).
 
 - Token rates (`TokenPrice`): uncached input at `InputPerMtok`, cache reads at `CachedInputPerMtok`, cache writes at `CacheWritePerMtok`, Anthropic 1-hour cache writes at `CacheWrite1hPerMtok`. A nil cache rate falls back to `InputPerMtok` (1-hour writes to `CacheWritePerMtok` first).
 - `TierMultipliers`: a multiplier of the token cost per normalised service tier (`batch`, `flex`, `standard`, `fast`, `other`); a tier without one costs 1x.
@@ -294,8 +296,9 @@ Model matching, case-insensitive:
 - Vertex AI model IDs such as `claude-sonnet-4-5@20250929` match `claude-sonnet-4-5` (an `@` revision is a version suffix).
 - Google: the Gemini API (provider `gcp.gemini`) and Vertex AI (`gcp.vertex_ai`, also Anthropic models on Vertex AI) are priced separately. A price with `Provider: "gcp.gemini"` prices Gemini API calls only, one with `Provider: "gcp.vertex_ai"` Vertex AI calls only; a price without `Provider` prices both. The earlier labels still work as aliases: `google` shares prices with `gcp.gemini`, `google.vertex` with `gcp.vertex_ai`.
 - Azure OpenAI deployment names are your own: map them with `WithAzureDeploymentModels(map[string]string{"support-prod": "gpt-4o"})` and send the provider label `azure.ai.openai` (`rudderopenai.WithProvider("azure.ai.openai")`). Events keep the deployment name; an unmapped deployment is unpriced.
+- Defaults match by the same rules, but only for their own provider or its alias: an `openai` default never prices a `groq` call. Variant tags such as `:free` are not version suffixes: a tagged model needs an exact default key. A registered match wins over a default match regardless of key length.
 
-`EstimateCost(provider, model, input, output, cached, cacheWrite, opts ...CostOptions)` prices one call from the registered table as a recorded call is priced; the optional `CostOptions{CacheWrite1hTokens, ServiceTier, ServerToolCalls}` adds 1-hour cache writes, the tier multiplier and server-tool fees:
+`EstimateCost(provider, model, input, output, cached, cacheWrite, opts ...CostOptions)` prices one call from the registered table, then the defaults, like a recorded call. The optional `CostOptions{CacheWrite1hTokens, ServiceTier, ServerToolCalls}` adds 1-hour cache writes, the tier multiplier and server-tool fees:
 
 ```go
 cost, ok := rudderstackai.EstimateCost("anthropic", "claude-sonnet-4-5", 12_000, 800, 0, 4_000,
@@ -303,6 +306,12 @@ cost, ok := rudderstackai.EstimateCost("anthropic", "claude-sonnet-4-5", 12_000,
 ```
 
 `ReportedCost(v)` reads a provider-reported cost (a number or decimal string) for `LLMCall.CostUSD`.
+
+`cost_source` accompanies `cost_usd` on call events and `usage_breakdown` entries. The interaction total uses `total_cost_source`, and classifier cost uses `classifier_cost_source`. A sum takes the least certain source among the calls it priced: `default`, then `registered`, then `reported`. `server_tool_cost_usd` is part of `cost_usd` and has no separate source.
+
+Default prices use global Vertex AI endpoint rates, without regional or multi-region surcharges, Azure data-zone and regional premiums, or time-of-day discounts. Audio, image and other modality tokens are priced at text rates; fine-tuned IDs (`ft:...`) and mainly audio, image and realtime models have no default price. The batch multiplier applies only when the call reports the batch tier. A tier multiplier applies to every token rate, so estimates differ where discounts vary by rate (for example OpenAI batch cache reads and some long-context tiers). Register your own price for any of these cases or for negotiated discounts.
+
+Usage available only as an aggregate is priced as one call, so long-context rates can apply even when no individual call crossed the threshold.
 
 ## Classifier and evaluator
 

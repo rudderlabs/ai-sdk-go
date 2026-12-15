@@ -117,7 +117,7 @@ func TestModelClassifier(t *testing.T) {
 	answer(t, InteractionOptions{PromptText: "why <b>this</b> bill?"}, "because")
 	p := r.wait(t, "ai_interaction_classified", 1)[0].Properties
 	if p["intent"] != "billing" || p["classifier"] != "model" || p["classifier_model"] != "gpt-4o-mini" ||
-		p["intent_summary"] != "Asks about a bill." || p["classifier_cost_usd"] != 0.00021 {
+		p["intent_summary"] != "Asks about a bill." || p["classifier_cost_usd"] != 0.00021 || p["classifier_cost_source"] != costRegistered {
 		t.Fatalf("model classified: %v", p)
 	}
 	model.mu.Lock()

@@ -28,14 +28,15 @@ import (
 type obj = map[string]any
 
 type scenario struct {
-	Name            string           `json:"name"`
-	Description     string           `json:"description"`
-	Config          obj              `json:"config"`
-	Replies         map[string][]obj `json:"replies"`
-	Steps           []obj            `json:"steps"`
-	Expected        []obj            `json:"expected"`
-	ExactCallTiming bool             `json:"exact_call_timing"`
-	ExactNumbers    bool             `json:"exact_numbers"`
+	Name            string            `json:"name"`
+	Description     string            `json:"description"`
+	Config          obj               `json:"config"`
+	DefaultPrices   []json.RawMessage `json:"default_prices"`
+	Replies         map[string][]obj  `json:"replies"`
+	Steps           []obj             `json:"steps"`
+	Expected        []obj             `json:"expected"`
+	ExactCallTiming bool              `json:"exact_call_timing"`
+	ExactNumbers    bool              `json:"exact_numbers"`
 	// PerCallContent keeps call_index in the comparison; without it call_index is dropped.
 	PerCallContent bool `json:"per_call_content"`
 	// ExactToolCallIDs compares output_tool_calls ids literally; without it a non-empty one is "<id>".
@@ -291,6 +292,10 @@ func runScenario(t *testing.T, sc scenario) {
 	}
 	rec := &recorder{}
 	configure(t, sc.Config, rec)
+	if sc.DefaultPrices != nil {
+		hook.SetDefaultPrices(sc.DefaultPrices)
+		t.Cleanup(hook.Reset)
+	}
 	llm.Reset()
 	for route, replies := range sc.Replies {
 		for _, rp := range replies {

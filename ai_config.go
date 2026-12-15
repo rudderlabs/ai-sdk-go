@@ -292,6 +292,7 @@ func resetForTest() {
 	global.cfg = defaultConfig()
 	emitSpans.Store(false)
 	global.prices = map[string]price{}
+	defaultPrices = noDefaultPrices
 	global.warned = map[string]time.Time{}
 	global.mu.Unlock()
 	clients.mu.Lock()
