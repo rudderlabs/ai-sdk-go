@@ -33,9 +33,33 @@ func TestToolRulePropertySentAsReturned(t *testing.T) {
 	}
 }
 
-type seedItem struct{ label string }
+// A container both reports copied keeps the serializer output of the report it was reached through.
+func TestToolRuleSharedContainerKeepsItsReport(t *testing.T) {
+	value := &seedItem{label: "capture"}
+	inner := map[string]any{"x": value}
+	r := setupAI(t, WithEventRules(EventRules{Tools: map[string]ToolEventRule{"lookup": {Event: "looked_up",
+		Properties: func(args map[string]any, result any) map[string]any {
+			return map[string]any{"input": args, "output": result}
+		}}}}))
+	_, i := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+	i.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: map[string]any{"c": inner}})
+	i.RecordToolResult("t", ToolResult{Result: map[string]any{"c": inner}, Error: Ptr(false)})
+	i.End(EndOptions{})
+	p := r.props(t, "looked_up")
+	if mustJSON(p["input"]) != `{"c":{"x":{"label":"capture-1"}}}` || mustJSON(p["output"]) != `{"c":{"x":{"label":"capture-2"}}}` || value.calls != 2 {
+		t.Fatalf("properties=%v calls=%d", p, value.calls)
+	}
+}
 
-func (s *seedItem) MarshalJSON() ([]byte, error) { return json.Marshal(map[string]string{"label": s.label}) }
+type seedItem struct {
+	label string
+	calls int
+}
+
+func (s *seedItem) MarshalJSON() ([]byte, error) {
+	s.calls++
+	return json.Marshal(map[string]string{"label": fmt.Sprintf("%s-%d", s.label, s.calls)})
+}
 
 // A list item is seeded only with its own copy: a Buffer-shaped item the copy drops shifts
 // nothing, and a plain map the rule changes is sent as changed.
@@ -43,7 +67,7 @@ func TestMCPRulePropertySeeds(t *testing.T) {
 	for _, observe := range []bool{false, true} {
 		t.Run(fmt.Sprint(observe), func(t *testing.T) {
 			setupAI(t)
-			public, private := &seedItem{"PUBLIC"}, &seedItem{"PRIVATE"}
+			public, private := &seedItem{label: "PUBLIC"}, &seedItem{label: "PRIVATE"}
 			user := map[string]any{"name": "a", "ssn": "CANARY"}
 			s := mcp.NewServer(&mcp.Implementation{Name: "seeds", Version: "1"}, nil)
 			s.AddTool(&mcp.Tool{Name: "lookup", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -58,8 +82,10 @@ func TestMCPRulePropertySeeds(t *testing.T) {
 			if _, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "lookup"}); err != nil {
 				t.Fatal(err)
 			}
-			if p := r.wait(t, "looked_up", 1)[0].Properties; mustJSON(p["item"]) != `{"label":"PUBLIC"}` || mustJSON(p["user"]) != `{"name":"a"}` {
-				t.Fatalf("properties=%v", p)
+			// The report ran it once and the rule property reuses that; unobserved, the wire runs it after.
+			calls := map[bool]int{true: 1, false: 2}[observe]
+			if p := r.wait(t, "looked_up", 1)[0].Properties; mustJSON(p["item"]) != `{"label":"PUBLIC-1"}` || mustJSON(p["user"]) != `{"name":"a"}` || public.calls != calls {
+				t.Fatalf("properties=%v calls=%d", p, public.calls)
 			}
 		})
 	}

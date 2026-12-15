@@ -246,9 +246,10 @@ var maxWholeValues = 64 * maxWalkNodes // a var so tests can lower it
 // visit is a container's identity. ptr holds the container, so a key kept past the walk (a
 // report's memo, which seeds rule properties) can never match a later object at a freed address.
 type visit struct {
-	ptr unsafe.Pointer
-	typ reflect.Type
-	n   int
+	ptr  unsafe.Pointer
+	typ  reflect.Type
+	n    int
+	seed int // a rule-properties pass memoises a container per report its serializer output comes from
 }
 
 // walk is one traversal of a value: the containers on the current path (to drop a cycle) and the
@@ -451,7 +452,7 @@ func (w *walk) enter(rv reflect.Value) (visit, bool) {
 			w.depth++
 			return key, true
 		}
-		key = visit{rv.UnsafePointer(), rv.Type(), 0}
+		key = visit{ptr: rv.UnsafePointer(), typ: rv.Type()}
 		if rv.Kind() == reflect.Slice {
 			key.n = rv.Len()
 		}
@@ -1401,10 +1402,19 @@ func (w *walk) seed(rv reflect.Value, captured any, depth int) {
 			}
 		}
 	case reflect.Slice, reflect.Array:
-		// A copy that left an item out no longer lines up with the original by position.
-		if list, ok := captured.([]any); ok && len(list) == rv.Len() {
-			for n := range list {
-				w.seed(rv.Index(n), list[n], depth+1)
+		if list, ok := captured.([]any); ok {
+			// Items the copy left out are at its skips; the others line up in order.
+			var skips []int
+			if lay := w.layouts[reflect.ValueOf(list).UnsafePointer()]; lay != nil {
+				skips = lay.skips
+			}
+			for n, at := 0, 0; n < rv.Len() && at < len(list); n++ {
+				if len(skips) > 0 && skips[0] == at {
+					skips = skips[1:]
+					continue
+				}
+				w.seed(rv.Index(n), list[at], depth+1)
+				at++
 			}
 		}
 	}
@@ -1412,10 +1422,16 @@ func (w *walk) seed(rv reflect.Value, captured any, depth int) {
 
 func serializes(t reflect.Type) bool { return t.Implements(marshalerType) || t.Implements(textType) }
 
-// within looks up the serializer values under a container in the last report that copied it
-// first: a value two reports serialized keeps the output of the one its container came from.
+// within looks up the serializer values under a container in the report its enclosing container
+// came from, else the last report that copied it: a value two reports serialized keeps the output
+// of the one its container came from.
 func (w *walk) within(key visit) (restore func()) {
 	at := w.seedAt
+	if at > 0 {
+		if _, ok := w.seeds[at-1][key]; ok {
+			return func() {}
+		}
+	}
 	for n := len(w.seeds); n > 0; n-- {
 		if _, ok := w.seeds[n-1][key]; ok {
 			w.seedAt = n
@@ -1423,6 +1439,14 @@ func (w *walk) within(key visit) (restore func()) {
 		}
 	}
 	return func() { w.seedAt = at }
+}
+
+// passKey is a container's memo key: in a rule-properties pass, per report it reads from.
+func (w *walk) passKey(key visit) visit {
+	if w.seeds != nil && key.ptr != nil && !serializes(key.typ) {
+		key.seed = w.seedAt
+	}
+	return key
 }
 
 func (w *walk) seeded(key visit) (any, bool) {
@@ -1691,7 +1715,7 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 				w.memoHits++
 				return value, true
 			}
-			if value, seen := w.memo[key]; seen {
+			if value, seen := w.memo[w.passKey(key)]; seen {
 				w.memoHits++
 				return value, true
 			}
@@ -1764,6 +1788,7 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		return nil, false
 	}
 	defer w.leave(key)
+	memoKey := w.passKey(key)
 	if w.seeds != nil && key.ptr != nil {
 		defer w.within(key)()
 	}
@@ -1783,7 +1808,7 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 	if w.serializers && key.ptr != nil && w.decoded == 0 {
 		defer func() {
 			if keep && !w.cutOpen[key] {
-				w.memo[key] = out
+				w.memo[memoKey] = out
 			}
 		}()
 	}
