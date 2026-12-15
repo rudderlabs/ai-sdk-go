@@ -225,9 +225,8 @@ func (a *attempt) hold() {
 		a.grace = time.AfterFunc(grace, a.settleIfTaken)
 	}
 	a.mu.Unlock()
-	if !a.call.Ephemeral {
-		OnBeforeEnd(a.call.Interaction, a.settleIfTaken)
-	}
+	// Shutdown may end an ephemeral interaction while its attempt is held: record the call first.
+	OnBeforeEnd(a.call.Interaction, a.settleIfTaken)
 }
 
 // contextDone settles an ephemeral attempt whose context ended. Once the SDK closed the response

@@ -113,3 +113,30 @@ func TestGoogleRetryAfterOneSecondKeepsOneSpan(t *testing.T) {
 		t.Fatalf("spans=%d attempts=%d", spans, rt.attempts)
 	}
 }
+
+// Shutdown after a refused call outside an interaction, with no retry left, records the call before
+// it ends the implicit interaction, though the longer Google GenAI grace has not run out.
+func TestGoogleShutdownRecordsHeldRefusal(t *testing.T) {
+	rec := setup(t, rudderstackai.WithEmitSpans(true), rudderstackai.WithLLMCallEvents(true))
+	client := newClient(t, genai.BackendGeminiAPI, ruddergenai.HTTPClient(&http.Client{Transport: &countingRefusal{}}))
+	_, _ = client.Models.GenerateContent(context.Background(), model, genai.Text("hello"), &genai.GenerateContentConfig{HTTPOptions: &genai.HTTPOptions{RetryOptions: &genai.HTTPRetryOptions{Attempts: rudderstackai.Ptr(int32(1))}}})
+	time.Sleep(1500 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if !rudderstackai.Shutdown(ctx) {
+		t.Fatal("Shutdown timed out")
+	}
+	calls := 0
+	for _, e := range rec.events(t) {
+		if e.Event == "ai_llm_response_received" {
+			calls++
+			if e.Properties["error_type"] != "connection_error" {
+				t.Fatalf("error_type=%v", e.Properties["error_type"])
+			}
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("calls=%d", calls)
+	}
+	want(t, rec.response(t), "llm_call_count", 1)
+}
