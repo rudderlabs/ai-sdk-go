@@ -45,7 +45,8 @@ var (
 )
 
 // loadSchemas compiles every event definition of the spec schema: the `$defs` entries built with
-// allOf (the shared fragments such as usage_entry or mcp_fields are not events).
+// allOf (the shared fragments such as usage_entry or mcp_fields are not events; mcp_fields has an
+// allOf of its own rules).
 func loadSchemas(path string) (map[string]*jsonschema.Schema, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -67,7 +68,7 @@ func loadSchemas(path string) (map[string]*jsonschema.Schema, error) {
 	}
 	out := map[string]*jsonschema.Schema{}
 	for name, def := range raw.Defs {
-		if _, ok := def["allOf"]; !ok && !strings.HasPrefix(name, "ai_") {
+		if _, ok := def["allOf"]; (!ok && !strings.HasPrefix(name, "ai_")) || strings.HasSuffix(name, "_fields") {
 			continue
 		}
 		if out[name], err = c.Compile(schemaURL + "#/$defs/" + name); err != nil {
