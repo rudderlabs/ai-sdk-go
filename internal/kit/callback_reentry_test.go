@@ -192,3 +192,114 @@ func TestFlushWaitsForReservedStreamCompletion(t *testing.T) {
 		t.Fatalf("usage: %v", genAI)
 	}
 }
+
+// Close from another goroutine returns after the reader's callbacks report the stream, so the
+// app's next step (a tracing twin, End) sees the call.
+func TestCloseWaitsForReaderReport(t *testing.T) {
+	h := &reentryHandler{}
+	body := io.NopCloser(strings.NewReader("data: value\n\n"))
+	b := &sseBody{src: body, reader: bufio.NewReader(body), h: h, ctx: context.Background()}
+	inEvent, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	h.event = func() { close(inEvent); <-release }
+	h.finish = func() { close(finished) }
+	go func() { _, _ = io.ReadAll(b) }()
+	<-inEvent
+	time.AfterFunc(20*time.Millisecond, func() { close(release) })
+	_ = b.Close()
+	select {
+	case <-finished:
+	default:
+		t.Fatal("Close returned before the reader reported the stream")
+	}
+}
+
+// Reading a stream looks up no goroutine: Close checks its own stack once.
+func TestReadsLookUpNoGoroutine(t *testing.T) {
+	lookup := hook.Caller
+	var lookups atomic.Int32
+	hook.Caller = func() uint64 { lookups.Add(1); return lookup() }
+	defer func() { hook.Caller = lookup }()
+	body := io.NopCloser(strings.NewReader(strings.Repeat("data: value\n\n", 50)))
+	b := &sseBody{src: body, reader: bufio.NewReader(body), h: &reentryHandler{}, ctx: context.Background()}
+	_, _ = io.ReadAll(b)
+	_ = b.Close()
+	if n := lookups.Load(); n != 0 {
+		t.Fatalf("lookups=%d", n)
+	}
+}
+
+// After the stream moves from one reading goroutine to another, Close from elsewhere still waits
+// for the new reader's report, and Close inside the new reader's callback does not wait for itself.
+func TestCloseAfterReaderHandoff(t *testing.T) {
+	for _, inside := range []bool{false, true} {
+		t.Run(map[bool]string{false: "elsewhere", true: "inside"}[inside], func(t *testing.T) {
+			h := &reentryHandler{}
+			body := io.NopCloser(strings.NewReader("data: one\n\ndata: two\n\n"))
+			b := &sseBody{src: body, reader: bufio.NewReader(body), h: h, ctx: context.Background()}
+			var events atomic.Int32
+			inEvent, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var took time.Duration
+			h.event = func() {
+				if events.Add(1) != 2 {
+					return
+				}
+				if inside {
+					start := time.Now()
+					_ = b.Close()
+					took = time.Since(start)
+					return
+				}
+				close(inEvent)
+				<-release
+			}
+			h.finish = func() { close(finished) }
+			buf := make([]byte, 1)
+			for events.Load() < 1 {
+				if _, err := b.Read(buf); err != nil {
+					t.Fatal(err)
+				}
+			}
+			read := make(chan struct{})
+			go func() { defer close(read); _, _ = io.ReadAll(b) }()
+			if inside {
+				<-read
+				if took >= readerReportWait {
+					t.Fatalf("Close inside the callback waited %v", took)
+				}
+				return
+			}
+			<-inEvent
+			time.AfterFunc(20*time.Millisecond, func() { close(release) })
+			_ = b.Close()
+			select {
+			case <-finished:
+			default:
+				t.Fatal("Close returned before the new reader reported the stream")
+			}
+			<-read
+		})
+	}
+}
+
+// Close far below a stream callback still finds the callback loop and does not wait for itself.
+func TestCloseDeepInCallbackDoesNotWait(t *testing.T) {
+	h := &reentryHandler{}
+	body := io.NopCloser(strings.NewReader("data: value\n\n"))
+	b := &sseBody{src: body, reader: bufio.NewReader(body), h: h, ctx: context.Background()}
+	var took time.Duration
+	var deep func(int)
+	deep = func(n int) {
+		if n == 0 {
+			start := time.Now()
+			_ = b.Close()
+			took = time.Since(start)
+			return
+		}
+		deep(n - 1)
+	}
+	h.event = func() { deep(1000) }
+	_, _ = io.ReadAll(b)
+	if took >= readerReportWait {
+		t.Fatalf("Close waited %v", took)
+	}
+}

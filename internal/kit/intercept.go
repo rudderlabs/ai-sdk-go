@@ -8,6 +8,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -718,14 +720,22 @@ func (b *sseBody) Close() error {
 	b.mu.Unlock()
 	b.drainCallbacks()
 	err := b.src.Close()
-	// The cancellation goroutine may be reporting this stream: an app step after Close (a
-	// tracing twin, End) must see the cancelled call. Its own re-entry does not wait, and the
-	// bound breaks a report that waits on another goroutine's Close.
+	// The cancellation goroutine or a reader may be reporting this stream: give it time to record
+	// the call before the app's next step (a tracing twin, End). Its own re-entry does not wait,
+	// and the bound breaks a report that waits on another goroutine's Close.
 	b.mu.Lock()
-	canceller, done := b.canceller, b.drained
+	canceller, draining, done := b.canceller, b.draining, b.drained
 	b.mu.Unlock()
-	if canceller != 0 && canceller != hook.Caller() {
-		bound := time.NewTimer(cancelReportWait)
+	wait := time.Duration(0)
+	if canceller != 0 {
+		if canceller != hook.Caller() {
+			wait = cancelReportWait
+		}
+	} else if draining && !inCallbacks() {
+		wait = readerReportWait
+	}
+	if wait > 0 {
+		bound := time.NewTimer(wait)
 		select {
 		case <-done:
 		case <-bound.C:
@@ -737,6 +747,34 @@ func (b *sseBody) Close() error {
 
 // cancelReportWait bounds Close's wait for an in-flight cancellation report; tests shorten it.
 var cancelReportWait = 5 * time.Second
+
+// readerReportWait bounds Close's wait for a reader's callbacks. It stays short: a reader
+// callback may wait for a Close it started on another goroutine.
+const readerReportWait = 250 * time.Millisecond
+
+var drainFunc = runtime.FuncForPC(reflect.ValueOf((*sseBody).drainLocked).Pointer()).Name()
+
+// inCallbacks reports whether the caller runs inside a stream's callbacks on this goroutine,
+// whichever goroutine reads the stream. Close looks once, so reads pay nothing; a Close of
+// one stream from another stream's callback skips the wait, as before.
+func inCallbacks() bool {
+	pcs := make([]uintptr, 64)
+	n := runtime.Callers(3, pcs)
+	for n == len(pcs) { // a full buffer may have cut the stack short
+		pcs = make([]uintptr, 2*len(pcs))
+		n = runtime.Callers(3, pcs)
+	}
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		f, more := frames.Next()
+		if f.Function == drainFunc {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
+}
 
 // RecordCall adds observed boundaries and app metadata before recording a call.
 func (c *Call) RecordCall(call rudderstackai.LLMCall) bool {
