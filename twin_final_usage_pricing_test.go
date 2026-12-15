@@ -48,6 +48,14 @@ func TestTwinLateReportedCostRepricesWrapperUsage(t *testing.T) {
 	t.Run("explicit-zero-with-both-costs", func(t *testing.T) { testTwinLateReportedCost(t, Ptr(0.5), Ptr(0.0), 0) })
 }
 
+func twinTierCredits(call CreditCall) (*float64, error) {
+	credits := float64(call.InputTokens)
+	if call.ServiceTier == "fast" {
+		credits *= 2
+	}
+	return Ptr(credits), nil
+}
+
 func TestTwinCreditsUseTierOfRetainedUsage(t *testing.T) {
 	for _, spanFirst := range []bool{false, true} {
 		for _, reentrant := range []bool{false, true} {
@@ -55,10 +63,8 @@ func TestTwinCreditsUseTierOfRetainedUsage(t *testing.T) {
 				first := sdk6111TwinWindow(LLMCall{Provider: "openai", Model: "gpt-4o", ResponseID: "tier-twin", Integration: "openai", InputTokens: 100, ServiceTier: "default"})
 				second := first
 				second.Integration, second.InputTokens, second.ServiceTier = "tracing", 10, "priority"
-				wantEventTier := "standard"
 				if spanFirst {
 					first, second = second, first
-					wantEventTier = "fast"
 				}
 				var turn *Interaction
 				var priced []CreditCall
@@ -67,11 +73,7 @@ func TestTwinCreditsUseTierOfRetainedUsage(t *testing.T) {
 					if reentrant && len(priced) == 1 {
 						turn.RecordCall(second)
 					}
-					credits := float64(call.InputTokens)
-					if call.ServiceTier == "fast" {
-						credits *= 2
-					}
-					return Ptr(credits), nil
+					return twinTierCredits(call)
 				}))
 				_, turn = StartInteraction(context.Background(), InteractionOptions{UserID: "u"})
 				turn.RecordCall(first)
@@ -88,9 +90,68 @@ func TestTwinCreditsUseTierOfRetainedUsage(t *testing.T) {
 				if len(events) != 1 {
 					t.Fatalf("call events = %d, want 1", len(events))
 				}
-				auditAssertSubset(t, events[0].Properties, map[string]any{"service_tier": wantEventTier, "input_tokens": 100, "credits": 100.0})
+				auditAssertSubset(t, events[0].Properties, map[string]any{"service_tier": "standard", "input_tokens": 100, "credits": 100.0})
 			})
 		}
+	}
+}
+
+func TestPausedTwinKeepsRetainedUsageTierWhenRepriced(t *testing.T) {
+	for _, mode := range []string{"in-process", "json"} {
+		t.Run(mode, func(t *testing.T) {
+			var priced []CreditCall
+			r := setupAI(t, WithLLMCallEvents(true), WithCredits(func(call CreditCall) (*float64, error) {
+				priced = append(priced, call)
+				return twinTierCredits(call)
+			}))
+			client := &sdk6111TwinPauseClient{recorder: r}
+			_, turn := StartInteraction(t.Context(), InteractionOptions{UserID: "u", Analytics: client})
+			span := sdk6111TwinWindow(LLMCall{Provider: "openai", Model: "gpt-4o", ResponseID: "paused-tier-twin", Integration: "tracing", InputTokens: 10, ServiceTier: "priority"})
+			wrapper := span
+			wrapper.Integration, wrapper.InputTokens, wrapper.ServiceTier = "openai", 100, "default"
+			client.duringPause = func() {
+				turn.RecordCall(span)
+				turn.RecordCall(wrapper)
+			}
+			snapshot, ok := turn.Pause(PauseOptions{})
+			client.duringPause = nil
+			if !ok || len(snapshot.PendingCalls) != 1 {
+				t.Fatalf("pause ok=%t, pending calls=%d; want one merged pending call", ok, len(snapshot.PendingCalls))
+			}
+			auditAssertSubset(t, snapshot.PendingCalls[0], map[string]any{"service_tier": "standard", "input_tokens": 100, "credits": 100.0})
+			if mode == "json" {
+				wire, err := json.Marshal(snapshot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var stored PausedInteraction
+				if err := json.Unmarshal(wire, &stored); err != nil {
+					t.Fatal(err)
+				}
+				_, turn = StartInteraction(t.Context(), InteractionOptions{Resume: &stored})
+			} else {
+				turn.Resume()
+			}
+			wrapper.BYOK = Ptr(true)
+			turn.RecordCall(wrapper)
+			turn.End(EndOptions{})
+
+			if len(priced) != 3 || priced[2].BYOK == nil || !*priced[2].BYOK || priced[2].InputTokens != 100 || priced[2].ServiceTier != "standard" {
+				t.Errorf("pricing inputs = %+v, want three attempts ending with BYOK, standard tier and 100 input tokens", priced)
+			}
+			response := lastResponse(t, r)
+			auditAssertSubset(t, response, map[string]any{"llm_call_count": 1, "total_input_tokens": 100, "total_credits": 100.0})
+			breakdown, ok := response["usage_breakdown"].([]map[string]any)
+			if !ok || len(breakdown) != 1 {
+				t.Fatalf("usage breakdown = %#v, want one group", response["usage_breakdown"])
+			}
+			auditAssertSubset(t, breakdown[0], map[string]any{"service_tier": "standard", "credits": 100.0})
+			events := r.named("ai_llm_response_received")
+			if len(events) != 1 {
+				t.Fatalf("call events = %d, want 1", len(events))
+			}
+			auditAssertSubset(t, events[0].Properties, map[string]any{"service_tier": "standard", "input_tokens": 100, "credits": 100.0})
+		})
 	}
 }
 
