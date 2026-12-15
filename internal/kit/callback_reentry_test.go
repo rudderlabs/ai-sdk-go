@@ -280,3 +280,26 @@ func TestCloseAfterReaderHandoff(t *testing.T) {
 		})
 	}
 }
+
+// Close far below a stream callback still finds the callback loop and does not wait for itself.
+func TestCloseDeepInCallbackDoesNotWait(t *testing.T) {
+	h := &reentryHandler{}
+	body := io.NopCloser(strings.NewReader("data: value\n\n"))
+	b := &sseBody{src: body, reader: bufio.NewReader(body), h: h, ctx: context.Background()}
+	var took time.Duration
+	var deep func(int)
+	deep = func(n int) {
+		if n == 0 {
+			start := time.Now()
+			_ = b.Close()
+			took = time.Since(start)
+			return
+		}
+		deep(n - 1)
+	}
+	h.event = func() { deep(1000) }
+	_, _ = io.ReadAll(b)
+	if took >= readerReportWait {
+		t.Fatalf("Close waited %v", took)
+	}
+}

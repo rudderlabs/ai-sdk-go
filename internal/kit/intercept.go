@@ -758,8 +758,13 @@ var drainFunc = runtime.FuncForPC(reflect.ValueOf((*sseBody).drainLocked).Pointe
 // whichever goroutine reads the stream. Close looks once, so reads pay nothing; a Close of
 // one stream from another stream's callback skips the wait, as before.
 func inCallbacks() bool {
-	var pcs [256]uintptr
-	frames := runtime.CallersFrames(pcs[:runtime.Callers(3, pcs[:])])
+	pcs := make([]uintptr, 64)
+	n := runtime.Callers(3, pcs)
+	for n == len(pcs) { // a full buffer may have cut the stack short
+		pcs = make([]uintptr, 2*len(pcs))
+		n = runtime.Callers(3, pcs)
+	}
+	frames := runtime.CallersFrames(pcs[:n])
 	for {
 		f, more := frames.Next()
 		if f.Function == drainFunc {
