@@ -93,10 +93,7 @@ type Spec struct {
 	// RetryUnnumbered groups retries of SDKs that reuse a request without attempt headers.
 	RetryUnnumbered bool
 	// RetryScope is a stable, comparable owner when a Spec is built per transport entry.
-	RetryScope any
-	// RetryGrace replaces the one-second wait for a held attempt's retry, for an SDK that may wait
-	// longer between attempts. A flush cuts it back to the one-second grace.
-	RetryGrace  time.Duration
+	RetryScope  any
 	Details     rudderstackai.CallDetails
 	Provider    string
 	Integration string
@@ -363,16 +360,12 @@ func (s *Spec) Intercept(req *http.Request, send func(*http.Request) (*http.Resp
 
 func (s *Spec) failed(c *Call, errorType string) {
 	safe(func() {
-		recordFailed(c, errorType)
+		// Unknown usage is span-specific; otherwise failed call events would be deferred.
+		c.RecordCall(rudderstackai.LLMCall{Provider: c.Provider, Model: c.Model, ErrorType: errorType, Integration: c.Integration, UsageUnknown: c.Span != nil})
 		if c.Ephemeral {
 			EndEphemeral(c.Interaction, errorType)
 		}
 	})
-}
-
-func recordFailed(c *Call, errorType string) {
-	// Unknown usage is span-specific; otherwise failed call events would be deferred.
-	c.RecordCall(rudderstackai.LLMCall{Provider: c.Provider, Model: c.Model, ErrorType: errorType, Integration: c.Integration, UsageUnknown: c.Span != nil})
 }
 
 // ErrorTypeOfTransport maps a transport error (no HTTP response).

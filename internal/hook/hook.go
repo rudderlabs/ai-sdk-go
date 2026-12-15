@@ -55,14 +55,6 @@ var (
 	Reset func()
 )
 
-// Set by internal/kit.
-var (
-	// ShortenRetryGrace cuts the wait for each failed attempt held under a long retry grace back to
-	// the default grace, so a flush waits for it no longer than for any other attempt. Attempts
-	// held before done is called get the default grace too.
-	ShortenRetryGrace = func() (done func()) { return func() {} }
-)
-
 var tracked struct {
 	mu   sync.Mutex
 	n    int

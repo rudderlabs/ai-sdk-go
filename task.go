@@ -275,7 +275,6 @@ func Flush(ctx context.Context) (finished bool) {
 		defer cancel()
 	}
 	safely(func() {
-		defer hook.ShortenRetryGrace()()
 		finished = waitBackgroundUntil(ctx) && hook.WaitTracked(ctx)
 		finished = finishPendingWrapperSpans(ctx) && finished
 		// A normal completion may have taken ownership during the pending drain.

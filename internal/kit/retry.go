@@ -35,8 +35,6 @@ type attempt struct {
 	stop func() bool
 	// grace bounds the wait for a retry even when the request context never ends.
 	grace *time.Timer
-	// heldAt is when the attempt was held.
-	heldAt time.Time
 	// done releases Flush, which waits for a held attempt outside an interaction.
 	done func()
 }
@@ -185,24 +183,11 @@ func (a *attempt) take() bool {
 func (a *attempt) settle() {
 	defer a.release()
 	a.stopWatches()
-	a.spec.failed(a.call, a.failedType())
-}
-
-func (a *attempt) failedType() string {
+	t := a.errorType
 	if err := a.call.HTTPRequest.Context().Err(); err != nil {
-		return ErrorTypeOfTransport(err) // the SDK returned the context error instead of retrying
+		t = ErrorTypeOfTransport(err) // the SDK returned the context error instead of retrying
 	}
-	return a.errorType
-}
-
-// settleBeforeEnd records a held attempt as its interaction ends, without ending it again: the
-// caller ending it keeps its own status and end reason, such as Shutdown's.
-func (a *attempt) settleBeforeEnd() {
-	if a.take() {
-		defer a.release()
-		a.stopWatches()
-		safe(func() { recordFailed(a.call, a.failedType()) })
-	}
+	a.spec.failed(a.call, t)
 }
 
 // hold keeps a until it is read, retried, or settled at interaction/context end.
@@ -230,16 +215,12 @@ func (a *attempt) hold() {
 		a.stop = context.AfterFunc(a.call.HTTPRequest.Context(), a.contextDone)
 	}
 	if a.call.Span != nil {
-		a.heldAt = time.Now()
-		grace := a.retryGrace()
-		if flushes.Load() > 0 {
-			grace = retryGrace
-		}
-		a.grace = time.AfterFunc(grace, a.settleIfTaken)
+		a.grace = time.AfterFunc(retryGrace, a.settleIfTaken)
 	}
 	a.mu.Unlock()
-	// Shutdown may end an ephemeral interaction while its attempt is held: record the call first.
-	OnBeforeEnd(a.call.Interaction, a.settleBeforeEnd)
+	if !a.call.Ephemeral {
+		OnBeforeEnd(a.call.Interaction, a.settleIfTaken)
+	}
 }
 
 // contextDone settles an ephemeral attempt whose context ended. Once the SDK closed the response
@@ -258,41 +239,6 @@ func (a *attempt) contextDone() {
 }
 
 const retryGrace = time.Second
-
-func (a *attempt) retryGrace() time.Duration {
-	if a.spec.RetryGrace > 0 {
-		return a.spec.RetryGrace
-	}
-	return retryGrace
-}
-
-func init() { hook.ShortenRetryGrace = shortenLongGraces }
-
-// flushes counts flushes in progress: an attempt held during one gets retryGrace.
-var flushes atomic.Int32
-
-// shortenLongGraces cuts each spec-specific retry grace back to retryGrace, counted from the hold,
-// until done: a flush then waits for a retry as long as it does for other clients.
-func shortenLongGraces() (done func()) {
-	flushes.Add(1) // before the snapshot: hold arms its grace after it lists the attempt
-	retried.mu.Lock()
-	var held []*attempt
-	for _, a := range retried.m {
-		if a.spec.RetryGrace > 0 {
-			held = append(held, a)
-		}
-	}
-	retried.mu.Unlock()
-	for _, a := range held {
-		a.mu.Lock()
-		if a.grace != nil {
-			a.grace.Reset(max(0, retryGrace-time.Since(a.heldAt)))
-		}
-		a.mu.Unlock()
-	}
-	var once sync.Once
-	return func() { once.Do(func() { flushes.Add(-1) }) }
-}
 
 var errHeldFull = errors.New("rudderstackai: too many failed attempts held for a retry; recorded at once")
 
