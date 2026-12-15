@@ -288,13 +288,12 @@ func jsonFieldValue(rv reflect.Value, f jsonField) (reflect.Value, bool) {
 		}
 		rv = rv.Field(n)
 	}
-	if f.omitEmpty && isEmptyValue(rv) {
-		return rv, false
-	}
-	if f.omitZero && ((f.isZero == nil && rv.IsZero()) || (f.isZero != nil && f.isZero(rv))) {
-		return rv, false
-	}
-	return rv, true
+	return rv, !f.omits(rv)
+}
+
+func (f jsonField) omits(value reflect.Value) bool {
+	return f.omitEmpty && isEmptyValue(value) ||
+		f.omitZero && (f.isZero == nil && value.IsZero() || f.isZero != nil && f.isZero(value))
 }
 
 // tagOptions is the string following a comma in a struct field's "json"

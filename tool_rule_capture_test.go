@@ -428,6 +428,85 @@ func TestToolRuleOmitZeroMediaMarker(t *testing.T) {
 	}
 }
 
+type ruleCaptureMIME string
+
+var ruleCaptureMIMEZero bool
+
+func (ruleCaptureMIME) IsZero() bool { return ruleCaptureMIMEZero }
+
+func TestToolRuleChangingOmitZeroMediaMarker(t *testing.T) {
+	ruleCaptureMIMEZero = true
+	value := &struct {
+		MIME ruleCaptureMIME `json:"mime_type,omitzero"`
+		Data string          `json:"data"`
+	}{Data: "public"}
+	recorder := setupAI(t, WithCaptureContent(true), WithEventRules(EventRules{Tools: map[string]ToolEventRule{"lookup": {
+		Event: "looked_up", Properties: func(map[string]any, any) map[string]any {
+			ruleCaptureMIMEZero = false
+			value.Data = "CANARY"
+			return map[string]any{"picked": value}
+		},
+	}}}))
+	_, interaction := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+	interaction.RecordToolCalls(ToolCall{ID: "tool", Name: "lookup", Args: map[string]any{"value": value}, Error: Ptr(false)})
+	interaction.End(EndOptions{})
+	if got := mustJSON(recorder.props(t, "looked_up")["picked"]); got != `{}` {
+		t.Errorf("picked = %s, want {}", got)
+	}
+}
+
+func TestToolRuleLateNameKeepsGuide(t *testing.T) {
+	for _, reportResult := range []bool{false, true} {
+		t.Run(fmt.Sprintf("result=%t", reportResult), func(t *testing.T) {
+			part := map[string]any{"type": "image", "data": "CANARY"}
+			recorder := setupAI(t, WithCaptureContent(true), WithEventRules(EventRules{Tools: map[string]ToolEventRule{"lookup": {
+				Event: "looked_up", Properties: func(map[string]any, any) map[string]any {
+					delete(part, "type")
+					return map[string]any{"picked": part}
+				},
+			}}}))
+			_, interaction := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+			if reportResult {
+				interaction.RecordToolCalls(ToolCall{ID: "tool"})
+				interaction.RecordToolResult("tool", ToolResult{Result: map[string]any{"part": part}, Error: Ptr(false)})
+			} else {
+				interaction.RecordToolCalls(ToolCall{ID: "tool", Args: map[string]any{"part": part}})
+			}
+			interaction.RecordToolCalls(ToolCall{ID: "tool", Name: "lookup", Error: Ptr(false)})
+			interaction.End(EndOptions{})
+			if got := mustJSON(recorder.props(t, "looked_up")["picked"]); got != `{}` {
+				t.Errorf("picked = %s, want {}", got)
+			}
+		})
+	}
+}
+
+func TestToolRuleLateNameReleasesGuide(t *testing.T) {
+	setupAI(t, WithCaptureContent(true), WithEventRules(EventRules{Tools: map[string]ToolEventRule{"lookup": {Event: "looked_up"}}}))
+	_, interaction := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+	for _, id := range []string{"named_later", "never_named"} {
+		interaction.RecordToolCalls(ToolCall{ID: id, Args: map[string]any{"x": 1}})
+		interaction.RecordToolResult(id, ToolResult{Result: map[string]any{"y": 2}, Error: Ptr(false)})
+		tool := interaction.toolsByID[id]
+		if tool.argsContent.memo == nil || tool.resultContent.memo == nil {
+			t.Errorf("%s did not retain rule bookkeeping while unnamed", id)
+		}
+	}
+	checkReleased := func(id string) {
+		t.Helper()
+		tool := interaction.toolsByID[id]
+		for _, report := range []captureReport{tool.argsContent, tool.resultContent} {
+			if report.memo != nil || report.guides != nil || report.layouts != nil {
+				t.Errorf("%s retained rule bookkeeping", id)
+			}
+		}
+	}
+	interaction.RecordToolCalls(ToolCall{ID: "named_later", Name: "other"})
+	checkReleased("named_later")
+	interaction.End(EndOptions{})
+	checkReleased("never_named")
+}
+
 func TestToolCaptureWithoutRuleKeepsNoGuide(t *testing.T) {
 	setupAI(t, WithCaptureContent(true))
 	_, interaction := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})

@@ -2144,11 +2144,13 @@ func (i *Interaction) recordToolCalls(fromSpan, outputFailure bool, calls ...Too
 		if ended {
 			return
 		}
+		rules := cfg().toolRules
+		keepRuleGuide := len(rules) != 0
 		captured := make([]captureReport, len(calls))
 		for n, call := range calls {
-			_, rule := cfg().toolRules[names[n]]
-			if captureOn || rule {
-				captured[n] = captureResolvedWith(map[string]any{"args": call.Args, "result": call.Result}, true, rule, nil, nil)
+			_, rule := rules[names[n]]
+			if captureOn || rule || (names[n] == "" && keepRuleGuide) {
+				captured[n] = captureResolvedWith(map[string]any{"args": call.Args, "result": call.Result}, true, keepRuleGuide, nil, nil)
 			}
 		}
 		var fire []*recordedTool
@@ -2301,15 +2303,18 @@ func (i *Interaction) recordToolResult(id string, result ToolResult, hasResult, 
 			f.fold(result.Error, result.ErrorType, result.Duration)
 			i.foldedByID[id] = f
 		}
-		var needed, rule bool
+		rules := cfg().toolRules
+		keepRuleGuide := len(rules) != 0
+		var needed bool
 		if tool != nil && !i.ended && !tool.capped {
-			_, rule = cfg().toolRules[first(tool.rawName, tool.name)]
-			needed = i.capture.Any || rule
+			toolName := first(tool.rawName, tool.name)
+			_, rule := rules[toolName]
+			needed = i.capture.Any || rule || (toolName == "" && keepRuleGuide)
 		}
 		i.mu.Unlock()
 		var content captureReport
 		if needed && hasResult {
-			content = captureResolvedWith(result.Result, false, rule, nil, nil)
+			content = captureResolvedWith(result.Result, false, keepRuleGuide, nil, nil)
 		}
 		i.mu.Lock()
 		if tool != nil && tool.capped {
@@ -2322,8 +2327,8 @@ func (i *Interaction) recordToolResult(id string, result ToolResult, hasResult, 
 				tool.resultContent = content
 			}
 			mergeToolResult(tool, result, hasResult, outputFailure)
-			if tool.fired || tool.ruleOutcome != nil {
-				tool.releaseRuleInputs() // its rule ran: nothing reads its inputs again
+			if i.ended || tool.fired || tool.ruleOutcome != nil {
+				tool.releaseRuleInputs()
 			}
 		}
 		i.mu.Unlock()
@@ -3841,6 +3846,7 @@ func (i *Interaction) end(o EndOptions) {
 		if !tool.structuredPending() && !unrun {
 			return false
 		}
+		tool.releaseRuleInputs()
 		if !unrun {
 			excluded = append(excluded, tool)
 		}
@@ -3878,6 +3884,7 @@ func (i *Interaction) end(o EndOptions) {
 	answer := first(o.ResponseText, i.answer)
 	snap := turnSnapshot{prompt: i.prompt, answer: answer, messages: i.messages}
 	for _, t := range append(slices.Clone(i.tools), i.toolOverflow...) {
+		t.releaseRuleInputs()
 		if t.name != "" {
 			snap.toolNames = append(snap.toolNames, t.name)
 		}
