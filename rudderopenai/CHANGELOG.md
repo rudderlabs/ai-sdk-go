@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/rudderlabs/ai-sdk-go/compare/rudderopenai/v0.6.6...rudderopenai/v0.7.0) (2026-12-15)
+
+
+### Features
+
+* support openai-go/v4 and anthropic-sdk-go/v2 [SDK-7555] ([#170](https://github.com/rudderlabs/ai-sdk-go/issues/170)) ([73f27ad](https://github.com/rudderlabs/ai-sdk-go/commit/73f27ad964b787891f0a7025d648b3b063db82ef))
+
 ## [0.6.6](https://github.com/rudderlabs/ai-sdk-go/compare/rudderopenai/v0.6.5...rudderopenai/v0.6.6) (2026-12-14)
 
 

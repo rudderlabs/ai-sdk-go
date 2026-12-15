@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.7](https://github.com/rudderlabs/ai-sdk-go/compare/ruddergenai/v0.7.6...ruddergenai/v0.7.7) (2026-12-15)
+
+
+### Miscellaneous
+
+* **ruddergenai:** pin retry jitter and document split spans [SDK-7243] ([#179](https://github.com/rudderlabs/ai-sdk-go/issues/179)) ([6f974ab](https://github.com/rudderlabs/ai-sdk-go/commit/6f974ab7f866b204105a4f792e7b9c4f9e248464))
+
 ## [0.7.6](https://github.com/rudderlabs/ai-sdk-go/compare/ruddergenai/v0.7.5...ruddergenai/v0.7.6) (2026-12-14)
 
 

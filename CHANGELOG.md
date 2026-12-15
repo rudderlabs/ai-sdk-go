@@ -18,6 +18,39 @@
 - SDK-5989: add `OneShot: true` on interactions and tasks, using the interaction ID as conversation ID when no thread exists. Existing chat defaults retain a separate generated ID.
 - SDK-5989: extend the shared client schemas, documentation and checker fixtures for web/mobile prompts, actionable suggestions, scoped feedback, exports, conversation/agent controls, limits and declared client tool events.
 
+## [0.19.0](https://github.com/rudderlabs/ai-sdk-go/compare/v0.18.4...v0.19.0) (2026-12-15)
+
+
+### Features
+
+* **mcp:** derive mcp_session_id for requests with no session [SDK-7667] ([#165](https://github.com/rudderlabs/ai-sdk-go/issues/165)) ([ac1e058](https://github.com/rudderlabs/ai-sdk-go/commit/ac1e058f55d3f125a12af1135cc1d97a6d6f6d42))
+* **mcp:** send requested field names on mcp_elicitation_completed [SDK-7662] ([#164](https://github.com/rudderlabs/ai-sdk-go/issues/164)) ([6c689dc](https://github.com/rudderlabs/ai-sdk-go/commit/6c689dc6831384a62b8f1e9d7a284fe5b76aaee9))
+* **pricing:** ship a default model price table [SDK-7666] ([#173](https://github.com/rudderlabs/ai-sdk-go/issues/173)) ([abcd4f3](https://github.com/rudderlabs/ai-sdk-go/commit/abcd4f3e48feecf1eca850b03d076bee8378a9cd))
+* **spec:** check mcp_session_id against its source [SDK-7668] ([#174](https://github.com/rudderlabs/ai-sdk-go/issues/174)) ([6f32880](https://github.com/rudderlabs/ai-sdk-go/commit/6f328805b99764222e95a8c56fa5ac5988d57f1a))
+* support openai-go/v4 and anthropic-sdk-go/v2 [SDK-7555] ([#170](https://github.com/rudderlabs/ai-sdk-go/issues/170)) ([73f27ad](https://github.com/rudderlabs/ai-sdk-go/commit/73f27ad964b787891f0a7025d648b3b063db82ef))
+
+
+### Bug Fixes
+
+* **core:** keep the other action_details when one cannot be encoded [SDK-7571] ([#166](https://github.com/rudderlabs/ai-sdk-go/issues/166)) ([b89c65b](https://github.com/rudderlabs/ai-sdk-go/commit/b89c65b2f0370df56a0d29b3ab2c31d84e35e317))
+* **kit:** make Close wait for a reader's stream report [SDK-7245] ([#177](https://github.com/rudderlabs/ai-sdk-go/issues/177)) ([fcaab0e](https://github.com/rudderlabs/ai-sdk-go/commit/fcaab0e3cd158f52ef8fd4d616f4f05f6a3ec08a))
+* **mcp:** stop observing a POST once legacy SSE accepts it [SDK-7228] ([#175](https://github.com/rudderlabs/ai-sdk-go/issues/175)) ([27618e0](https://github.com/rudderlabs/ai-sdk-go/commit/27618e02b0e6c0774704ade201eb71f6a49d2913))
+
+
+### Miscellaneous
+
+* align security scans and repo docs [SDK-7635, SDK-7636, SDK-7642] ([#168](https://github.com/rudderlabs/ai-sdk-go/issues/168)) ([4826eea](https://github.com/rudderlabs/ai-sdk-go/commit/4826eeaa31510409577b7b469baea0c43913cc4d))
+* **mcp:** pin a blank OAuth client ID as absent [SDK-7671] ([#172](https://github.com/rudderlabs/ai-sdk-go/issues/172)) ([60ab2b0](https://github.com/rudderlabs/ai-sdk-go/commit/60ab2b02f586361e1e244b10bb2307af6ab0ff3e))
+* **mcp:** pin the agent-text trim for separators and Unicode spaces [SDK-6936] ([#167](https://github.com/rudderlabs/ai-sdk-go/issues/167)) ([2965a6a](https://github.com/rudderlabs/ai-sdk-go/commit/2965a6add1874ce52b024edcf7503f7a7ecc83ce))
+* release main ([#161](https://github.com/rudderlabs/ai-sdk-go/issues/161)) ([9e2b327](https://github.com/rudderlabs/ai-sdk-go/commit/9e2b327513297685449421c692df2524102698b7))
+* **ruddergenai:** pin retry jitter and document split spans [SDK-7243] ([#179](https://github.com/rudderlabs/ai-sdk-go/issues/179)) ([6f974ab](https://github.com/rudderlabs/ai-sdk-go/commit/6f974ab7f866b204105a4f792e7b9c4f9e248464))
+* tag release PRs that bump only the core module [SDK-7663] ([#162](https://github.com/rudderlabs/ai-sdk-go/issues/162)) ([51a9b4a](https://github.com/rudderlabs/ai-sdk-go/commit/51a9b4aa9858730c66304d6ac80edf2c1beecfa9))
+
+
+### Documentation
+
+* **mcp:** note out-of-order Identify at the session edge [SDK-7669] ([#171](https://github.com/rudderlabs/ai-sdk-go/issues/171)) ([7032846](https://github.com/rudderlabs/ai-sdk-go/commit/70328461f9e6e983d6c845c6c42033ae9c0ebf4a))
+
 ## [0.18.4](https://github.com/rudderlabs/ai-sdk-go/compare/v0.18.3...v0.18.4) (2026-12-14)
 
 
