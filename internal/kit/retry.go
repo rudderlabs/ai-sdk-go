@@ -215,7 +215,7 @@ func (a *attempt) hold() {
 		a.stop = context.AfterFunc(a.call.HTTPRequest.Context(), a.contextDone)
 	}
 	if a.call.Span != nil {
-		a.grace = time.AfterFunc(retryGrace, a.settleIfTaken)
+		a.grace = time.AfterFunc(a.retryGrace(), a.settleIfTaken)
 	}
 	a.mu.Unlock()
 	if !a.call.Ephemeral {
@@ -230,7 +230,7 @@ func (a *attempt) contextDone() {
 	if a.closed.Load() {
 		a.mu.Lock()
 		if a.grace == nil {
-			a.grace = time.AfterFunc(retryGrace, a.settleIfTaken)
+			a.grace = time.AfterFunc(a.retryGrace(), a.settleIfTaken)
 		}
 		a.mu.Unlock()
 		return
@@ -239,6 +239,30 @@ func (a *attempt) contextDone() {
 }
 
 const retryGrace = time.Second
+
+func (a *attempt) retryGrace() time.Duration {
+	if a.spec.RetryGrace > 0 {
+		return a.spec.RetryGrace
+	}
+	return retryGrace
+}
+
+func init() { hook.SettleHeldRetries = settleLongHeld }
+
+// settleLongHeld records the attempts held under a spec's own retry grace, which can outlast a flush.
+func settleLongHeld() {
+	retried.mu.Lock()
+	var held []*attempt
+	for _, a := range retried.m {
+		if a.spec.RetryGrace > 0 {
+			held = append(held, a)
+		}
+	}
+	retried.mu.Unlock()
+	for _, a := range held {
+		a.settleIfTaken()
+	}
+}
 
 var errHeldFull = errors.New("rudderstackai: too many failed attempts held for a retry; recorded at once")
 

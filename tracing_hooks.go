@@ -81,6 +81,7 @@ func init() {
 	hook.Tracing.RememberClient = rememberClient
 	hook.Tracing.Wait = waitBackgroundUntil
 	hook.Tracing.FlushClient = func(ctx context.Context, client analytics.Client) bool {
+		safely(hook.SettleHeldRetries)
 		finished := waitBackgroundUntil(ctx) && hook.WaitTracked(ctx)
 		drained, finish := flushClients(ctx, "tracing.flush", []analytics.Client{client})
 		return finishFlush(ctx, "tracing.flush", finished && drained, finish)

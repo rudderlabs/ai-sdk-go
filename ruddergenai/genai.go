@@ -41,6 +41,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	analytics "github.com/rudderlabs/analytics-go/v4"
 	"google.golang.org/genai"
@@ -120,7 +121,8 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		provider = providerOf(req)
 	}
 	model := modelOf(req.URL.Path)
-	spec := &kit.Spec{Details: t.o.details, RetryUnnumbered: true, RetryScope: t,
+	// genai's default retries wait up to 9 s between attempts (1 s doubling, plus up to 1 s jitter).
+	spec := &kit.Spec{Details: t.o.details, RetryUnnumbered: true, RetryScope: t, RetryGrace: 10 * time.Second,
 		Provider:      provider,
 		Integration:   integration,
 		Analytics:     t.o.analytics,

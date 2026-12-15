@@ -93,7 +93,10 @@ type Spec struct {
 	// RetryUnnumbered groups retries of SDKs that reuse a request without attempt headers.
 	RetryUnnumbered bool
 	// RetryScope is a stable, comparable owner when a Spec is built per transport entry.
-	RetryScope  any
+	RetryScope any
+	// RetryGrace replaces the one-second wait for a held attempt's retry, for an SDK that may wait
+	// longer between attempts. A flush records such attempts at once instead of waiting it out.
+	RetryGrace  time.Duration
 	Details     rudderstackai.CallDetails
 	Provider    string
 	Integration string

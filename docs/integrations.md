@@ -209,8 +209,11 @@ HTTP middleware has no hook for the outer SDK method's completion. Retry groupin
 openai-go and anthropic-sdk-go retry inside the client, below the tracking middleware. One SDK method call is one model call, priced once: an attempt the client retries is not recorded, and the final attempt's outcome is. When retries run out, the answer has one failed call. When the context ends while the client waits to retry, the call is recorded as `cancelled` or `timeout`.
 
 With `WithEmitSpans(true)`, Google GenAI retries and connection-error retries also retain one
-invocation span. Failed attempts settle after a bounded one-second retry grace even if their
-context never ends; a retry arriving later can start another span.
+invocation span. Failed attempts settle after a bounded retry grace even if their context never
+ends: 10 seconds for Google GenAI, which covers the gaps of its default retries, and one second
+for other clients. A retry arriving later, such as one under longer Google GenAI retry options,
+can start another span. `Flush`, `Shutdown` and the OpenTelemetry exporter's flush record a
+Google GenAI attempt still waiting for its retry as a failed call at once.
 
 A failed attempt counts as retried when the client sends it again or closes its response unread, which is how both clients behave. With spans disabled, a connection error (no response) outside an interaction is recorded per attempt. A retried failed response that a middleware added before `WithTracking` (outside it) reads is also recorded per attempt.
 

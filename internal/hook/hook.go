@@ -55,6 +55,13 @@ var (
 	Reset func()
 )
 
+// Set by internal/kit.
+var (
+	// SettleHeldRetries records each failed attempt held under a long retry grace as a failed call
+	// now, so a flush does not wait out the grace.
+	SettleHeldRetries = func() {}
+)
+
 var tracked struct {
 	mu   sync.Mutex
 	n    int

@@ -23,7 +23,7 @@ func TestGoogleSDKRetriesOneInvocationSpan(t *testing.T) {
 			if inside {
 				ctx, i = rudderstackai.StartInteraction(ctx, rudderstackai.InteractionOptions{UserID: "u", Classify: rudderstackai.Ptr(false)})
 			}
-			_, err := client.Models.GenerateContent(ctx, model, genai.Text("hello"), &genai.GenerateContentConfig{HTTPOptions: &genai.HTTPOptions{RetryOptions: &genai.HTTPRetryOptions{Attempts: rudderstackai.Ptr(int32(2)), InitialDelay: rudderstackai.Ptr(0.001)}}})
+			_, err := client.Models.GenerateContent(ctx, model, genai.Text("hello"), &genai.GenerateContentConfig{HTTPOptions: &genai.HTTPOptions{RetryOptions: &genai.HTTPRetryOptions{Attempts: rudderstackai.Ptr(int32(2)), InitialDelay: rudderstackai.Ptr(0.001), Jitter: rudderstackai.Ptr(0.0)}}})
 			if err != nil {
 				t.Fatal(err)
 			}
