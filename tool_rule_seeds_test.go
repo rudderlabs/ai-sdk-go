@@ -106,3 +106,34 @@ func TestSeedSkipsMisalignedList(t *testing.T) {
 		}
 	}
 }
+
+type seedKey struct{ s string }
+
+func (k seedKey) MarshalText() ([]byte, error) { return []byte(k.s), nil }
+
+// An MCP result map app code names the keys of is reused from the report like serializer output,
+// so the serializers under it run no more often than on the wire and in the report.
+func TestMCPRuleTextKeyedMapRunsOnce(t *testing.T) {
+	for _, observe := range []bool{false, true} {
+		t.Run(fmt.Sprint(observe), func(t *testing.T) {
+			setupAI(t)
+			value := &seedItem{label: "v"}
+			m := map[seedKey]any{{"k"}: value}
+			s := mcp.NewServer(&mcp.Implementation{Name: "seeds", Version: "1"}, nil)
+			s.AddTool(&mcp.Tool{Name: "lookup", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return &mcp.CallToolResult{Content: []mcp.Content{}, StructuredContent: map[string]any{"m": m}}, nil
+			})
+			r := wrap(t, s, Options{CaptureContent: true, EventRules: EventRules{Tools: map[string]ToolEventRule{"lookup": {Event: "looked_up", Properties: func(map[string]any, any) map[string]any {
+				return map[string]any{"m": m}
+			}}}}})
+			cs := connectMaybeObserved(t, s, observe)
+			if _, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "lookup"}); err != nil {
+				t.Fatal(err)
+			}
+			calls := map[bool]int{true: 1, false: 2}[observe]
+			if p := r.wait(t, "looked_up", 1)[0].Properties; mustJSON(p["m"]) != `{"k":{"label":"v-1"}}` || value.calls != calls {
+				t.Fatalf("properties=%v calls=%d", p, value.calls)
+			}
+		})
+	}
+}

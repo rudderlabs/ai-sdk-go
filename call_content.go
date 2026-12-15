@@ -1423,7 +1423,14 @@ func (w *walk) seed(rv reflect.Value, captured any, depth int) {
 	}
 }
 
-func serializes(t reflect.Type) bool { return t.Implements(marshalerType) || t.Implements(textType) }
+// serializes is whether app code encodes a value of type t: its own serializer, or the keys of a
+// map whose keys encoding/json names with MarshalText.
+func serializes(t reflect.Type) bool {
+	if t.Implements(marshalerType) || t.Implements(textType) {
+		return true
+	}
+	return t.Kind() == reflect.Map && t.Key().Kind() != reflect.String && t.Key().Implements(textType)
+}
 
 // within looks up the serializer values under a container in the report its enclosing container
 // came from, else the last report that copied it: a value two reports serialized keeps the output
