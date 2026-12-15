@@ -2024,11 +2024,6 @@ func (r *recordedCall) applyReportedCost(model string, preferRegisteredPrices bo
 }
 
 func mergeCallTwin(kept, later *recordedCall, preferRegisteredPrices bool) {
-	emittedModelReport := kept
-	if kept.model == "" {
-		emittedModelReport = later
-	}
-	pricingModel := first(emittedModelReport.rawModel, emittedModelReport.model)
 	adapter, span := kept, later
 	if !later.fromSpan {
 		adapter, span = later, kept
@@ -2076,7 +2071,10 @@ func mergeCallTwin(kept, later *recordedCall, preferRegisteredPrices bool) {
 	}
 	kept.callCount = max(kept.callCount, later.callCount)
 	// Known wrapper usage supersedes span usage; otherwise fill unknown usage.
-	if (!later.fromSpan && !later.usageUnknown && later.errorType == "") || (kept.usageUnknown && !later.usageUnknown) {
+	replaceUsage := (!later.fromSpan && !later.usageUnknown && later.errorType == "") || (kept.usageUnknown && !later.usageUnknown)
+	usageModel, fallbackModel := kept.model, first(later.rawModel, later.model)
+	if replaceUsage {
+		usageModel, fallbackModel = later.model, first(kept.rawModel, kept.model)
 		// Keep the deployed ID with the authoritative usage; emitted models remain canonical.
 		kept.rawModel = later.rawModel
 		kept.serviceTier = later.serviceTier
@@ -2089,8 +2087,6 @@ func mergeCallTwin(kept, later *recordedCall, preferRegisteredPrices bool) {
 		kept.costUSD, kept.costExplicit, kept.costSource = later.costUSD, later.costExplicit, later.costSource
 		kept.reportedCostUSD = later.reportedCostUSD
 		kept.credits, kept.usageUnknown, kept.creditsExplicit = later.credits, false, later.creditsExplicit
-	} else {
-		fillString(&kept.serviceTier, later.serviceTier)
 	}
 	if kept.costUSD == nil && kept.usageUnknown && kept.errorType == "" {
 		kept.costUSD, kept.costExplicit, kept.costSource = later.costUSD, later.costExplicit, later.costSource
@@ -2112,7 +2108,11 @@ func mergeCallTwin(kept, later *recordedCall, preferRegisteredPrices bool) {
 		kept.reportedCostUSD = explicitCost
 	}
 	if kept.errorType != "" || (kept.reportedCostUSD != nil && (preferRegisteredPrices || kept.costSource != costReported)) {
+		pricingModel := first(kept.rawModel, usageModel, fallbackModel)
 		kept.applyReportedCost(pricingModel, preferRegisteredPrices)
+	}
+	if !replaceUsage {
+		fillString(&kept.serviceTier, later.serviceTier)
 	}
 	if kept.errorType != "" {
 		kept.credits, kept.creditsExplicit = explicitCredits, explicitCredits != nil

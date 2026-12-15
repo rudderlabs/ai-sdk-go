@@ -280,7 +280,9 @@ func TestPreferRegisteredPricesFromMergedTwins(t *testing.T) {
 		{"zero tokens", "m", "m", "", 0, false,
 			expected{"m", costReported, 0, 0, 0.5, nil}, expected{"m", costReported, 0, 0, 0.5, nil}},
 		{"only dated model registered", datedModel, "m", "", 1_000_000, false,
-			expected{"claude-sonnet-4", costRegistered, 1_000_000, 0, 3, nil}, expected{"m", costReported, 1_000_000, 0, 0.5, nil}},
+			expected{"claude-sonnet-4", costReported, 1_000_000, 0, 0.5, nil}, expected{"m", costReported, 1_000_000, 0, 0.5, nil}},
+		{"retained usage has no model", datedModel, "", "", 1_000_000, false,
+			expected{"claude-sonnet-4", costRegistered, 1_000_000, 0, 3, nil}, expected{"claude-sonnet-4", costRegistered, 1_000_000, 0, 3, nil}},
 		{"both failed", "m", "m", "api_error", 1_000_000, true,
 			expected{"m", costRegistered, 500_000, 1, 1.75, Ptr(0.25)}, expected{"m", costRegistered, 1_000_000, 2, 3.5, Ptr(0.5)}},
 	} {
@@ -328,6 +330,65 @@ func TestPreferRegisteredPricesFromMergedTwins(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestPreferRegisteredPricesFromMergedDeployedModel(t *testing.T) {
+	const family = "claude-opus-5"
+	const deployed = "us.anthropic.claude-opus-5-20261101-v1:0"
+	for _, test := range []struct {
+		name   string
+		prices map[string]ModelPrice
+		cost   float64
+	}{
+		{"both rates", map[string]ModelPrice{deployed: rate(2, 4), family: rate(20, 40)}, 0.00072},
+		{"deployed rate only", map[string]ModelPrice{deployed: rate(2, 4)}, 0.00072},
+		{"family rate only", map[string]ModelPrice{family: rate(20, 40)}, 0.0072},
+	} {
+		for _, order := range []string{"span first", "wrapper first"} {
+			t.Run(test.name+"/"+order, func(t *testing.T) {
+				r := setupAI(t, WithPreferRegisteredPrices(true), WithPrices(test.prices))
+				span := LLMCall{Provider: "aws.bedrock", Model: family, Integration: "tracing", ResponseID: "twin", InputTokens: 10}
+				wrapper := LLMCall{Provider: "aws.bedrock", Model: deployed, Integration: "bedrock", ResponseID: "twin", InputTokens: 300, OutputTokens: 30, CostUSD: Ptr(0.5)}
+				firstReport, twin := span, wrapper
+				if order == "wrapper first" {
+					firstReport, twin = wrapper, span
+				}
+				run(t, InteractionOptions{}, func(_ context.Context, turn *Interaction) {
+					turn.RecordCall(firstReport)
+					turn.RecordCall(twin)
+				})
+				response := r.response(t)
+				assertPreferredCost(t, response, Ptr(test.cost), costRegistered)
+				auditAssertSubset(t, response["usage_breakdown"].([]map[string]any)[0], map[string]any{"model": family, "input_tokens": 300, "output_tokens": 30})
+			})
+		}
+	}
+}
+
+func TestPreferRegisteredPricesFromMergedFailedTwinTier(t *testing.T) {
+	for _, order := range []string{"span first", "wrapper first"} {
+		t.Run(order, func(t *testing.T) {
+			r := setupAI(t, WithPreferRegisteredPrices(true))
+			price := rate(3, 0)
+			price.TierMultipliers = map[string]float64{"fast": 2}
+			price.ServerToolPerCall = map[string]float64{"web_search": 0.25}
+			mustPrice(t, "m", price)
+			firstReport := LLMCall{Provider: "openai", Model: "m", Integration: "tracing", ResponseID: "twin", ErrorType: "api_error", InputTokens: 500_000, CostUSD: Ptr(0.4), ServerToolCalls: map[string]int{"web_search": 1}}
+			twin := LLMCall{Provider: "openai", Model: "m", Integration: "openai", ResponseID: "twin", ErrorType: "api_error", InputTokens: 1_000_000, CostUSD: Ptr(0.5), ServerToolCalls: map[string]int{"web_search": 2}, ServiceTier: "fast"}
+			if order == "wrapper first" {
+				firstReport.Integration, twin.Integration = twin.Integration, firstReport.Integration
+			}
+			run(t, InteractionOptions{}, func(_ context.Context, turn *Interaction) {
+				turn.RecordCall(firstReport)
+				turn.RecordCall(twin)
+			})
+			response := r.response(t)
+			assertPreferredCost(t, response, Ptr(1.75), costRegistered)
+			auditAssertSubset(t, response["usage_breakdown"].([]map[string]any)[0], map[string]any{
+				"input_tokens": 500_000, "server_tool_call_count": 1, "server_tool_cost_usd": 0.25, "service_tier": "fast",
+			})
+		})
 	}
 }
 
