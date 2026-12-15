@@ -497,18 +497,30 @@ type sseBody struct {
 	drained          chan struct{}
 	// canceller is the cancellation goroutine while it drains; Close waits for it.
 	canceller uint64
-	// drainer is the goroutine running queued callbacks after its Read; Close waits for it too.
-	drainer uint64
+	// drainer is the goroutine running queued callbacks after its Read or Close; Close waits for
+	// it too. readerID is the reader's goroutine, looked up once per stream: a reader that moves
+	// to another goroutine costs at most a missed or bounded wait.
+	drainer, readerID uint64
 }
 
 // drainCallbacks claims each notice or observer operation before calling it. Re-entry
 // can add work, but never waits for its own callback or holds a parser mutex.
-func (b *sseBody) drainCallbacks() {
+func (b *sseBody) drainCallbacks() { b.drainAs(0) }
+
+// drainAs drains on goroutine id; 0 is the reader's.
+func (b *sseBody) drainAs(id uint64) {
 	b.mu.Lock()
 	if b.draining {
 		b.mu.Unlock()
 		return
 	}
+	if id == 0 && len(b.callbacks) > 0 {
+		if b.readerID == 0 {
+			b.readerID = hook.Caller()
+		}
+		id = b.readerID
+	}
+	b.drainer = id
 	b.drainLocked(0)
 }
 
@@ -517,9 +529,6 @@ func (b *sseBody) drainCallbacks() {
 func (b *sseBody) drainLocked(canceller uint64) {
 	b.draining = true
 	b.canceller = canceller
-	if canceller == 0 && len(b.callbacks) > 0 {
-		b.drainer = hook.Caller()
-	}
 	b.drained = make(chan struct{})
 	for len(b.callbacks) > 0 {
 		fn := b.callbacks[0]
@@ -702,6 +711,7 @@ func (b *sseBody) end(err error) {
 }
 
 func (b *sseBody) Close() error {
+	me := hook.Caller()
 	b.mu.Lock()
 	if !b.finished {
 		b.finished = true
@@ -721,20 +731,20 @@ func (b *sseBody) Close() error {
 		})
 	}
 	b.mu.Unlock()
-	b.drainCallbacks()
+	b.drainAs(me)
 	err := b.src.Close()
-	// The cancellation goroutine or a reader may be reporting this stream: an app step after
-	// Close (a tracing twin, End) must see the call. Its own re-entry does not wait, and the
-	// bound breaks a report that waits on another goroutine's Close.
+	// The cancellation goroutine or a reader may be reporting this stream: give it time to record
+	// the call before the app's next step (a tracing twin, End). Its own re-entry does not wait,
+	// and the bound breaks a report that waits on another goroutine's Close.
 	b.mu.Lock()
 	canceller, drainer, done := b.canceller, b.drainer, b.drained
 	b.mu.Unlock()
 	wait := time.Duration(0)
 	if canceller != 0 {
-		if canceller != hook.Caller() {
+		if canceller != me {
 			wait = cancelReportWait
 		}
-	} else if drainer != 0 && drainer != hook.Caller() {
+	} else if drainer != 0 && drainer != me {
 		wait = readerReportWait
 	}
 	if wait > 0 {
@@ -753,7 +763,7 @@ var cancelReportWait = 5 * time.Second
 
 // readerReportWait bounds Close's wait for a reader's callbacks. It stays short: a reader
 // callback may wait for a Close it started on another goroutine.
-var readerReportWait = 250 * time.Millisecond
+const readerReportWait = 250 * time.Millisecond
 
 // RecordCall adds observed boundaries and app metadata before recording a call.
 func (c *Call) RecordCall(call rudderstackai.LLMCall) bool {

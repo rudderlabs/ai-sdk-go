@@ -210,8 +210,8 @@ func TestEOFAfterCancelNeedsTerminalEvent(t *testing.T) {
 	}
 }
 
-// No cancellation report pending: Close does not wait, even while the reader is in a callback.
-func TestCloseDoesNotWaitWithoutCancellation(t *testing.T) {
+// No cancellation report pending: Close waits at most readerReportWait for a reader stuck in a callback.
+func TestCloseBoundsReaderWaitWithoutCancellation(t *testing.T) {
 	ctx, _ := cancellable(t)
 	reading, release := make(chan struct{}), make(chan struct{})
 	resp := cancelStream(ctx, t, &reentryHandler{event: func() { close(reading); <-release }}, io.NopCloser(strings.NewReader("data: {}\n\n")))
