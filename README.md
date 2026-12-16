@@ -7,7 +7,7 @@
 AI product events for Go services, sent through your RudderStack Go client using the
 [AI events spec v0.4](spec/ai-events-v0.4.schema.json):
 
-- Chat apps and background agents: each answer produces track events for the prompt, answer (models, tokens, cost, latency, status), feedback and scores, across all its model calls.
+- Chat apps and background agents: each answer produces track events for the prompt (chat only) and the answer (models, tokens, cost, latency, status), across all its model calls. Your app reports feedback with `TrackAction`; scores come from an evaluator or `TrackScore`.
 - MCP servers: each AI client request produces a track event with the client, tool, outcome and customer.
 
 ```
