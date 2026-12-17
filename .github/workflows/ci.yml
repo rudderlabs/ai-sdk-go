@@ -342,3 +342,27 @@ jobs:
         env:
           EXAMPLE: ${{ matrix.example }}
         run: go run "./examples/${EXAMPLE}" --check
+
+  ci-passed:
+    name: CI passed
+    if: always()
+    needs: [lint, test, mcpgo-latest, module, vulncheck, example]
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 5
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Fail if a needed job failed or was cancelled
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for result in $RESULTS; do
+            case "$result" in
+              success|skipped) ;;
+              *) echo "A needed job ended with: $result"; exit 1 ;;
+            esac
+          done
