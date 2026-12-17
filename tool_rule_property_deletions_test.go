@@ -405,3 +405,67 @@ func TestToolRuleDeletionPastTheBudgetLeavesThePropertyOut(t *testing.T) {
 		t.Fatalf("property sent past the budget: %s", mustJSON(props["numbered"]))
 	}
 }
+
+func TestToolRuleDeletionBudgetsSharedCopyEntries(t *testing.T) {
+	smallBudget(t)
+	wide := make(map[string]any, 1_000)
+	for index := range 1_000 {
+		wide[fmt.Sprint(index)] = true
+	}
+	copied, live := make([]any, 1_000), make([]any, 1_000)
+	for index := range copied {
+		copied[index], live[index] = wide, map[string]any{}
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	pass := &deletions{w: &walk{}, done: map[prunedPair]any{}}
+	pass.prune(copied, reflect.ValueOf(live), 0)
+	runtime.ReadMemStats(&after)
+	if allocs := after.TotalAlloc - before.TotalAlloc; !pass.failed || allocs > 1<<20 {
+		t.Errorf("failed = %t, allocated %d bytes; want the pass to stop at the budget", pass.failed, allocs)
+	}
+}
+
+func TestToolRuleDeletionBudgetOmitsOnlyFailedProperty(t *testing.T) {
+	smallBudget(t)
+	setupAI(t)
+	numbered := map[int]any{1: "a", 2: "PRIVATE_CANARY"}
+	report := captureValueFields(map[string]any{"args": numbered})
+	delete(numbered, 2)
+	for index := range 2_000 {
+		numbered[index+10] = index
+	}
+	props, omitted := capturePropertiesWithOmissions(map[string]any{"numbered": numbered, "z": map[string]any{"keep": true}},
+		captureSeed{memo: report.memo, layouts: report.layouts})
+	if !omitted["numbered"] || omitted["z"] || mustJSON(props["z"]) != `{"keep":true}` {
+		t.Errorf("omitted = %v, z = %v; want only numbered omitted", omitted, props["z"])
+	}
+}
+
+func TestToolRulePassesDoNotRescanLiveMap(t *testing.T) {
+	const entries = 2_000
+	live, copied := make(map[int]any, entries), make(map[string]any, entries)
+	for index := range entries {
+		live[index+100], copied[fmt.Sprint(index+100)] = true, true
+	}
+	for name, run := range map[string]func(){
+		"pairing": func() {
+			walk := &walk{memo: map[visit]any{}, pairing: true}
+			walk.seed(reflect.ValueOf(live), copied, 0)
+		},
+		"deletions": func() {
+			pass := &deletions{w: &walk{}, done: map[prunedPair]any{}}
+			pass.prune(copied, reflect.ValueOf(live), 0)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			baseline := testing.AllocsPerRun(3, run)
+			delete(live, 100)
+			withMissingKey := testing.AllocsPerRun(3, run)
+			live[100] = true
+			if extra := withMissingKey - baseline; extra > entries/2 {
+				t.Errorf("%.0f extra allocations for one missing key, want one scan", extra)
+			}
+		})
+	}
+}

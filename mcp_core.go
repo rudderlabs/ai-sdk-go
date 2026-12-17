@@ -1081,9 +1081,9 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 				if original != nil {
 					source = original
 				}
-				w := &walk{memo: seed.memo, layouts: seed.layouts, pairing: original != nil}
+				w := &walk{memo: seed.memo, layouts: seed.layouts, pairing: original != nil, afterPairing: []func(){}}
 				seedMCPResult(w, source, resultContent.whole)
-				seed.added, seed.unplaced = w.added, w.unplaced
+				seed.pairing = w
 			}
 		} else {
 			// Nothing is stored: the base encoding gives the classification inputs and size.
@@ -1330,6 +1330,15 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, seeds ...c
 	}
 	p := map[string]any{}
 	if rule.Properties != nil {
+		for _, seed := range seeds {
+			if w := seed.pairing; w != nil {
+				pending := w.afterPairing
+				w.afterPairing = nil
+				for _, finish := range pending {
+					finish()
+				}
+			}
+		}
 		var out map[string]any
 		if callback("ToolEventRule.Properties", func() error { out = rule.Properties(args, value); return nil }) {
 			// Sorted so aliases of one property resolve the same way every time.

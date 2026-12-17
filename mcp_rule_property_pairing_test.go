@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/rudderlabs/ai-sdk-go/internal/mcpbridge"
 )
 
 // ruleSeedProperties is recordObservedRuleSeed that also fails when an event holds the marker.
@@ -332,6 +334,76 @@ func (w *pairingWrapper) MarshalJSON() ([]byte, error) {
 type pairingValueWrapper struct{ Child map[string]any }
 
 func (pairingValueWrapper) MarshalJSON() ([]byte, error) { return []byte(`{"public":true}`), nil }
+
+func TestObservedMCPRuleRejectingWhenSkipsWithheldSubtrees(t *testing.T) {
+	recorder := setupAI(t)
+	measure := func(private, removed map[string]any) float64 {
+		original := &mcp.CallToolResult{StructuredContent: map[string]any{
+			"wrapped": &pairingWrapper{Child: private}, "removed": removed,
+		}}
+		out := mcpbridge.Outcome{Result: map[string]any{"structuredContent": map[string]any{
+			"wrapped": map[string]any{"public": true},
+		}}}
+		rule := ToolEventRule{Event: "looked_up",
+			When: func(map[string]any, any) bool { return false },
+			Properties: func(map[string]any, any) map[string]any {
+				t.Fatal("Properties ran after a rejecting When")
+				return nil
+			},
+		}
+		return testing.AllocsPerRun(3, func() {
+			rc := &reqCtx{opts: &options{Options: Options{Analytics: recorder}, rules: map[string]ToolEventRule{"lookup": rule}},
+				toolName: "lookup", rawToolName: "lookup", tool: &toolState{registered: true}}
+			rc.toolDoneSeed(out, original, false)
+		})
+	}
+	empty, wide := map[string]any{}, map[string]any{}
+	for index := range 2_000 {
+		wide[fmt.Sprint(index)] = map[string]any{"secret": "PRIVATE_CANARY"}
+	}
+	baseline := measure(empty, empty)
+	for name, allocs := range map[string]float64{"serializer fields": measure(wide, empty), "removed key": measure(empty, wide)} {
+		if extra := allocs - baseline; extra > 100 {
+			t.Errorf("%s: %.0f extra allocations before a rejecting When", name, extra)
+		}
+	}
+}
+
+func TestObservedMCPRuleWithholdsNonJSONStructFields(t *testing.T) {
+	setupAI(t)
+	handler := &struct {
+		Hidden  map[string]any `json:"-"`
+		private map[string]any
+		Public  map[string]any `json:"public"`
+	}{map[string]any{"secret": "PRIVATE_CANARY"}, map[string]any{"secret": "PRIVATE_CANARY"}, map[string]any{"keep": true}}
+	props := ruleSeedProperties(t, handler, nil, func(map[string]any, any) map[string]any {
+		return map[string]any{"hidden": handler.Hidden, "private": handler.private, "public": handler.Public}
+	})
+	for _, name := range []string{"hidden", "private"} {
+		if _, present := props[name]; present {
+			t.Errorf("%s was sent", name)
+		}
+	}
+	if got := mustJSON(props["public"]); got != `{"keep":true}` {
+		t.Errorf("public = %s, want the delivered map", got)
+	}
+}
+
+func TestObservedMCPPairingBudgetsAddedKeys(t *testing.T) {
+	smallBudget(t)
+	setupAI(t)
+	handler := map[string]any{}
+	delivered := make(map[string]any, 2_000)
+	for index := range 2_000 {
+		delivered[fmt.Sprint(index)] = true
+	}
+	props := ruleSeedProperties(t, map[string]any{"value": handler}, map[string]any{"value": delivered}, func(map[string]any, any) map[string]any {
+		return map[string]any{"value": handler, "kept": true}
+	})
+	if _, present := props["value"]; present || props["kept"] != true {
+		t.Fatalf("value present = %t, kept = %v; want only kept", present, props["kept"])
+	}
+}
 
 // What a handler value with an app serializer holds was not delivered: only its output was. The
 // value itself keeps its delivered output, as an unchanged content block does.
