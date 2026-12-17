@@ -1,0 +1,301 @@
+package rudderstackai
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// ruleSeedProperties is recordObservedRuleSeed that also fails when an event holds the marker.
+func ruleSeedProperties(t *testing.T, structured any, delivered any, properties func(args map[string]any, result any) map[string]any) map[string]any {
+	t.Helper()
+	rule := ToolEventRule{Event: "looked_up", Properties: properties}
+	props := recordObservedRuleSeed(t, &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "done"}}, StructuredContent: structured}, rule, delivered)
+	if all := mustJSON(props); strings.Contains(all, "PRIVATE_CANARY") {
+		t.Errorf("the declared event holds PRIVATE_CANARY: %s", all)
+	}
+	return props
+}
+
+type pairingTextKey struct{ name string }
+
+func (k pairingTextKey) MarshalText() ([]byte, error) { return []byte(k.name), nil }
+
+type pairingCounted struct {
+	label string
+	calls int
+}
+
+func (v *pairingCounted) MarshalJSON() ([]byte, error) {
+	v.calls++
+	return json.Marshal(map[string]string{"label": fmt.Sprintf("%s-%d", v.label, v.calls)})
+}
+
+// C8: a map whose keys MarshalText names is reused whole, so the serializers under it run once.
+func TestObservedMCPRuleTextKeyedMapRunsOnce(t *testing.T) {
+	eachSpans(t, func(t *testing.T, spans bool) {
+		setupAI(t, WithEmitSpans(spans))
+		value := &pairingCounted{label: "v"}
+		keyed := map[pairingTextKey]any{{"k"}: value}
+		props := ruleSeedProperties(t, map[string]any{"m": keyed}, nil, func(map[string]any, any) map[string]any {
+			return map[string]any{"m": keyed}
+		})
+		if got := mustJSON(props["m"]); got != `{"k":{"label":"v-1"}}` || value.calls != 1 {
+			t.Errorf("m = %s, calls = %d; want the delivered value from one call", got, value.calls)
+		}
+	})
+}
+
+type pairingZeroProbe struct{ calls *int }
+
+func (p pairingZeroProbe) IsZero() bool {
+	*p.calls++
+	return false
+}
+
+// D6: a rule that sends no properties, or whose When rejects the call, walks nothing of the
+// handler's result: its IsZero runs as often as without a rule.
+func TestObservedMCPRuleWithoutPropertiesWalksNothing(t *testing.T) {
+	setupAI(t)
+	count := func(rule *ToolEventRule, sends bool) int {
+		calls := 0
+		rows := make([]any, 25_000)
+		for n := range rows {
+			rows[n] = map[string]any{"n": n}
+		}
+		structured := &struct {
+			Probe pairingZeroProbe `json:"probe,omitzero"`
+			Rows  []any            `json:"rows"`
+		}{pairingZeroProbe{&calls}, rows}
+		server := mcp.NewServer(&mcp.Implementation{Name: "no-walk", Version: "1"}, nil)
+		server.AddTool(&mcp.Tool{Name: "lookup", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "done"}}, StructuredContent: structured}, nil
+		})
+		opts := Options{CaptureContent: true}
+		if rule != nil {
+			opts.EventRules = EventRules{Tools: map[string]ToolEventRule{"lookup": *rule}}
+		}
+		recorder := wrap(t, server, opts)
+		callTool(t, connectMaybeObserved(t, server, true), "lookup", nil, nil)
+		recorder.wait(t, "mcp_tool_called", 1)
+		if sends {
+			recorder.wait(t, "looked_up", 1)
+		}
+		return calls
+	}
+	baseline := count(nil, false)
+	properties := func(map[string]any, any) map[string]any { return map[string]any{"keep": true} }
+	for name, rule := range map[string]ToolEventRule{
+		"event only":    {Event: "looked_up"},
+		"when rejects":  {Event: "looked_up", When: func(map[string]any, any) bool { return false }, Properties: properties},
+		"no properties": {Event: "looked_up", When: func(map[string]any, any) bool { return true }},
+	} {
+		if got := count(&rule, rule.Properties == nil); got != baseline || got == 0 {
+			t.Errorf("%s: IsZero calls = %d, want the %d of a call without a rule", name, got, baseline)
+		}
+	}
+}
+
+// D7: native bytes and numbers in the handler's result are not walked one by one, so what
+// follows them is still paired within the node budget.
+func TestObservedMCPRuleSkipsScalarLists(t *testing.T) {
+	setupAI(t)
+	user := map[string]any{"name": "Ada"}
+	structured := &struct {
+		Bytes   []byte         `json:"bytes"`
+		Numbers []float64      `json:"numbers"`
+		User    map[string]any `json:"user"`
+	}{make([]byte, 4*maxWalkNodes), make([]float64, 3*maxWalkNodes/2), user} // under the observer's 1 MiB body limit
+	props := ruleSeedProperties(t, structured, nil, func(map[string]any, any) map[string]any {
+		return map[string]any{"user": user}
+	})
+	if got := mustJSON(props["user"]); got != `{"name":"Ada"}` {
+		t.Errorf("user = %s, want the delivered user", got)
+	}
+}
+
+type pairingText string
+
+func (v *pairingText) MarshalJSON() ([]byte, error) { return json.Marshal(string(*v)) }
+
+type pairingEmpty struct{}
+
+func (*pairingEmpty) MarshalJSON() ([]byte, error) { return []byte(`"PRIVATE_CANARY"`), nil }
+
+type pairingList []string
+
+func (pairingList) MarshalJSON() ([]byte, error) { return []byte(`"PRIVATE_CANARY"`), nil }
+
+// E5: a serializer the middleware replaced sends the delivered value, also when its receiver has
+// no size or its list no capacity.
+func TestObservedMCPRuleKeepsDeliveredSerializerValue(t *testing.T) {
+	text := pairingText("PRIVATE_CANARY")
+	for name, value := range map[string]any{"pointer": &text, "zero size": &pairingEmpty{}, "zero capacity": pairingList{}} {
+		t.Run(name, func(t *testing.T) {
+			eachSpans(t, func(t *testing.T, spans bool) {
+				setupAI(t, WithEmitSpans(spans))
+				props := ruleSeedProperties(t, map[string]any{"v": value}, map[string]any{"v": "PUBLIC"}, func(map[string]any, any) map[string]any {
+					return map[string]any{"v": value}
+				})
+				if props["v"] != "PUBLIC" {
+					t.Errorf("v = %v, want PUBLIC", props["v"])
+				}
+			})
+		})
+	}
+}
+
+// M11: a handler map the result holds under two keys stays paired when middleware removes one of
+// them, whichever key the walk meets first.
+func TestObservedMCPRuleSharedHandlerMapStaysPaired(t *testing.T) {
+	setupAI(t)
+	for range 32 {
+		shared := map[string]any{"child": map[string]any{"name": "public", "internal": "PRIVATE_CANARY"}}
+		props := ruleSeedProperties(t, map[string]any{"left": shared, "right": shared},
+			map[string]any{"right": map[string]any{"child": map[string]any{"name": "public"}}},
+			func(map[string]any, any) map[string]any {
+				return map[string]any{"shared": shared, "child": shared["child"]}
+			})
+		if got := mustJSON(props["shared"]); got != `{"child":{"name":"public"}}` {
+			t.Fatalf("shared = %s, want the delivered copy on every run", got)
+		}
+		if got := mustJSON(props["child"]); got != `{"name":"public"}` {
+			t.Fatalf("child = %s, want the delivered copy on every run", got)
+		}
+	}
+}
+
+// M12: an unchanged item whose Go and wire shapes differ keeps its delivered copy.
+func TestObservedMCPRuleKeepsUnchangedWireShapes(t *testing.T) {
+	eachSpans(t, func(t *testing.T, spans bool) {
+		setupAI(t, WithEmitSpans(spans))
+		nested := map[string]any{"keep": true}
+		item := map[string]any{
+			"struct": &struct {
+				Empty  string         `json:"empty,omitempty"`
+				Zero   int            `json:"zero,omitzero"`
+				Quote  int            `json:"quote,string"`
+				Nested map[string]any `json:"nested"`
+			}{Quote: 42, Nested: nested},
+			"float32": float32(0.1),
+			"slice":   []string(nil),
+			"map":     map[string]int(nil),
+		}
+		props := ruleSeedProperties(t, []any{item}, nil, func(map[string]any, any) map[string]any {
+			return map[string]any{"item": item, "nested": nested}
+		})
+		if got, want := mustJSON(props["item"]), `{"float32":0.1,"map":null,"slice":null,"struct":{"nested":{"keep":true},"quote":"42"}}`; got != want {
+			t.Errorf("item = %s, want %s", got, want)
+		}
+		if got := mustJSON(props["nested"]); got != `{"keep":true}` {
+			t.Errorf("nested = %s, want the delivered copy", got)
+		}
+	})
+}
+
+// M16: the rule's own decoded arguments and result are SDK copies, so its edits to them are sent
+// as made.
+func TestObservedMCPRuleEditsToDecodedInputsAreSent(t *testing.T) {
+	setupAI(t)
+	server := mcp.NewServer(&mcp.Implementation{Name: "decoded", Version: "1"}, nil)
+	server.AddTool(&mcp.Tool{Name: "lookup", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "done"}}, StructuredContent: map[string]any{"user": map[string]any{"name": "Ada", "ssn": "123"}}}, nil
+	})
+	rule := ToolEventRule{Event: "looked_up", Properties: func(args map[string]any, result any) map[string]any {
+		args["query"] = "edited"
+		user := result.(map[string]any)["user"].(map[string]any)
+		delete(user, "ssn")
+		user["name"] = "changed"
+		return map[string]any{"sent_args": args, "sent_user": user}
+	}}
+	recorder := wrap(t, server, Options{CaptureContent: true, EventRules: EventRules{Tools: map[string]ToolEventRule{"lookup": rule}}})
+	callTool(t, connectMaybeObserved(t, server, true), "lookup", map[string]any{"query": "original"}, nil)
+	props := recorder.wait(t, "looked_up", 1)[0].Properties
+	if got := mustJSON(props["sent_args"]); got != `{"query":"edited"}` {
+		t.Errorf("sent_args = %s, want the rule's edit", got)
+	}
+	if got := mustJSON(props["sent_user"]); got != `{"name":"changed"}` {
+		t.Errorf("sent_user = %s, want the rule's edits", got)
+	}
+}
+
+// M17: past the pairing node budget, a returned object the SDK cannot place is left out; one it
+// paired, and a plain value, are still sent.
+func TestObservedMCPRulePastThePairingBudget(t *testing.T) {
+	smallBudget(t)
+	setupAI(t)
+	items := make([]any, 2*maxWalkNodes)
+	for n := range items {
+		items[n] = map[string]any{"n": n}
+	}
+	early, late := items[0], map[string]any{"secret": "PRIVATE_CANARY"}
+	delivered := append(append([]any{}, items...), map[string]any{"public": "ok"})
+	props := ruleSeedProperties(t, append(items, late), delivered, func(map[string]any, any) map[string]any {
+		return map[string]any{"early": early, "late": late, "built": map[string]any{"new": true}, "count": 3}
+	})
+	if got := mustJSON(props["early"]); got != `{"n":0}` {
+		t.Errorf("early = %s, want its delivered copy", got)
+	}
+	if props["count"] == nil {
+		t.Error("the plain property was left out")
+	}
+	for _, name := range []string{"late", "built"} {
+		if value, present := props[name]; present {
+			t.Errorf("%s = %s, want it left out", name, mustJSON(value))
+		}
+	}
+}
+
+// M18: without an observed write there is no delivered copy: the handler's value is sent, minus
+// the keys the rule deleted.
+func TestUnobservedMCPRuleSendsHandlerValueMinusDeletions(t *testing.T) {
+	setupAI(t)
+	user := map[string]any{"name": "Ada", "ssn": "123", "plan": "free"}
+	server := mcp.NewServer(&mcp.Implementation{Name: "unobserved", Version: "1"}, nil)
+	server.AddTool(&mcp.Tool{Name: "lookup", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "done"}}, StructuredContent: map[string]any{"user": user}}, nil
+	})
+	rule := ToolEventRule{Event: "looked_up", Properties: func(map[string]any, any) map[string]any {
+		delete(user, "ssn")
+		user["plan"] = "changed"
+		return map[string]any{"person": user}
+	}}
+	recorder := wrap(t, server, Options{CaptureContent: true, EventRules: EventRules{Tools: map[string]ToolEventRule{"lookup": rule}}})
+	callTool(t, connectMaybeObserved(t, server, false), "lookup", nil, nil)
+	if got, want := mustJSON(recorder.wait(t, "looked_up", 1)[0].Properties["person"]), `{"name":"Ada","plan":"free"}`; got != want {
+		t.Errorf("person = %s, want %s", got, want)
+	}
+}
+
+// A handler container under a key or item with nothing delivered behind it is left out, also when
+// it is reached through a struct or a pointer.
+func TestObservedMCPRuleWithholdsUndeliveredContainers(t *testing.T) {
+	eachSpans(t, func(t *testing.T, spans bool) {
+		setupAI(t, WithEmitSpans(spans))
+		contact := map[string]any{"email": "PRIVATE_CANARY"}
+		tags := []any{map[string]any{"tag": "PRIVATE_CANARY"}}
+		note := "PRIVATE_CANARY"
+		structured := &struct {
+			ID      string         `json:"id"`
+			Profile map[string]any `json:"profile"`
+			Tags    []any          `json:"tags"`
+			Note    *string        `json:"note"`
+		}{"a", map[string]any{"contact": contact, "none": []any{}}, tags, &note}
+		props := ruleSeedProperties(t, structured, map[string]any{"id": "a", "tags": []any{}}, func(map[string]any, any) map[string]any {
+			return map[string]any{"contact": contact, "tag": tags[0], "note": &note, "wrapped": map[string]any{"contact": contact}, "id": structured.ID, "empty": []any{}}
+		})
+		// An undelivered empty list withholds nothing: every empty list has its address.
+		if props["id"] != "a" || mustJSON(props["empty"]) != "[]" {
+			t.Errorf("id = %v, empty = %s; want the plain value and the rule's own empty list sent", props["id"], mustJSON(props["empty"]))
+		}
+		for _, name := range []string{"contact", "tag", "note", "wrapped"} {
+			if value, present := props[name]; present {
+				t.Errorf("%s = %s, want it left out", name, mustJSON(value))
+			}
+		}
+	})
+}
