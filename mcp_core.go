@@ -2057,8 +2057,7 @@ func mcpWireErrorType(code int) string {
 // must not hide the identities of app values inside structuredContent from this report.
 func seedMCPResult(w *walk, original, captured any) {
 	rv := reflect.ValueOf(original)
-	// Last, so what its fields pair is not first walked as what the envelope's serializer holds.
-	defer w.seed(rv, captured, 0)
+	w.seed(rv, captured, 0)
 	for rv.IsValid() && (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface) {
 		if rv.IsNil() {
 			return

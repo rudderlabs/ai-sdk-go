@@ -20,9 +20,9 @@ func TestPairedToolRuleArgumentListSeeds(t *testing.T) {
 			private := map[string]any{"label": "PRIVATE"}
 			args := map[string]any{"items": []any{ruleSeedBuffer(), private, public, private}}
 			report := captureResolved(args, func(any) {})
-			props, omitted := capturePropertiesWithOmissions(map[string]any{"selected": public}, captureSeed{
-				original: args, captured: report.whole, layouts: report.layouts,
-			})
+			w := &walk{memo: map[visit]any{}, layouts: report.layouts}
+			w.seed(reflect.ValueOf(args), report.whole, 0)
+			props, omitted := capturePropertiesWithOmissions(map[string]any{"selected": public}, captureSeed{memo: w.memo, layouts: report.layouts})
 			if !omitted["selected"] {
 				t.Errorf("selected property was not marked for omission: %v", props)
 			}

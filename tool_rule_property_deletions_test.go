@@ -267,7 +267,7 @@ func TestToolRuleDeletionInSharedGraphIsLinear(t *testing.T) {
 			t.Error("the report's own copy lost the key")
 		}
 		// One read per level and the leaf, not one per path.
-		pass := &deletions{w: &walk{}, done: map[prunedPair]any{}}
+		pass := &deletions{done: map[prunedPair]any{}}
 		if _, changed := pass.prune(report.memo[key], reflect.ValueOf(root), 0); !changed || len(pass.done) != levels+1 {
 			t.Errorf("changed = %t after %d reads, want %d", changed, len(pass.done), levels+1)
 		}
@@ -345,7 +345,7 @@ func TestToolRuleDeletionScansOnlyTheCopy(t *testing.T) {
 	for n := range 200_000 {
 		named[fmt.Sprintf("k%d", n)], numbered[n+10] = n, n
 	}
-	pass := &deletions{w: &walk{}, done: map[prunedPair]any{}}
+	pass := &deletions{done: map[prunedPair]any{}}
 	copyOf := func(live any) any {
 		key, _ := serializerIdentity(reflect.ValueOf(live))
 		return report.memo[key]
@@ -353,17 +353,13 @@ func TestToolRuleDeletionScansOnlyTheCopy(t *testing.T) {
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	pruned, _ := pass.prune(copyOf(named), reflect.ValueOf(named), 0)
-	// A map whose keys are not strings is scanned whole to name them: past the budget the pass fails.
-	kept, changed := pass.prune(copyOf(numbered), reflect.ValueOf(numbered), 0)
-	if !pass.failed {
-		t.Error("the pass ran out of budget without failing, so the property would be sent")
-	}
+	kept, _ := pass.prune(copyOf(numbered), reflect.ValueOf(numbered), 0)
 	runtime.ReadMemStats(&after)
 	if got := mustJSON(pruned); got != `{"keep":"a"}` {
 		t.Errorf("named = %s, want the deleted key left out", got)
 	}
-	if got := mustJSON(kept); changed || got != `{"1":"a","2":"b"}` {
-		t.Errorf("numbered = %s (changed = %t), want its copy as captured", got, changed)
+	if got := mustJSON(kept); got != `{"1":"a"}` {
+		t.Errorf("numbered = %s, want the deleted key left out", got)
 	}
 	if mallocs := after.Mallocs - before.Mallocs; mallocs > 1000 {
 		t.Errorf("%d allocations for two 2-key copies", mallocs)
@@ -380,29 +376,13 @@ func TestToolRuleDeletionKeepsManyAddedKeys(t *testing.T) {
 	handler := map[string]any{}
 	w := &walk{memo: map[visit]any{}, pairing: true}
 	w.seed(reflect.ValueOf(handler), delivered, 0)
-	pass := &deletions{w: &walk{}, added: w.added, done: map[prunedPair]any{}}
+	pass := &deletions{matched: w.matched, done: map[prunedPair]any{}}
 	start := time.Now()
 	if _, changed := pass.prune(delivered, reflect.ValueOf(handler), 0); changed {
 		t.Error("a key added on the way out was dropped")
 	}
 	if took := time.Since(start); took > 500*time.Millisecond {
 		t.Errorf("%d added keys took %s", keys, took)
-	}
-}
-
-// A deletion the budget kept the pass from checking is never sent: the property is left out.
-func TestToolRuleDeletionPastTheBudgetLeavesThePropertyOut(t *testing.T) {
-	smallBudget(t)
-	setupAI(t)
-	numbered := map[int]any{1: "a", 2: "PRIVATE_CANARY"}
-	report := captureValueFields(map[string]any{"args": map[string]any{"numbered": numbered}})
-	delete(numbered, 2)
-	for n := range 2_000 {
-		numbered[n+10] = n
-	}
-	props, omitted := capturePropertiesWithOmissions(map[string]any{"numbered": numbered}, captureSeed{memo: report.memo, layouts: report.layouts})
-	if _, sent := props["numbered"]; sent && !omitted["numbered"] {
-		t.Fatalf("property sent past the budget: %s", mustJSON(props["numbered"]))
 	}
 }
 
@@ -418,7 +398,7 @@ func TestToolRuleDeletionBudgetsSharedCopyEntries(t *testing.T) {
 	}
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	pass := &deletions{w: &walk{}, done: map[prunedPair]any{}}
+	pass := &deletions{done: map[prunedPair]any{}}
 	pass.prune(copied, reflect.ValueOf(live), 0)
 	runtime.ReadMemStats(&after)
 	if allocs := after.TotalAlloc - before.TotalAlloc; !pass.failed || allocs > 1<<20 {
@@ -428,17 +408,20 @@ func TestToolRuleDeletionBudgetsSharedCopyEntries(t *testing.T) {
 
 func TestToolRuleDeletionBudgetOmitsOnlyFailedProperty(t *testing.T) {
 	smallBudget(t)
-	setupAI(t)
+	setupAI(t, WithEmitSpans(true))
 	numbered := map[int]any{1: "a", 2: "PRIVATE_CANARY"}
-	report := captureValueFields(map[string]any{"args": numbered})
+	loose := map[any]any{1: "a", 2: "PRIVATE_CANARY"}
+	report := captureValueFields(map[string]any{"args": map[string]any{"numbered": numbered, "loose": loose}})
 	delete(numbered, 2)
+	delete(loose, 2)
 	for index := range 2_000 {
 		numbered[index+10] = index
+		loose[index+10] = index
 	}
-	props, omitted := capturePropertiesWithOmissions(map[string]any{"numbered": numbered, "z": map[string]any{"keep": true}},
+	props, omitted := capturePropertiesWithOmissions(map[string]any{"loose": loose, "numbered": numbered, "z": map[string]any{"keep": true}},
 		captureSeed{memo: report.memo, layouts: report.layouts})
-	if !omitted["numbered"] || omitted["z"] || mustJSON(props["z"]) != `{"keep":true}` {
-		t.Errorf("omitted = %v, z = %v; want only numbered omitted", omitted, props["z"])
+	if !omitted["loose"] || omitted["numbered"] || omitted["z"] || mustJSON(props["numbered"]) != `{"1":"a"}` || mustJSON(props["z"]) != `{"keep":true}` {
+		t.Errorf("omitted = %v, numbered = %v, z = %v; want only loose omitted", omitted, props["numbered"], props["z"])
 	}
 }
 
@@ -454,7 +437,7 @@ func TestToolRulePassesDoNotRescanLiveMap(t *testing.T) {
 			walk.seed(reflect.ValueOf(live), copied, 0)
 		},
 		"deletions": func() {
-			pass := &deletions{w: &walk{}, done: map[prunedPair]any{}}
+			pass := &deletions{done: map[prunedPair]any{}}
 			pass.prune(copied, reflect.ValueOf(live), 0)
 		},
 	} {

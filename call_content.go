@@ -273,8 +273,8 @@ type walk struct {
 	pairing bool
 	// The pairing stopped early (budget, depth), so an object no seed places is left out.
 	unplaced bool
-	// The delivered keys a paired handler map did not hold, which no rule deletion removes.
-	added map[visit]map[string]bool
+	// The delivered keys a paired handler map held. Other delivered keys are middleware-added.
+	matched map[visit]map[string]bool
 	// Work that only runs for an accepted MCP rule. Nil means there is no deferral.
 	afterPairing []func()
 
@@ -566,16 +566,15 @@ func customTarget(rv reflect.Value) (reflect.Value, bool) {
 // captureReport holds detached content and the size measured before byte stripping; its memo keys
 // hold the app objects they were captured from.
 type captureSeed struct {
-	original, captured any
-	memo               map[visit]any
-	layouts            map[unsafe.Pointer]*layout // the layouts of the copies in memo
-	pairing            *walk
+	memo    map[visit]any
+	layouts map[unsafe.Pointer]*layout // the layouts of the copies in memo
+	pairing *walk
 }
 
 type omitRuleSeed struct{ value any }
 
 // undelivered stands in for the delivered value of a handler value that has none. A seed that
-// omits it is a withheld mark: it sends nothing, and a real pair replaces it.
+// omits it is a withheld mark: it sends nothing.
 type undelivered struct{}
 
 // seedValue wraps only values that enter the memo, so scalars in a seeded list allocate nothing.
@@ -662,7 +661,6 @@ func newCaptureWalk(seeds []captureSeed, budget, fields bool) *walk {
 			}
 			w.layouts[p] = lay
 		}
-		w.seed(reflect.ValueOf(seed.original), seed.captured, 0)
 		w.unplaced = w.unplaced || (seed.pairing != nil && seed.pairing.unplaced)
 		if len(seed.memo) > 0 {
 			w.usedSerializer = true
@@ -708,6 +706,7 @@ func capturePropertiesWithOmissions(p map[string]any, seeds ...captureSeed) (map
 		}
 	}
 	var c *walk
+	var d *deletions
 	var omitted map[string]bool
 	if typed != nil {
 		defer enterCapture()()
@@ -721,22 +720,10 @@ func capturePropertiesWithOmissions(p map[string]any, seeds ...captureSeed) (map
 		if len(seeds) > 0 && w.memoHits > 0 {
 			// A reused report copy loses the keys the rule deleted from the value it returned.
 			// An omitted property is not sent: it keeps the size it counts with.
-			d := &deletions{w: w, done: map[prunedPair]any{}}
+			d = &deletions{done: map[prunedPair]any{}}
 			for _, seed := range seeds {
-				if seed.pairing != nil && seed.pairing.added != nil {
-					d.added = seed.pairing.added
-				}
-			}
-			for _, k := range slices.Sorted(maps.Keys(resolved)) {
-				if !omitted[k] {
-					d.failed = false
-					value, _ := d.prune(resolved[k], reflect.ValueOf(typed[k]), 0)
-					if d.failed {
-						omitted[k] = true
-						clear(d.done)
-					} else {
-						resolved[k] = value
-					}
+				if seed.pairing != nil {
+					d.matched = seed.pairing.matched
 				}
 			}
 		}
@@ -757,6 +744,16 @@ func capturePropertiesWithOmissions(p map[string]any, seeds ...captureSeed) (map
 			continue
 		}
 		if v, keep := c.strip(value); keep {
+			if d != nil && !omitted[k] {
+				d.failed = false
+				pruned, _ := d.prune(v, reflect.ValueOf(typed[k]), 0)
+				if d.failed {
+					omitted[k] = true
+					clear(d.done)
+				} else {
+					v = pruned
+				}
+			}
 			out[k] = v
 		}
 	}
@@ -1404,112 +1401,161 @@ func captureSize(v any) int {
 // Seeds pair base-retained rule inputs with their report snapshots. They are inspected only
 // during this pass, and are never added to retained capture state.
 func (w *walk) seed(rv reflect.Value, captured any, depth int) {
-	w.seedPair(rv, captured, depth, false)
+	if _, absent := captured.(undelivered); absent {
+		w.afterWhen(func() { w.seedPair(rv, captured, depth, false) })
+	} else {
+		w.seedPair(rv, captured, depth, false)
+	}
 }
 
-// Each rule property is captured exactly as on main or left out if it reads a mispaired seed.
-// With pairing on, it is also left out if it reads a value nothing was delivered for.
-func (w *walk) seedPair(rv reflect.Value, captured any, depth int, omit bool) {
+// seedPair visits each identity once and reports a withheld shape through pointer wrappers.
+func (w *walk) seedPair(rv reflect.Value, captured any, depth int, omit bool) bool {
 	if !rv.IsValid() {
-		return
+		return false
 	}
-	if w.pairing {
-		if depth >= maxWalkDepth || w.spent() {
-			w.unplaced = true
-			return
-		}
-		w.nodes++
+	if depth >= maxWalkDepth || w.spent() {
+		w.unplaced = w.pairing
+		return w.pairing
 	}
-	if depth >= maxWalkDepth {
-		return
-	}
-	if _, none := captured.(undelivered); none && w.afterPairing != nil {
-		w.afterPairing = append(w.afterPairing, func() { w.seedPair(rv, captured, depth, omit) })
-		return
-	}
-	if target, custom := customTarget(rv); custom {
+	w.nodes++
+	_, withheld := captured.(undelivered)
+	target, custom := customTarget(rv)
+	var key visit
+	var stable bool
+	switch {
+	case custom:
 		w.usedSerializer = true
-		if key, stable := serializerMemoIdentity(rv, target); stable && !w.claim(key, captured, omit) {
-			return
+		key, stable = serializerMemoIdentity(rv, target)
+	case rv.Kind() == reflect.Interface && !rv.IsNil():
+		return w.seedPair(rv.Elem(), captured, depth+1, omit)
+	default:
+		key, stable = serializerIdentity(rv)
+	}
+	if stable {
+		if prior, seen := w.memo[key]; seen {
+			mark, _ := prior.(omitRuleSeed)
+			_, none := mark.value.(undelivered)
+			return none
 		}
+	}
+	if !custom && w.pairing && !sameShape(rv, captured) {
+		withheld = true
+	}
+	if stable {
+		if withheld && rv.Kind() == reflect.Slice && rv.Len() == 0 && !custom {
+			return true // empty lists can share one address
+		}
+		if withheld {
+			w.memo[key] = omitRuleSeed{undelivered{}}
+		} else {
+			w.memo[key] = seedValue(captured, omit)
+		}
+	}
+	if custom {
 		if w.pairing {
-			w.withholdUnder(rv, depth) // only its output was delivered, not what it holds
+			w.afterWhen(func() {
+				if target.Kind() == reflect.Interface {
+					target = target.Elem()
+				}
+				if target.Kind() == reflect.Pointer {
+					target = target.Elem()
+				}
+				w.seedChildren(target, undelivered{}, depth+1, false, visit{})
+			})
 		}
+		return withheld
+	}
+	if rv.Kind() == reflect.Pointer && !rv.IsNil() {
+		if w.seedPair(rv.Elem(), captured, depth+1, omit) {
+			w.memo[key] = omitRuleSeed{undelivered{}}
+			return true
+		}
+		return false
+	}
+	if withheld {
+		w.afterWhen(func() { w.seedChildren(rv, undelivered{}, depth, omit, key) })
+		return true
+	}
+	w.seedChildren(rv, captured, depth, omit, key)
+	return false
+}
+
+func (w *walk) afterWhen(finish func()) {
+	if w.afterPairing != nil {
+		w.afterPairing = append(w.afterPairing, finish)
+	} else {
+		finish()
+	}
+}
+
+func (w *walk) seedChildren(rv reflect.Value, captured any, depth int, omit bool, key visit) {
+	if !rv.IsValid() || depth >= maxWalkDepth || w.spent() {
 		return
 	}
-	if rv.Kind() == reflect.Interface {
-		if !rv.IsNil() {
-			w.seedPair(rv.Elem(), captured, depth+1, omit)
-		}
-		return
-	}
-	if w.pairing && !sameShape(rv, captured) {
-		captured = undelivered{} // delivered as a scalar or the other container: nothing to pair
-		if w.afterPairing != nil {
-			w.afterPairing = append(w.afterPairing, func() { w.seedPair(rv, captured, depth, omit) })
-			return
-		}
-	}
-	key, stable := serializerIdentity(rv)
-	if _, none := captured.(undelivered); none && rv.Kind() == reflect.Slice && rv.Len() == 0 {
-		return // empty lists share one address: a mark would withhold every empty list
-	}
-	if stable && !w.claim(key, captured, omit) {
-		return
-	}
-	// With pairing on, what has no delivered counterpart is withheld with all it holds.
+	_, withheld := captured.(undelivered)
 	absent := func(child reflect.Value) {
 		if w.pairing {
-			w.seedPair(child, undelivered{}, depth+1, omit)
+			w.nodes++
+			w.afterWhen(func() { w.seedPair(child, undelivered{}, depth+1, omit) })
 		}
 	}
 	switch rv.Kind() {
-	case reflect.Pointer:
-		if !rv.IsNil() {
-			w.seedPair(rv.Elem(), captured, depth+1, omit)
-		}
 	case reflect.Map:
 		m, isMap := captured.(map[string]any)
-		if !isMap && !w.pairing {
+		if !isMap && !withheld {
 			return
 		}
 		var matched map[string]bool
-		if stable && len(m) != 0 && rv.Len() != 0 {
-			matched = make(map[string]bool)
-		}
-		for it := rv.MapRange(); it.Next(); {
-			if w.spent() {
-				if stable && len(matched) < len(m) {
-					w.memo[key] = seedValue(captured, true)
-				}
-				return
+		if len(m) != 0 {
+			if w.pairing {
+				matched = make(map[string]bool)
 			}
-			// Only keys named without app code; a missing entry is never seeded as null.
-			if name, ok := jsonKeyName(it.Key()); ok {
-				if child, present := m[name]; present {
+			for it := rv.MapRange(); it.Next(); {
+				if w.spent() {
+					w.memo[key] = seedValue(captured, true)
+					return
+				}
+				name, named := jsonKeyName(it.Key())
+				if child, present := m[name]; named && present {
 					if matched != nil {
 						matched[name] = true
 					}
 					w.seedPair(it.Value(), child, depth+1, omit)
-					continue
+				} else if w.pairing {
+					w.nodes++
 				}
 			}
-			absent(it.Value())
 		}
-		if stable && len(matched) < len(m) {
-			// The captured keys this map does not hold: no deletion of the rule's removes them.
-			if w.afterPairing != nil {
-				w.afterPairing = append(w.afterPairing, func() { w.recordAdded(key, m, matched) })
-			} else {
-				w.recordAdded(key, m, matched)
+		if w.pairing && !withheld && key.ptr != nil && len(matched) < len(m) {
+			if len(m) > maxWalkNodes-w.nodes {
+				w.unplaced = true
+				w.memo[key] = seedValue(captured, true)
 			}
+			if w.matched == nil {
+				w.matched = map[visit]map[string]bool{}
+			}
+			w.matched[key] = matched
+		}
+		if w.pairing && len(matched) < rv.Len() {
+			w.afterWhen(func() {
+				for it := rv.MapRange(); it.Next() && !w.spent(); {
+					if name, named := jsonKeyName(it.Key()); !named || !matched[name] {
+						w.seedPair(it.Value(), undelivered{}, depth+1, omit)
+					} else {
+						w.nodes++
+					}
+				}
+			})
 		}
 	case reflect.Struct:
+		if withheld {
+			for index := 0; index < rv.NumField() && !w.spent(); index++ {
+				w.seedPair(rv.Field(index), captured, depth+1, omit)
+			}
+			return
+		}
 		m, isMap := captured.(map[string]any)
 		if !isMap {
-			if w.pairing {
-				w.withholdUnder(rv, depth)
-			}
 			return
 		}
 		for _, f := range cachedJSONFields(rv.Type()) {
@@ -1524,7 +1570,7 @@ func (w *walk) seedPair(rv reflect.Value, captured any, depth int, omit bool) {
 			}
 		}
 		if w.pairing {
-			w.withholdNonJSONFields(rv, depth)
+			w.afterWhen(func() { w.withholdNonJSONFields(rv, depth) })
 		}
 	case reflect.Slice, reflect.Array:
 		if w.pairing && plainItems(rv.Type().Elem()) {
@@ -1538,41 +1584,27 @@ func (w *walk) seedPair(rv reflect.Value, captured any, depth int, omit bool) {
 		}
 		// A delivered list of another length pairs nothing by position.
 		shifted := w.pairing && rv.Len() != len(list)+skipped
-		for index := range rv.Len() {
+		start := 0
+		if shifted {
+			start = min(paired, firstSkipped)
+		}
+		for index := start; index < paired; index++ {
 			if w.spent() {
 				return
 			}
-			switch {
-			case index < paired && (index >= firstSkipped || !shifted):
-				w.seedPair(rv.Index(index), list[index], depth+1, omit || index >= firstSkipped)
-			case w.pairing:
-				absent(rv.Index(index))
-			default:
-				return
-			}
+			w.seedPair(rv.Index(index), list[index], depth+1, omit || index >= firstSkipped)
+		}
+		if w.pairing && (start > 0 || paired < rv.Len()) {
+			w.afterWhen(func() {
+				for index := 0; index < start && !w.spent(); index++ {
+					w.seedPair(rv.Index(index), undelivered{}, depth+1, omit)
+				}
+				for index := paired; index < rv.Len() && !w.spent(); index++ {
+					w.seedPair(rv.Index(index), undelivered{}, depth+1, omit)
+				}
+			})
 		}
 	}
-}
-
-func (w *walk) recordAdded(key visit, captured map[string]any, matched map[string]bool) {
-	if w.pairing {
-		if len(captured) > maxWalkNodes-w.nodes {
-			w.unplaced = true
-			w.memo[key] = seedValue(captured, true)
-			return
-		}
-		w.nodes += len(captured)
-	}
-	added := make(map[string]bool, len(captured)-len(matched))
-	for name := range captured {
-		if !matched[name] {
-			added[name] = true
-		}
-	}
-	if w.added == nil {
-		w.added = map[visit]map[string]bool{}
-	}
-	w.added[key] = added
 }
 
 // spent is whether the pairing has used its node budget: what is left stays unplaced.
@@ -1587,18 +1619,6 @@ func (w *walk) spent() bool {
 // sameShape is whether captured can be what was delivered for a handler value: an object for a
 // map or struct, a list for a list. A value app code encodes pairs with any shape.
 func sameShape(rv reflect.Value, captured any) bool {
-	for range maxWalkDepth {
-		if rv.Kind() != reflect.Pointer && rv.Kind() != reflect.Interface {
-			break
-		}
-		if rv.IsNil() {
-			return true
-		}
-		rv = rv.Elem()
-		if _, custom := customTarget(rv); custom {
-			return true
-		}
-	}
 	switch rv.Kind() {
 	case reflect.Map, reflect.Struct:
 		_, object := captured.(map[string]any)
@@ -1610,58 +1630,7 @@ func sameShape(rv reflect.Value, captured any) bool {
 	return true
 }
 
-// withholdUnder marks what a value with an app serializer holds as having nothing delivered.
-// Its fields, unexported ones too, are read by reflection alone, so no app code runs.
-func (w *walk) withholdUnder(rv reflect.Value, depth int) {
-	if w.afterPairing != nil {
-		w.afterPairing = append(w.afterPairing, func() { w.withholdUnder(rv, depth) })
-		return
-	}
-	for range maxWalkDepth {
-		if rv.Kind() != reflect.Pointer && rv.Kind() != reflect.Interface {
-			break
-		}
-		if rv.IsNil() {
-			return
-		}
-		rv = rv.Elem()
-	}
-	switch rv.Kind() {
-	case reflect.Struct:
-		if rv.Type() == reflect.TypeFor[time.Time]() {
-			return // holds no app value
-		}
-		for index := range rv.NumField() {
-			if w.spent() {
-				return
-			}
-			w.seedPair(rv.Field(index), undelivered{}, depth+1, false)
-		}
-	case reflect.Map:
-		for it := rv.MapRange(); it.Next(); {
-			if w.spent() {
-				return
-			}
-			w.seedPair(it.Value(), undelivered{}, depth+1, false)
-		}
-	case reflect.Slice, reflect.Array:
-		if plainItems(rv.Type().Elem()) {
-			return
-		}
-		for index := range rv.Len() {
-			if w.spent() {
-				return
-			}
-			w.seedPair(rv.Index(index), undelivered{}, depth+1, false)
-		}
-	}
-}
-
 func (w *walk) withholdNonJSONFields(rv reflect.Value, depth int) {
-	if w.afterPairing != nil {
-		w.afterPairing = append(w.afterPairing, func() { w.withholdNonJSONFields(rv, depth) })
-		return
-	}
 	if depth >= maxWalkDepth {
 		w.unplaced = true
 		return
@@ -1692,20 +1661,6 @@ func (w *walk) withholdNonJSONFields(rv reflect.Value, depth int) {
 	}
 }
 
-// claim records the captured value a seeded one reuses; false when the walk stops here. The
-// first seed wins, except that a withheld mark gives way to a pair.
-func (w *walk) claim(key visit, captured any, omit bool) bool {
-	_, none := captured.(undelivered)
-	if prior, seen := w.memo[key]; seen {
-		mark, _ := prior.(omitRuleSeed)
-		if _, withheld := mark.value.(undelivered); none || !withheld {
-			return false
-		}
-	}
-	w.memo[key] = seedValue(captured, omit || none)
-	return true
-}
-
 // plainItems is whether a list's items are scalars no app code encodes.
 func plainItems(t reflect.Type) bool {
 	switch t.Kind() {
@@ -1722,8 +1677,7 @@ func plainItems(t reflect.Type) bool {
 // it returned. Only map keys and struct fields are read, so no app code runs. Copies are shared
 // with the report: a changed one is cloned, and each copy is read once per live container.
 type deletions struct {
-	w       *walk // holds the layouts, which a clone keeps
-	added   map[visit]map[string]bool
+	matched map[visit]map[string]bool
 	done    map[prunedPair]any
 	scanned int  // entries visited or copied across the pass
 	failed  bool // the budget ran out before every deletion was seen
@@ -1789,92 +1743,60 @@ func (d *deletions) prune(captured any, live reflect.Value, depth int) (out any,
 			}
 		}()
 	}
-	keep := func(clone any) {
-		if lay := d.w.layouts[at]; lay != nil {
-			d.w.setLayout(clone, lay) // the clone counts what its copy left out
-		}
-	}
 	switch c := captured.(type) {
 	case map[string]any:
 		pruned := c
-		set := func(name string, value any, present bool) {
+		set := func(name string, value any) {
 			if !changed {
 				if !d.scan(len(c)) {
 					return
 				}
 				pruned, changed = maps.Clone(c), true
-				keep(pruned)
 			}
-			if present {
-				pruned[name] = value
-			} else {
+			if value == nil {
 				delete(pruned, name)
+			} else {
+				pruned[name] = value
 			}
 		}
 		switch live.Kind() {
 		case reflect.Map:
-			keys := live.Type().Key()
-			if keys.Kind() == reflect.String {
-				if !d.scan(len(c)) {
-					return captured, false
-				}
-				// One lookup per copied key: the live map may have grown without bound.
-				holds := func(name string) reflect.Value {
-					return live.MapIndex(reflect.ValueOf(name).Convert(keys))
-				}
-				for name, child := range c {
-					if d.failed {
-						return captured, false
-					}
-					if held := holds(name); held.IsValid() {
-						if value, cut := d.prune(child, held, depth+1); cut {
-							set(name, value, true)
-						}
-						continue
-					}
-					// A data: URI part's copy names the media type itself.
-					inlined := name == "mime_type" && c["type"] == "blob" && holds("uri").IsValid()
-					if !inlined && !d.added[key][name] {
-						set(name, nil, false)
-					}
-				}
-				break
-			}
-			if keys.Implements(textType) {
+			keys := reflect.New(live.Type().Key()).Elem()
+			if keys.Kind() != reflect.String && keys.Type().Implements(textType) {
 				return captured, false // app code names its keys
-			}
-			// Other keys are named by reading every entry, within the node budget.
-			if !d.scan(live.Len()) {
-				return captured, false
-			}
-			matched := make(map[string]bool)
-			holdsURI := false
-			for it := live.MapRange(); it.Next(); {
-				if d.failed {
-					return captured, false
-				}
-				name, named := heldName(it.Key())
-				holdsURI = holdsURI || (named && name == "uri")
-				if child, present := c[name]; named && present {
-					matched[name] = true
-					if value, cut := d.prune(child, it.Value(), depth+1); cut {
-						set(name, value, true)
-					}
-				}
-			}
-			if len(matched) == len(c) {
-				break
 			}
 			if !d.scan(len(c)) {
 				return captured, false
 			}
-			for name := range c {
+			holds := func(name string) reflect.Value { return mapIndexByName(live, keys, name) }
+			if keys.Kind() == reflect.Interface {
+				if !d.scan(live.Len()) {
+					return captured, false
+				}
+				index := make(map[string]reflect.Value)
+				for it := live.MapRange(); it.Next(); {
+					if name, named := mapKey(it.Key()); named {
+						if _, present := c[name]; present || name == "uri" {
+							index[name] = it.Value()
+						}
+					}
+				}
+				holds = func(name string) reflect.Value { return index[name] }
+			}
+			matched, paired := d.matched[key]
+			for name, child := range c {
 				if d.failed {
 					return captured, false
 				}
-				inlined := name == "mime_type" && c["type"] == "blob" && holdsURI
-				if !matched[name] && !inlined && !d.added[key][name] {
-					set(name, nil, false)
+				if held := holds(name); held.IsValid() {
+					if value, cut := d.prune(child, held, depth+1); cut {
+						set(name, value)
+					}
+					continue
+				}
+				inlined := name == "mime_type" && c["type"] == "blob" && holds("uri").IsValid()
+				if !inlined && (!paired || matched[name]) && (name != "NaN" || !keys.CanFloat()) {
+					set(name, nil)
 				}
 			}
 		case reflect.Struct:
@@ -1888,7 +1810,7 @@ func (d *deletions) prune(captured any, live reflect.Value, depth int) (out any,
 				}
 				if child, present := c[f.name]; present {
 					if value, cut := d.prune(child, fieldAt(live, f.index), depth+1); cut {
-						set(f.name, value, true)
+						set(f.name, value)
 					}
 				}
 			}
@@ -1901,9 +1823,6 @@ func (d *deletions) prune(captured any, live reflect.Value, depth int) (out any,
 		if (live.Kind() != reflect.Slice && live.Kind() != reflect.Array) || live.Len() != len(c) || plainItems(live.Type().Elem()) {
 			return captured, false
 		}
-		if lay := d.w.layouts[at]; lay != nil && len(lay.skips) > 0 {
-			return captured, false // items were left out, so positions no longer match
-		}
 		if !d.scan(len(c)) {
 			return captured, false
 		}
@@ -1915,7 +1834,6 @@ func (d *deletions) prune(captured any, live reflect.Value, depth int) (out any,
 						return captured, false
 					}
 					pruned, changed = slices.Clone(c), true
-					keep(pruned)
 				}
 				pruned[index] = value
 			}
@@ -1928,12 +1846,37 @@ func (d *deletions) prune(captured any, live reflect.Value, depth int) (out any,
 	return captured, false
 }
 
-// heldName is the name a copy holds a live map's key under, for a key no app code names.
-func heldName(k reflect.Value) (string, bool) {
-	if name, ok := jsonKeyName(k); ok {
-		return name, true
+func mapIndexByName(live, key reflect.Value, name string) reflect.Value {
+	switch {
+	case key.Kind() == reflect.String:
+		key.SetString(name)
+	case key.CanInt():
+		value, err := strconv.ParseInt(name, 10, key.Type().Bits())
+		if err != nil || strconv.FormatInt(value, 10) != name {
+			return reflect.Value{}
+		}
+		key.SetInt(value)
+	case key.CanUint():
+		value, err := strconv.ParseUint(name, 10, key.Type().Bits())
+		if err != nil || strconv.FormatUint(value, 10) != name {
+			return reflect.Value{}
+		}
+		key.SetUint(value)
+	case key.Kind() == reflect.Bool:
+		if name != "true" && name != "false" {
+			return reflect.Value{}
+		}
+		key.SetBool(name == "true")
+	case key.CanFloat():
+		value, err := strconv.ParseFloat(name, key.Type().Bits())
+		if err != nil || primitiveFloatKey(value) != name || math.IsNaN(value) {
+			return reflect.Value{}
+		}
+		key.SetFloat(value)
+	default:
+		return reflect.Value{}
 	}
-	return mapKey(k)
+	return live.MapIndex(key)
 }
 
 func serializerIdentity(rv reflect.Value) (visit, bool) {

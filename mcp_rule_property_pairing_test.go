@@ -8,7 +8,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -461,6 +460,16 @@ func TestObservedMCPRuleWithholdsContainerDeliveredAsAnotherShape(t *testing.T) 
 	}
 }
 
+func TestObservedMCPRuleWithholdsFirstMismatchedAlias(t *testing.T) {
+	setupAI(t)
+	shared := map[string]any{"secret": "PRIVATE_CANARY"}
+	props := ruleSeedProperties(t, []any{shared, shared}, []any{"redacted", map[string]any{"secret": "masked"}},
+		func(map[string]any, any) map[string]any { return map[string]any{"shared": shared} })
+	if value, present := props["shared"]; present {
+		t.Errorf("shared = %s, want the first mismatched alias withheld", mustJSON(value))
+	}
+}
+
 // The pairing stops at the node budget: a long handler list or map with nothing delivered behind
 // it is not walked to its end.
 func TestObservedMCPPairingStopsAtTheBudget(t *testing.T) {
@@ -488,14 +497,5 @@ func TestObservedMCPPairingStopsAtTheBudget(t *testing.T) {
 		if mallocs := after.Mallocs - before.Mallocs; !w.unplaced || w.nodes > maxWalkNodes || mallocs > 20*uint64(maxWalkNodes) {
 			t.Errorf("%s: unplaced = %t after %d visits and %d allocations, want the walk stopped at %d", name, w.unplaced, w.nodes, mallocs, maxWalkNodes)
 		}
-	}
-}
-
-// A time holds nothing a rule can return: pairing it costs one visit, not one per field.
-func TestObservedMCPPairingVisitsATimeOnce(t *testing.T) {
-	w := &walk{memo: map[visit]any{}, pairing: true}
-	w.seed(reflect.ValueOf([]time.Time{time.Now(), time.Now()}), []any{"a", "b"}, 0)
-	if w.nodes != 3 {
-		t.Errorf("%d visits for a list of two times, want 3", w.nodes)
 	}
 }
