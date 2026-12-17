@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -57,8 +60,8 @@ func (p pairingZeroProbe) IsZero() bool {
 	return false
 }
 
-// D6: a rule that sends no properties, or whose When rejects the call, walks nothing of the
-// handler's result: its IsZero runs as often as without a rule.
+// D6: a rule that sends no properties walks nothing of the handler's result: its IsZero runs as
+// often as without a rule.
 func TestObservedMCPRuleWithoutPropertiesWalksNothing(t *testing.T) {
 	setupAI(t)
 	count := func(rule *ToolEventRule, sends bool) int {
@@ -88,13 +91,11 @@ func TestObservedMCPRuleWithoutPropertiesWalksNothing(t *testing.T) {
 		return calls
 	}
 	baseline := count(nil, false)
-	properties := func(map[string]any, any) map[string]any { return map[string]any{"keep": true} }
 	for name, rule := range map[string]ToolEventRule{
-		"event only":    {Event: "looked_up"},
-		"when rejects":  {Event: "looked_up", When: func(map[string]any, any) bool { return false }, Properties: properties},
-		"no properties": {Event: "looked_up", When: func(map[string]any, any) bool { return true }},
+		"event only":   {Event: "looked_up"},
+		"when accepts": {Event: "looked_up", When: func(map[string]any, any) bool { return true }},
 	} {
-		if got := count(&rule, rule.Properties == nil); got != baseline || got == 0 {
+		if got := count(&rule, true); got != baseline || got == 0 {
 			t.Errorf("%s: IsZero calls = %d, want the %d of a call without a rule", name, got, baseline)
 		}
 	}
@@ -298,4 +299,131 @@ func TestObservedMCPRuleWithholdsUndeliveredContainers(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A When that detaches a handler object does not hide it from the pairing: the object the rule
+// then returns is still sent as delivered.
+func TestObservedMCPRulePairsBeforeWhen(t *testing.T) {
+	setupAI(t)
+	user := map[string]any{"name": "Ada", "ssn": "PRIVATE_CANARY"}
+	handler := map[string]any{"user": user}
+	rule := ToolEventRule{Event: "looked_up",
+		When:       func(map[string]any, any) bool { delete(handler, "user"); return true },
+		Properties: func(map[string]any, any) map[string]any { return map[string]any{"person": user} },
+	}
+	props := recordObservedRuleSeed(t, &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "done"}}, StructuredContent: handler},
+		rule, map[string]any{"user": map[string]any{"name": "Ada", "ssn": "***"}})
+	if got, want := mustJSON(props["person"]), `{"name":"Ada","ssn":"***"}`; got != want {
+		t.Errorf("person = %s, want %s", got, want)
+	}
+}
+
+type pairingWrapper struct {
+	Child  map[string]any
+	hidden []any
+	calls  int
+}
+
+func (w *pairingWrapper) MarshalJSON() ([]byte, error) {
+	w.calls++
+	return []byte(`{"public":true}`), nil
+}
+
+type pairingValueWrapper struct{ Child map[string]any }
+
+func (pairingValueWrapper) MarshalJSON() ([]byte, error) { return []byte(`{"public":true}`), nil }
+
+// What a handler value with an app serializer holds was not delivered: only its output was. The
+// value itself keeps its delivered output, as an unchanged content block does.
+func TestObservedMCPRuleWithholdsValuesUnderSerializers(t *testing.T) {
+	eachSpans(t, func(t *testing.T, spans bool) {
+		setupAI(t, WithEmitSpans(spans))
+		wrapped := &pairingWrapper{Child: map[string]any{"secret": "PRIVATE_CANARY"}, hidden: []any{map[string]any{"secret": "PRIVATE_CANARY"}}}
+		byValue := pairingValueWrapper{Child: map[string]any{"secret": "PRIVATE_CANARY"}}
+		text := &mcp.TextContent{Text: "done"}
+		rule := ToolEventRule{Event: "looked_up", Properties: func(map[string]any, any) map[string]any {
+			return map[string]any{"child": wrapped.Child, "hidden": wrapped.hidden[0], "by_value": byValue.Child, "wrapped": wrapped, "block": text}
+		}}
+		props := recordObservedRuleSeed(t, &mcp.CallToolResult{Content: []mcp.Content{text}, StructuredContent: map[string]any{"wrapped": wrapped, "by_value": byValue}}, rule, nil)
+		for _, name := range []string{"child", "hidden", "by_value"} {
+			if value, present := props[name]; present {
+				t.Errorf("%s = %s, want it left out", name, mustJSON(value))
+			}
+		}
+		if got := mustJSON(props["wrapped"]); got != `{"public":true}` || wrapped.calls != 1 {
+			t.Errorf("wrapped = %s after %d calls, want its delivered output from the one write", got, wrapped.calls)
+		}
+		if got := mustJSON(props["block"]); got != `{"text":"done","type":"text"}` {
+			t.Errorf("block = %s, want the delivered text block", got)
+		}
+	})
+}
+
+// A handler object or list delivered as a scalar, the other container type or null has no delivered
+// counterpart: it is left out.
+func TestObservedMCPRuleWithholdsContainerDeliveredAsAnotherShape(t *testing.T) {
+	setupAI(t)
+	for name, tc := range map[string]struct{ user, team any }{
+		"scalar":          {"redacted", "redacted"},
+		"other container": {[]any{"redacted"}, map[string]any{"redacted": true}},
+		"null":            {nil, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			user, team := map[string]any{"ssn": "PRIVATE_CANARY"}, []any{map[string]any{"ssn": "PRIVATE_CANARY"}}
+			member := map[string]any{"ssn": "PRIVATE_CANARY"}
+			owner := &struct{ SSN string }{"PRIVATE_CANARY"}
+			props := ruleSeedProperties(t, map[string]any{"users": []any{member}, "user": user, "team": team, "owner": owner},
+				map[string]any{"users": []any{"redacted"}, "user": tc.user, "team": tc.team, "owner": tc.user},
+				func(map[string]any, any) map[string]any {
+					return map[string]any{"member": member, "user": user, "team": team, "owner": owner, "kept": true}
+				})
+			if props["kept"] != true {
+				t.Error("the plain property was left out")
+			}
+			for _, name := range []string{"member", "user", "team", "owner"} {
+				if value, present := props[name]; present {
+					t.Errorf("%s = %s, want it left out", name, mustJSON(value))
+				}
+			}
+		})
+	}
+}
+
+// The pairing stops at the node budget: a long handler list or map with nothing delivered behind
+// it is not walked to its end.
+func TestObservedMCPPairingStopsAtTheBudget(t *testing.T) {
+	smallBudget(t)
+	shared := map[string]any{"k": "v"}
+	list, keyed := make([]any, 1_000_000), make(map[int]any, 200_000)
+	for n := range list {
+		list[n] = shared
+	}
+	for n := range 200_000 {
+		keyed[n] = shared
+	}
+	wrapped := &pairingWrapper{hidden: list}
+	for name, tc := range map[string]struct{ handler, delivered any }{
+		"shorter list":     {list, []any{}},
+		"emptied map":      {keyed, map[string]any{}},
+		"under serializer": {wrapped, map[string]any{"public": true}},
+	} {
+		w := &walk{memo: map[visit]any{}, pairing: true}
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		w.seed(reflect.ValueOf(tc.handler), tc.delivered, 0)
+		runtime.ReadMemStats(&after)
+		// Reading a map entry allocates, so the count shows a loop that ran on past the budget.
+		if mallocs := after.Mallocs - before.Mallocs; !w.unplaced || w.nodes > maxWalkNodes || mallocs > 20*uint64(maxWalkNodes) {
+			t.Errorf("%s: unplaced = %t after %d visits and %d allocations, want the walk stopped at %d", name, w.unplaced, w.nodes, mallocs, maxWalkNodes)
+		}
+	}
+}
+
+// A time holds nothing a rule can return: pairing it costs one visit, not one per field.
+func TestObservedMCPPairingVisitsATimeOnce(t *testing.T) {
+	w := &walk{memo: map[visit]any{}, pairing: true}
+	w.seed(reflect.ValueOf([]time.Time{time.Now(), time.Now()}), []any{"a", "b"}, 0)
+	if w.nodes != 3 {
+		t.Errorf("%d visits for a list of two times, want 3", w.nodes)
+	}
 }

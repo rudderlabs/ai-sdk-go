@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // ruleDeletionProperties reports one lookup call and returns its declared event's properties.
@@ -331,4 +332,57 @@ func TestToolRuleKeepsMimeTypeOfInlinedURI(t *testing.T) {
 			t.Errorf("part = %s, want %s", got, want)
 		}
 	})
+}
+
+// The deletion pass costs what the copy holds, not what the rule grew the live map to.
+func TestToolRuleDeletionScansOnlyTheCopy(t *testing.T) {
+	smallBudget(t)
+	setupAI(t)
+	named, numbered := map[string]any{"keep": "a", "gone": "b"}, map[int]any{1: "a", 2: "b"}
+	report := captureValueFields(map[string]any{"args": map[string]any{"named": named, "numbered": numbered}})
+	delete(named, "gone")
+	delete(numbered, 2)
+	for n := range 200_000 {
+		named[fmt.Sprintf("k%d", n)], numbered[n+10] = n, n
+	}
+	pass := &deletions{w: &walk{}, done: map[prunedPair]any{}}
+	copyOf := func(live any) any {
+		key, _ := serializerIdentity(reflect.ValueOf(live))
+		return report.memo[key]
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	pruned, _ := pass.prune(copyOf(named), reflect.ValueOf(named), 0)
+	// A map whose keys are not strings is scanned whole to name them: past the budget its copy stays.
+	kept, changed := pass.prune(copyOf(numbered), reflect.ValueOf(numbered), 0)
+	runtime.ReadMemStats(&after)
+	if got := mustJSON(pruned); got != `{"keep":"a"}` {
+		t.Errorf("named = %s, want the deleted key left out", got)
+	}
+	if got := mustJSON(kept); changed || got != `{"1":"a","2":"b"}` {
+		t.Errorf("numbered = %s (changed = %t), want its copy as captured", got, changed)
+	}
+	if mallocs := after.Mallocs - before.Mallocs; mallocs > 1000 {
+		t.Errorf("%d allocations for two 2-key copies", mallocs)
+	}
+}
+
+// Many keys added on the way out cost one lookup each.
+func TestToolRuleDeletionKeepsManyAddedKeys(t *testing.T) {
+	const keys = 60_000
+	delivered := make(map[string]any, keys)
+	for n := range keys {
+		delivered[fmt.Sprintf("added%d", n)] = n
+	}
+	handler := map[string]any{}
+	w := &walk{memo: map[visit]any{}, pairing: true}
+	w.seed(reflect.ValueOf(handler), delivered, 0)
+	pass := &deletions{w: &walk{}, added: w.added, done: map[prunedPair]any{}}
+	start := time.Now()
+	if _, changed := pass.prune(delivered, reflect.ValueOf(handler), 0); changed {
+		t.Error("a key added on the way out was dropped")
+	}
+	if took := time.Since(start); took > 500*time.Millisecond {
+		t.Errorf("%d added keys took %s", keys, took)
+	}
 }
