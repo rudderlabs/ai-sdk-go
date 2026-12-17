@@ -353,8 +353,11 @@ func TestToolRuleDeletionScansOnlyTheCopy(t *testing.T) {
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	pruned, _ := pass.prune(copyOf(named), reflect.ValueOf(named), 0)
-	// A map whose keys are not strings is scanned whole to name them: past the budget its copy stays.
+	// A map whose keys are not strings is scanned whole to name them: past the budget the pass fails.
 	kept, changed := pass.prune(copyOf(numbered), reflect.ValueOf(numbered), 0)
+	if !pass.failed {
+		t.Error("the pass ran out of budget without failing, so the property would be sent")
+	}
 	runtime.ReadMemStats(&after)
 	if got := mustJSON(pruned); got != `{"keep":"a"}` {
 		t.Errorf("named = %s, want the deleted key left out", got)
@@ -384,5 +387,21 @@ func TestToolRuleDeletionKeepsManyAddedKeys(t *testing.T) {
 	}
 	if took := time.Since(start); took > 500*time.Millisecond {
 		t.Errorf("%d added keys took %s", keys, took)
+	}
+}
+
+// A deletion the budget kept the pass from checking is never sent: the property is left out.
+func TestToolRuleDeletionPastTheBudgetLeavesThePropertyOut(t *testing.T) {
+	smallBudget(t)
+	setupAI(t)
+	numbered := map[int]any{1: "a", 2: "PRIVATE_CANARY"}
+	report := captureValueFields(map[string]any{"args": map[string]any{"numbered": numbered}})
+	delete(numbered, 2)
+	for n := range 2_000 {
+		numbered[n+10] = n
+	}
+	props, omitted := capturePropertiesWithOmissions(map[string]any{"numbered": numbered}, captureSeed{memo: report.memo, layouts: report.layouts})
+	if _, sent := props["numbered"]; sent && !omitted["numbered"] {
+		t.Fatalf("property sent past the budget: %s", mustJSON(props["numbered"]))
 	}
 }

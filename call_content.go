@@ -731,6 +731,12 @@ func capturePropertiesWithOmissions(p map[string]any, seeds ...captureSeed) (map
 					resolved[k], _ = d.prune(value, reflect.ValueOf(typed[k]), 0)
 				}
 			}
+			if d.failed {
+				// A deletion it couldn't check may still be in any pruned property: leave them out.
+				for k := range resolved {
+					omitted[k] = true
+				}
+			}
 		}
 		c = w.contentWalk()
 	} else {
@@ -1650,7 +1656,8 @@ type deletions struct {
 	w       *walk // holds the layouts, which a clone keeps
 	added   map[visit]map[string]bool
 	done    map[prunedPair]any
-	scanned int // live map entries read to name keys that are not strings
+	scanned int  // live map entries read to name keys that are not strings
+	failed  bool // the budget ran out before every deletion was seen
 }
 
 type prunedPair struct {
@@ -1751,6 +1758,7 @@ func (d *deletions) prune(captured any, live reflect.Value, depth int) (out any,
 			}
 			// Other keys are named by reading every entry, within the node budget.
 			if d.scanned += live.Len(); d.scanned > maxWalkNodes {
+				d.failed = true
 				return captured, false
 			}
 			matched := 0
