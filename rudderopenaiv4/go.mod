@@ -4,7 +4,7 @@ go 1.26.12
 
 require (
 	github.com/openai/openai-go/v4 v4.0.0
-	github.com/rudderlabs/ai-sdk-go v0.20.1 // x-release-please-version
+	github.com/rudderlabs/ai-sdk-go v0.20.2 // x-release-please-version
 	github.com/rudderlabs/analytics-go/v4 v4.5.1
 )
 
