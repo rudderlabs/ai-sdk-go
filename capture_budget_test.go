@@ -1627,7 +1627,9 @@ func TestSeededByteItemsMatchMain(t *testing.T) {
 					in.End(EndOptions{})
 					mcp := captureResolved(c.value, func(any) {})
 					props, _ := capturePropertiesWithOmissions(map[string]any{"p": c.value})
-					seeded, _ := capturePropertiesWithOmissions(map[string]any{"p": c.value}, captureSeed{original: c.value, captured: mcp.whole, memo: mcp.memo, layouts: mcp.layouts})
+					w := &walk{memo: mcp.memo, layouts: mcp.layouts}
+					w.seed(reflect.ValueOf(c.value), mcp.whole, 0)
+					seeded, _ := capturePropertiesWithOmissions(map[string]any{"p": c.value}, captureSeed{memo: mcp.memo, layouts: mcp.layouts})
 					want := mustJSON(c.want)
 					for site, got := range map[string]any{
 						"rule property": r.props(t, "bytes_reused")["reused"],

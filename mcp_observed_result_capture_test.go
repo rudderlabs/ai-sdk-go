@@ -178,12 +178,17 @@ func TestRound2MCPSeedMapKeys(t *testing.T) {
 				t.Fatal(err)
 			}
 			p := r.wait(t, "looked_up", 1)[0].Properties
-			want := 1 // the library's write
-			if key == "text" {
-				want = 2 // not seeded, so the rule property runs it once more
+			got, present := p["child"]
+			if calls != 1 { // the library's write
+				t.Fatalf("calls=%d, want 1", calls)
 			}
-			if mustJSON(p["child"]) != `{"v":1}` || calls != want {
-				t.Fatalf("child=%v calls=%d want %d", p["child"], calls, want)
+			if key == "text" {
+				// App code names its key, so no delivered value is matched to it: left out, not run again.
+				if present {
+					t.Fatalf("child=%v, want it left out", got)
+				}
+			} else if mustJSON(got) != `{"v":1}` {
+				t.Fatalf("child=%v", got)
 			}
 		})
 	}
