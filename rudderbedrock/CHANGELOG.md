@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.8](https://github.com/rudderlabs/ai-sdk-go/compare/rudderbedrock/v0.7.7...rudderbedrock/v0.7.8) (2026-12-18)
+
+
+### Miscellaneous
+
+* release main ([#184](https://github.com/rudderlabs/ai-sdk-go/issues/184)) ([3620654](https://github.com/rudderlabs/ai-sdk-go/commit/362065413430e25e5f5f2be5f1ae5d187a4126bf))
+
 ## [0.7.7](https://github.com/rudderlabs/ai-sdk-go/compare/rudderbedrock/v0.7.6...rudderbedrock/v0.7.7) (2026-12-15)
 
 
