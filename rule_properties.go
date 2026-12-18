@@ -14,6 +14,9 @@ func captureRuleProperties(live map[string]any, sources *ruleSources, seeds ...c
 		sources.retainReachable()
 	}
 	for name, value := range out {
+		if omitted[name] {
+			continue // Main's omission still counts toward event fit.
+		}
 		pass := deletions{done: map[prunedPair]any{}, layouts: layouts}
 		if sources != nil {
 			pass.matched = sources.keys
