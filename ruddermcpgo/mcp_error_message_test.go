@@ -662,7 +662,10 @@ func TestMCPGoHeldFieldSnapshot(t *testing.T) {
 					liveArgs = args
 					return field != "declared.when" || args["value"].(map[string]any)["valid"] == false
 				},
-				Properties: func(args map[string]any, _ any) map[string]any { liveArgs = args; return output },
+				Properties: func(args map[string]any, _ any) map[string]any {
+					liveArgs = args
+					return map[string]any{"snapshot_value": output["nested"].(map[string]any)["value"]}
+				},
 			}}}})
 			w := &reusedResponseWriter{started: make(chan struct{}), release: make(chan struct{}), header: make(http.Header)}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -770,11 +773,11 @@ func TestMCPGoHeldFieldSnapshot(t *testing.T) {
 			if !strings.HasPrefix(field, "error.") && (p["result_size_bytes"] != size || p["result_tokens_estimate"] != size/4 || p["is_error_result"] != true || p["result_paginated"] != strings.HasPrefix(field, "structured.next")) {
 				t.Fatalf("stats: %v", p)
 			}
-			expectedOutput := `{"value":"first"}`
+			expectedOutput := "first"
 			if field == "declared.output" {
-				expectedOutput = `{"value":"second"}`
+				expectedOutput = "second"
 			}
-			if mustJSON(r.props(t, "lookup_failed")["nested"]) != expectedOutput {
+			if r.props(t, "lookup_failed")["snapshot_value"] != expectedOutput {
 				t.Fatalf("declared: %v", r.props(t, "lookup_failed"))
 			}
 		})

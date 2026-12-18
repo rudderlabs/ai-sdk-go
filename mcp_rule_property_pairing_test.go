@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"reflect"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -39,7 +37,7 @@ func (v *pairingCounted) MarshalJSON() ([]byte, error) {
 	return json.Marshal(map[string]string{"label": fmt.Sprintf("%s-%d", v.label, v.calls)})
 }
 
-// C8: a map whose keys MarshalText names is reused whole, so the serializers under it run once.
+// Omission must not run the serializers that already ran on the write.
 func TestObservedMCPRuleTextKeyedMapRunsOnce(t *testing.T) {
 	eachSpans(t, func(t *testing.T, spans bool) {
 		setupAI(t, WithEmitSpans(spans))
@@ -48,8 +46,8 @@ func TestObservedMCPRuleTextKeyedMapRunsOnce(t *testing.T) {
 		props := ruleSeedProperties(t, map[string]any{"m": keyed}, nil, func(map[string]any, any) map[string]any {
 			return map[string]any{"m": keyed}
 		})
-		if got := mustJSON(props["m"]); got != `{"k":{"label":"v-1"}}` || value.calls != 1 {
-			t.Errorf("m = %s, calls = %d; want the delivered value from one call", got, value.calls)
+		if got, present := props["m"]; present || value.calls != 1 {
+			t.Errorf("m = %v (present = %t), calls = %d; want omitted after one call", got, present, value.calls)
 		}
 	})
 }
@@ -133,9 +131,7 @@ type pairingList []string
 
 func (pairingList) MarshalJSON() ([]byte, error) { return []byte(`"PRIVATE_CANARY"`), nil }
 
-// E5: a serializer the middleware replaced sends the delivered value, also when its receiver has
-// no size or its list no capacity.
-func TestObservedMCPRuleKeepsDeliveredSerializerValue(t *testing.T) {
+func TestObservedMCPRuleVetoesOpaqueHandlerValues(t *testing.T) {
 	text := pairingText("PRIVATE_CANARY")
 	for name, value := range map[string]any{"pointer": &text, "zero size": &pairingEmpty{}, "zero capacity": pairingList{}} {
 		t.Run(name, func(t *testing.T) {
@@ -144,8 +140,8 @@ func TestObservedMCPRuleKeepsDeliveredSerializerValue(t *testing.T) {
 				props := ruleSeedProperties(t, map[string]any{"v": value}, map[string]any{"v": "PUBLIC"}, func(map[string]any, any) map[string]any {
 					return map[string]any{"v": value}
 				})
-				if props["v"] != "PUBLIC" {
-					t.Errorf("v = %v, want PUBLIC", props["v"])
+				if value, present := props["v"]; present {
+					t.Errorf("v = %v, want it omitted", value)
 				}
 			})
 		})
@@ -172,8 +168,7 @@ func TestObservedMCPRuleSharedHandlerMapStaysPaired(t *testing.T) {
 	}
 }
 
-// M12: an unchanged item whose Go and wire shapes differ keeps its delivered copy.
-func TestObservedMCPRuleKeepsUnchangedWireShapes(t *testing.T) {
+func TestObservedMCPRuleDoesNotProveUnchangedListItemsByPosition(t *testing.T) {
 	eachSpans(t, func(t *testing.T, spans bool) {
 		setupAI(t, WithEmitSpans(spans))
 		nested := map[string]any{"keep": true}
@@ -191,11 +186,10 @@ func TestObservedMCPRuleKeepsUnchangedWireShapes(t *testing.T) {
 		props := ruleSeedProperties(t, []any{item}, nil, func(map[string]any, any) map[string]any {
 			return map[string]any{"item": item, "nested": nested}
 		})
-		if got, want := mustJSON(props["item"]), `{"float32":0.1,"map":null,"slice":null,"struct":{"nested":{"keep":true},"quote":"42"}}`; got != want {
-			t.Errorf("item = %s, want %s", got, want)
-		}
-		if got := mustJSON(props["nested"]); got != `{"keep":true}` {
-			t.Errorf("nested = %s, want the delivered copy", got)
+		for _, name := range []string{"item", "nested"} {
+			if value, present := props[name]; present {
+				t.Errorf("%s = %v, want it omitted", name, value)
+			}
 		}
 	})
 }
@@ -226,9 +220,7 @@ func TestObservedMCPRuleEditsToDecodedInputsAreSent(t *testing.T) {
 	}
 }
 
-// M17: past the pairing node budget, a returned object the SDK cannot place is left out; one it
-// paired, and a plain value, are still sent.
-func TestObservedMCPRulePastThePairingBudget(t *testing.T) {
+func TestObservedMCPRulePastTheProofBudget(t *testing.T) {
 	smallBudget(t)
 	setupAI(t)
 	items := make([]any, 2*maxWalkNodes)
@@ -240,13 +232,10 @@ func TestObservedMCPRulePastThePairingBudget(t *testing.T) {
 	props := ruleSeedProperties(t, append(items, late), delivered, func(map[string]any, any) map[string]any {
 		return map[string]any{"early": early, "late": late, "built": map[string]any{"new": true}, "count": 3}
 	})
-	if got := mustJSON(props["early"]); got != `{"n":0}` {
-		t.Errorf("early = %s, want its delivered copy", got)
-	}
 	if props["count"] == nil {
 		t.Error("the plain property was left out")
 	}
-	for _, name := range []string{"late", "built"} {
+	for _, name := range []string{"early", "late", "built"} {
 		if value, present := props[name]; present {
 			t.Errorf("%s = %s, want it left out", name, mustJSON(value))
 		}
@@ -303,9 +292,7 @@ func TestObservedMCPRuleWithholdsUndeliveredContainers(t *testing.T) {
 	})
 }
 
-// A When that detaches a handler object does not hide it from the pairing: the object the rule
-// then returns is still sent as delivered.
-func TestObservedMCPRulePairsBeforeWhen(t *testing.T) {
+func TestObservedMCPRuleVetoesHandlerMapDetachedInWhen(t *testing.T) {
 	setupAI(t)
 	user := map[string]any{"name": "Ada", "ssn": "PRIVATE_CANARY"}
 	handler := map[string]any{"user": user}
@@ -315,8 +302,42 @@ func TestObservedMCPRulePairsBeforeWhen(t *testing.T) {
 	}
 	props := recordObservedRuleSeed(t, &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "done"}}, StructuredContent: handler},
 		rule, map[string]any{"user": map[string]any{"name": "Ada", "ssn": "***"}})
-	if got, want := mustJSON(props["person"]), `{"name":"Ada","ssn":"***"}`; got != want {
-		t.Errorf("person = %s, want %s", got, want)
+	if value, present := props["person"]; present {
+		t.Errorf("person = %v, want it omitted", value)
+	}
+}
+
+func TestObservedMCPRuleVetoesHandlerMapDetachedInProperties(t *testing.T) {
+	setupAI(t)
+	user := map[string]any{"name": "Ada", "ssn": "PRIVATE_CANARY"}
+	handler := map[string]any{"user": user}
+	props := ruleSeedProperties(t, handler, map[string]any{"user": map[string]any{"name": "Ada", "ssn": "***"}},
+		func(map[string]any, any) map[string]any {
+			delete(handler, "user")
+			return map[string]any{"person": user, "kept": true}
+		})
+	if value, present := props["person"]; present || props["kept"] != true {
+		t.Errorf("person = %v (present = %t), kept = %v; want only kept", value, present, props["kept"])
+	}
+}
+
+func TestObservedMCPRuleCannotProveAHandlerMapInsertedByWhen(t *testing.T) {
+	setupAI(t)
+	private := map[string]any{"ssn": "PRIVATE_CANARY"}
+	rule := ToolEventRule{
+		Event: "looked_up",
+		When: func(_ map[string]any, result any) bool {
+			result.(map[string]any)["items"].([]any)[0] = private
+			return true
+		},
+		Properties: func(_ map[string]any, result any) map[string]any {
+			return map[string]any{"picked": result, "kept": true}
+		},
+	}
+	props := recordObservedRuleSeed(t, &mcp.CallToolResult{StructuredContent: map[string]any{"private": private}}, rule,
+		map[string]any{"items": []any{map[string]any{"public": true}}})
+	if value, present := props["picked"]; present || props["kept"] != true {
+		t.Errorf("picked = %v (present = %t), kept = %v; want only kept", value, present, props["kept"])
 	}
 }
 
@@ -405,8 +426,7 @@ func TestObservedMCPPairingBudgetsAddedKeys(t *testing.T) {
 	}
 }
 
-// What a handler value with an app serializer holds was not delivered: only its output was. The
-// value itself keeps its delivered output, as an unchanged content block does.
+// Opaque handler properties cannot establish delivery proof for their receivers or children.
 func TestObservedMCPRuleWithholdsValuesUnderSerializers(t *testing.T) {
 	eachSpans(t, func(t *testing.T, spans bool) {
 		setupAI(t, WithEmitSpans(spans))
@@ -417,16 +437,13 @@ func TestObservedMCPRuleWithholdsValuesUnderSerializers(t *testing.T) {
 			return map[string]any{"child": wrapped.Child, "hidden": wrapped.hidden[0], "by_value": byValue.Child, "wrapped": wrapped, "block": text}
 		}}
 		props := recordObservedRuleSeed(t, &mcp.CallToolResult{Content: []mcp.Content{text}, StructuredContent: map[string]any{"wrapped": wrapped, "by_value": byValue}}, rule, nil)
-		for _, name := range []string{"child", "hidden", "by_value"} {
+		for _, name := range []string{"child", "hidden", "by_value", "wrapped", "block"} {
 			if value, present := props[name]; present {
 				t.Errorf("%s = %s, want it left out", name, mustJSON(value))
 			}
 		}
-		if got := mustJSON(props["wrapped"]); got != `{"public":true}` || wrapped.calls != 1 {
-			t.Errorf("wrapped = %s after %d calls, want its delivered output from the one write", got, wrapped.calls)
-		}
-		if got := mustJSON(props["block"]); got != `{"text":"done","type":"text"}` {
-			t.Errorf("block = %s, want the delivered text block", got)
+		if wrapped.calls != 1 {
+			t.Errorf("serializer calls = %d, want one write", wrapped.calls)
 		}
 	})
 }
@@ -468,35 +485,5 @@ func TestObservedMCPRuleWithholdsFirstMismatchedAlias(t *testing.T) {
 		func(map[string]any, any) map[string]any { return map[string]any{"shared": shared} })
 	if value, present := props["shared"]; present {
 		t.Errorf("shared = %s, want the first mismatched alias withheld", mustJSON(value))
-	}
-}
-
-// The pairing stops at the node budget: a long handler list or map with nothing delivered behind
-// it is not walked to its end.
-func TestObservedMCPPairingStopsAtTheBudget(t *testing.T) {
-	smallBudget(t)
-	shared := map[string]any{"k": "v"}
-	list, keyed := make([]any, 1_000_000), make(map[int]any, 200_000)
-	for n := range list {
-		list[n] = shared
-	}
-	for n := range 200_000 {
-		keyed[n] = shared
-	}
-	wrapped := &pairingWrapper{hidden: list}
-	for name, tc := range map[string]struct{ handler, delivered any }{
-		"shorter list":     {list, []any{}},
-		"emptied map":      {keyed, map[string]any{}},
-		"under serializer": {wrapped, map[string]any{"public": true}},
-	} {
-		w := &walk{memo: map[visit]any{}, pairing: true}
-		var before, after runtime.MemStats
-		runtime.ReadMemStats(&before)
-		w.seed(reflect.ValueOf(tc.handler), tc.delivered, 0)
-		runtime.ReadMemStats(&after)
-		// Reading a map entry allocates, so the count shows a loop that ran on past the budget.
-		if mallocs := after.Mallocs - before.Mallocs; !w.unplaced || w.nodes > maxWalkNodes || mallocs > 20*uint64(maxWalkNodes) {
-			t.Errorf("%s: unplaced = %t after %d visits and %d allocations, want the walk stopped at %d", name, w.unplaced, w.nodes, mallocs, maxWalkNodes)
-		}
 	}
 }

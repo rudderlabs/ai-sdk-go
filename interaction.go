@@ -2552,7 +2552,7 @@ func evaluateToolRule(rule ToolEventRule, t recordedTool, capture capture.Resolv
 		}
 	}
 	// Rule callbacks see the originals above. Encoding sees their detached report snapshots.
-	properties, omitted := capturePropertiesWithOmissions(custom, captureSeed{memo: t.argsContent.memo, layouts: t.argsContent.layouts}, captureSeed{memo: t.resultContent.memo, layouts: t.resultContent.layouts})
+	properties, omitted := captureRuleProperties(custom, nil, captureSeed{memo: t.argsContent.memo, layouts: t.argsContent.layouts}, captureSeed{memo: t.resultContent.memo, layouts: t.resultContent.layouts})
 	resultSize := -1
 	if t.hasResult {
 		resultSize = t.resultContent.size

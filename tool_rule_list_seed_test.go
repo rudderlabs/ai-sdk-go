@@ -77,7 +77,7 @@ func TestObservedMCPRuleListSeedClassification(t *testing.T) {
 					"file":       file,
 					"file_alias": file,
 					"sibling":    map[string]any{"type": "image", "data": "PRIVATE_SIBLING"},
-				}, map[string]string{"sibling": `{"type":"image"}`}},
+				}, nil},
 				{"buffer", map[string]any{
 					"payload": []any{map[string]any{"type": "Buffer", "data": []any{&nonbyte, 1}, "label": "KEEP"}, "tail"},
 				}, nil},
@@ -248,7 +248,7 @@ func TestObservedMCPRuleFirstListSeedWins(t *testing.T) {
 	}
 }
 
-func TestObservedMCPRuleKeepsDeliveredEmptySeeds(t *testing.T) {
+func TestObservedMCPRuleVetoesUnprovedEmptyObject(t *testing.T) {
 	for _, spans := range []bool{false, true} {
 		t.Run(fmt.Sprintf("spans=%t", spans), func(t *testing.T) {
 			setupAI(t, WithEmitSpans(spans))
@@ -260,8 +260,8 @@ func TestObservedMCPRuleKeepsDeliveredEmptySeeds(t *testing.T) {
 				return original
 			}}
 			props := recordObservedRuleSeed(t, &mcp.CallToolResult{StructuredContent: original}, rule, delivered)
-			if got := mustJSON(map[string]any{"slice": props["slice"], "object": props["object"]}); got != `{"object":{},"slice":[]}` {
-				t.Errorf("selected props = %s, want the delivered empty values", got)
+			if _, present := props["object"]; present || mustJSON(props["slice"]) != `[]` {
+				t.Errorf("props = %v, want only the empty slice", props)
 			}
 		})
 	}
@@ -288,8 +288,8 @@ func TestObservedMCPRuleListSeedPositions(t *testing.T) {
 				{"neighbor", []any{buffer, private, public, private}, nil, selectedContainer, ""},
 				{"nested", []any{buffer, map[string]any{"nested": public}, map[string]any{"nested": private}}, nil, public, ""},
 				{"later_real_seed", aliases{[]any{buffer, public, private}, []any{public}}, nil, public, ""},
-				{"earlier_real_seed", aliases{[]any{public}, []any{buffer, public, private}}, nil, public, `{"label":"PUBLIC"}`},
-				{"earlier_real_seed_after_when", aliases{[]any{public}, []any{buffer, public, private}}, nil, public, `{"label":"PUBLIC"}`},
+				{"earlier_real_seed", aliases{[]any{public}, []any{buffer, public, private}}, nil, public, ""},
+				{"earlier_real_seed_after_when", aliases{[]any{public}, []any{buffer, public, private}}, nil, public, ""},
 				{"native_bytes", []any{buffer, native}, nil, native, ""},
 				// Past the end of the delivered copy: no delivered item is known for it.
 				{"reordered", []any{buffer, one, two}, []any{buffer, two, one}, two, ""},
@@ -350,7 +350,7 @@ func TestFunctionListSeedPositions(t *testing.T) {
 	}
 }
 
-func TestObservedMCPRuleKeepsTextAndTimeSeeds(t *testing.T) {
+func TestObservedMCPRuleVetoesTextAndTimeListItems(t *testing.T) {
 	for _, spans := range []bool{false, true} {
 		t.Run(fmt.Sprintf("spans=%t", spans), func(t *testing.T) {
 			setupAI(t, WithEmitSpans(spans))
@@ -362,11 +362,10 @@ func TestObservedMCPRuleKeepsTextAndTimeSeeds(t *testing.T) {
 				return map[string]any{"block": text, "timed": timed}
 			}}
 			props := recordObservedRuleSeed(t, &mcp.CallToolResult{Content: []mcp.Content{text}, StructuredContent: []any{timed}}, rule, nil)
-			if got := mustJSON(props["block"]); got != `{"text":"delivered","type":"text"}` {
-				t.Errorf("block = %s, want the delivered text block", got)
-			}
-			if got := mustJSON(props["timed"]); got != `{"time":"2026-01-02T10:00:00+01:00"}` {
-				t.Errorf("timed = %s, want the delivered time", got)
+			for _, name := range []string{"block", "timed"} {
+				if value, present := props[name]; present {
+					t.Errorf("%s = %v, want it omitted", name, value)
+				}
 			}
 		})
 	}

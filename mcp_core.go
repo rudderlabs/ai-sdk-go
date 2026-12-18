@@ -1047,7 +1047,7 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 	extra := map[string]any{}
 	status := "success"
 	var result map[string]any
-	var seed captureSeed
+	var resultContent captureReport
 	switch {
 	case o.Cancelled:
 		status = "error"
@@ -1069,24 +1069,12 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 		extra["error_type"] = "api_error"
 	default:
 		size := 0
-		if rule, declared := rc.declaredRule(); declared && !failed {
+		if _, declared := rc.declaredRule(); declared && !failed {
 			// Rule properties reuse this report's content instead of serializing again.
-			resultContent := captureResolved(o.Result, func(resolved any) { result = resolvedObject(resolved) })
+			resultContent = captureResolved(o.Result, func(resolved any) { result = resolvedObject(resolved) })
 			size = resultContent.size
-			seed = captureSeed{memo: resultContent.memo, layouts: resultContent.layouts}
-			if rule.Properties != nil {
-				// Paired before the rule's callbacks run: a value one of them detaches is still
-				// placed, and a key one deletes is told from one added on the way out.
-				source := o.Result
-				if original != nil {
-					source = original
-				}
-				w := &walk{memo: seed.memo, layouts: seed.layouts, pairing: original != nil, afterPairing: []func(){}}
-				if rule.When != nil {
-					w.afterValues = []func(){}
-				}
-				seedMCPResult(w, source, resultContent.whole)
-				seed.pairing = w
+			if original == nil {
+				seedMCPResult(&walk{memo: resultContent.memo, layouts: resultContent.layouts}, o.Result, resultContent.whole)
 			}
 		} else {
 			// Nothing is stored: the base encoding gives the classification inputs and size.
@@ -1140,7 +1128,7 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 		}
 	}
 	rc.finish("mcp_tool_called", "tool_name", rc.toolName, status, extra)
-	rc.declaredEvent(result, status, seed)
+	rc.declaredEvent(result, status, original, resultContent)
 }
 
 func (rc *reqCtx) Finished(method, name string, size int, errorType string) {
@@ -1317,7 +1305,7 @@ func toolResultValue(result map[string]any) any {
 	return result["content"]
 }
 
-func (rc *reqCtx) declaredEvent(result map[string]any, status string, seeds ...captureSeed) {
+func (rc *reqCtx) declaredEvent(result map[string]any, status string, original any, captured ...captureReport) {
 	rule, ok := rc.declaredRule()
 	if !ok {
 		return
@@ -1332,20 +1320,10 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, seeds ...c
 		}
 	}
 	p := map[string]any{}
+	var sources *ruleSources
 	if rule.Properties != nil {
-		for _, seed := range seeds {
-			if w := seed.pairing; w != nil {
-				values := w.afterValues
-				w.afterValues = nil
-				for _, finish := range values {
-					finish()
-				}
-				pending := w.afterPairing
-				w.afterPairing = nil
-				for _, finish := range pending {
-					finish()
-				}
-			}
+		if original != nil && len(captured) > 0 && captured[0].memo != nil {
+			sources = newRuleSources(args, value, original, captured[0], rule.When != nil)
 		}
 		var out map[string]any
 		if callback("ToolEventRule.Properties", func() error { out = rule.Properties(args, value); return nil }) {
@@ -1394,6 +1372,10 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, seeds ...c
 			}
 		}
 	}
+	var seeds []captureSeed
+	if len(captured) > 0 {
+		seeds = append(seeds, captureSeed{memo: captured[0].memo, layouts: captured[0].layouts})
+	}
 	sdk := map[string]any{}
 	for _, key := range []string{"argument_keys", "invalid_arguments", "request_id", "tool_name", "client_title"} {
 		if value, ok := p[key]; ok {
@@ -1401,7 +1383,7 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, seeds ...c
 			delete(p, key)
 		}
 	}
-	p, omitted := capturePropertiesWithOmissions(p, seeds...)
+	p, omitted := captureRuleProperties(p, sources, seeds...)
 	maps.Copy(p, sdk)
 	custom := slices.Collect(maps.Keys(p))
 	for k, v := range rc.base {
@@ -2066,6 +2048,11 @@ func mcpWireErrorType(code int) string {
 func seedMCPResult(w *walk, original, captured any) {
 	rv := reflect.ValueOf(original)
 	w.seed(rv, captured, 0)
+	m, _ := captured.(map[string]any)
+	visitMCPResultFields(rv, func(value reflect.Value, key string) { w.seed(value, m[key], 0) })
+}
+
+func visitMCPResultFields(rv reflect.Value, visitField func(reflect.Value, string)) {
 	for rv.IsValid() && (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface) {
 		if rv.IsNil() {
 			return
@@ -2079,14 +2066,9 @@ func seedMCPResult(w *walk, original, captured any) {
 	if path != "github.com/mark3labs/mcp-go/mcp" && path != "github.com/modelcontextprotocol/go-sdk/mcp" {
 		return
 	}
-	m, _ := captured.(map[string]any)
 	for field, key := range map[string]string{"StructuredContent": "structuredContent", "Content": "content"} {
 		if value := rv.FieldByName(field); value.IsValid() {
-			child, present := m[key]
-			if !present && w.pairing {
-				child = undelivered{}
-			}
-			w.seed(value, child, 0)
+			visitField(value, key)
 		}
 	}
 }

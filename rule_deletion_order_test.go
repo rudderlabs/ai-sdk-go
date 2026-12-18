@@ -21,9 +21,9 @@ func TestRuleDeletionStripsBudgetedBufferBeforeRemovingMarker(t *testing.T) {
 	report := captureValue(buffer)
 	seed := captureSeed{memo: report.memo, layouts: report.layouts}
 	props := map[string]any{"buffer": buffer}
-	before, _ := capturePropertiesWithOmissions(props, seed)
+	before, _ := captureRuleProperties(props, nil, seed)
 	delete(buffer, "type")
-	after, omitted := capturePropertiesWithOmissions(props, seed)
+	after, omitted := captureRuleProperties(props, nil, seed)
 	const want = `{"buffer":{"a":"kept"}}`
 	if mustJSON(before) != want || omitted["buffer"] || mustJSON(after) != want {
 		t.Errorf("before = %s, after = %s, omitted = %v; want %s twice", mustJSON(before), mustJSON(after), omitted, want)

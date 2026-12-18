@@ -28,44 +28,55 @@ func TestToolRuleKeepsNotesInReorderedList(t *testing.T) {
 	}
 }
 
-func TestObservedMCPRulePairsByValueMapEntryBeforeWhen(t *testing.T) {
+func TestObservedMCPRuleVetoesDetachedHandlerValues(t *testing.T) {
 	for _, capture := range []bool{true, false} {
-		t.Run(fmt.Sprintf("capture=%t", capture), func(t *testing.T) {
-			setupAI(t)
-			type row struct{ Info map[string]any }
-			info := map[string]any{"label": "PRIVATE_CANARY"}
-			rows := map[string]row{"a": {Info: info}}
-			public := map[string]row{"a": {Info: map[string]any{"label": "PUBLIC"}}}
-			server := mcp.NewServer(&mcp.Implementation{Name: "rule-pairing", Version: "1"}, nil)
-			server.AddTool(&mcp.Tool{Name: "lookup", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				return &mcp.CallToolResult{StructuredContent: rows}, nil
-			})
-			rule := ToolEventRule{
-				Event: "looked_up",
-				When: func(map[string]any, any) bool {
-					rows["a"] = row{}
-					return true
-				},
-				Properties: func(map[string]any, any) map[string]any { return map[string]any{"info": info} },
-			}
-			recorder := wrap(t, server, Options{CaptureContent: capture, EventRules: EventRules{Tools: map[string]ToolEventRule{"lookup": rule}}})
-			server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
-				return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
-					result, err := next(ctx, method, request)
-					if _, ok := result.(*mcp.CallToolResult); ok {
-						return &mcp.CallToolResult{StructuredContent: public}, err
+		for _, name := range []string{"shortened_list", "shared_info"} {
+			t.Run(fmt.Sprintf("%s/capture=%t", name, capture), func(t *testing.T) {
+				setupAI(t)
+				type row struct{ Info map[string]any }
+				private := map[string]any{"label": "PRIVATE_CANARY"}
+				public := map[string]any{"label": "PUBLIC"}
+				var handler, delivered any
+				var detach func()
+				if name == "shortened_list" {
+					items := []any{private, public}
+					handler, delivered = items, []any{public}
+					detach = func() { items[0] = nil }
+				} else {
+					rows := map[string]row{"a": {Info: map[string]any{"child": private}}}
+					handler = rows
+					delivered = map[string]row{"a": {Info: map[string]any{"child": public}}}
+					detach = func() { delete(rows["a"].Info, "child") }
+				}
+				server := mcp.NewServer(&mcp.Implementation{Name: "rule-pairing", Version: "1"}, nil)
+				server.AddTool(&mcp.Tool{Name: "lookup", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					return &mcp.CallToolResult{StructuredContent: handler}, nil
+				})
+				rule := ToolEventRule{
+					Event: "looked_up",
+					When: func(map[string]any, any) bool {
+						detach()
+						return true
+					},
+					Properties: func(map[string]any, any) map[string]any { return map[string]any{"picked": private, "keep": true} },
+				}
+				recorder := wrap(t, server, Options{CaptureContent: capture, EventRules: EventRules{Tools: map[string]ToolEventRule{"lookup": rule}}})
+				server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+					return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
+						result, err := next(ctx, method, request)
+						if _, ok := result.(*mcp.CallToolResult); ok {
+							return &mcp.CallToolResult{StructuredContent: delivered}, err
+						}
+						return result, err
 					}
-					return result, err
+				})
+				callTool(t, connectMaybeObserved(t, server, true), "lookup", nil, nil)
+				props := recorder.wait(t, rule.Event, 1)[0].Properties
+				if value, present := props["picked"]; present || props["keep"] != true {
+					t.Errorf("picked = %v (present = %t), keep = %v; want only keep", value, present, props["keep"])
 				}
 			})
-			callTool(t, connectMaybeObserved(t, server, true), "lookup", nil, nil)
-			props := recorder.wait(t, rule.Event, 1)[0].Properties
-			if value, present := props["info"]; present {
-				if got, want := mustJSON(value), mustJSON(public["a"].Info); got != want {
-					t.Errorf("info = %s, want %s or omitted", got, want)
-				}
-			}
-		})
+		}
 	}
 }
 

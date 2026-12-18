@@ -205,7 +205,7 @@
         "edits": [],
         "returns": { "picked": { "$ref": "handler.secret" } }
       },
-      "expect": { "properties": { "picked": { "public": "ok" } } }
+      "expect": { "properties": {} }
     },
     {
       "id": "M4-masked-field-through-handler",
@@ -269,7 +269,7 @@
         "edits": [],
         "returns": { "picked": { "$ref": "handler.items.0" } }
       },
-      "expect": { "properties": { "picked": { "id": "a-public" } } }
+      "expect": { "properties": {} }
     },
     {
       "id": "M7-under-dropped-item",
@@ -349,7 +349,7 @@
         "edits": [],
         "returns": { "picked": { "$ref": "handler.items.1" } }
       },
-      "expect": { "properties": { "picked": { "id": "x-public" } } }
+      "expect": { "properties": {} }
     },
     {
       "id": "M20-middleware-added-key",
