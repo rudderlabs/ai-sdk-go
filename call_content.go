@@ -1443,7 +1443,7 @@ func (w *walk) seedPair(rv reflect.Value, captured any, depth int, omit bool) bo
 			return none
 		}
 	}
-	if !custom && w.pairing && !sameShape(rv, captured) {
+	if !custom && w.pairing && !sameShape(rv.Type(), captured) {
 		withheld = true
 	}
 	if stable {
@@ -1512,8 +1512,8 @@ func (w *walk) seedChildren(rv reflect.Value, captured any, depth int, omit bool
 		}
 		var matched map[string]bool
 		if len(m) != 0 {
-			elem := rv.Type().Elem().Kind()
-			deferValues := w.afterValues != nil && (elem == reflect.Struct || elem == reflect.Array)
+			elem := rv.Type().Elem()
+			deferValues := w.afterValues != nil && (elem.Kind() == reflect.Struct || elem.Kind() == reflect.Array)
 			if w.pairing {
 				matched = make(map[string]bool)
 			}
@@ -1530,12 +1530,12 @@ func (w *walk) seedChildren(rv reflect.Value, captured any, depth int, omit bool
 					}
 					if deferValues {
 						w.nodes++
+						if w.pairing && !sameShape(elem, child) {
+							w.unplaced = true
+							continue
+						}
+						value := it.Value()
 						w.afterValues = append(w.afterValues, func() {
-							value := rv.MapIndex(mapKey)
-							if !value.IsValid() {
-								w.unplaced = w.pairing
-								return
-							}
 							w.seedPair(value, child, depth+1, omit)
 						})
 					} else {
@@ -1638,14 +1638,14 @@ func (w *walk) spent() bool {
 
 // sameShape is whether captured can be what was delivered for a handler value: an object for a
 // map or struct, a list for a list. A value app code encodes pairs with any shape.
-func sameShape(rv reflect.Value, captured any) bool {
-	switch rv.Kind() {
+func sameShape(typ reflect.Type, captured any) bool {
+	switch typ.Kind() {
 	case reflect.Map, reflect.Struct:
 		_, object := captured.(map[string]any)
 		return object
 	case reflect.Slice, reflect.Array:
 		_, list := captured.([]any)
-		return list || plainItems(rv.Type().Elem())
+		return list || plainItems(typ.Elem())
 	}
 	return true
 }
