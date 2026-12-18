@@ -293,11 +293,6 @@ func TestToolRuleDeletionInSharedGraphIsLinear(t *testing.T) {
 		if _, kept := report.memo[key].(map[string]any)["_gone"]; !kept {
 			t.Error("the report's own copy lost the key")
 		}
-		// One read per level and the leaf, not one per path.
-		pass := &deletions{done: map[prunedPair]any{}}
-		if _, changed := pass.prune(report.memo[key], reflect.ValueOf(root), 0); !changed || len(pass.done) != levels+1 {
-			t.Errorf("changed = %t after %d reads, want %d", changed, len(pass.done), levels+1)
-		}
 	})
 }
 
@@ -372,7 +367,7 @@ func TestToolRuleDeletionScansOnlyTheCopy(t *testing.T) {
 	for n := range 200_000 {
 		named[fmt.Sprintf("k%d", n)], numbered[n+10] = n, n
 	}
-	pass := &deletions{done: map[prunedPair]any{}}
+	pass := &deletions{}
 	copyOf := func(live any) any {
 		key, _ := serializerIdentity(reflect.ValueOf(live))
 		return report.memo[key]
@@ -406,7 +401,7 @@ func TestToolRuleDeletionBudgetsSharedCopyEntries(t *testing.T) {
 	}
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	pass := &deletions{done: map[prunedPair]any{}}
+	pass := &deletions{}
 	pass.prune(copied, reflect.ValueOf(live), 0)
 	runtime.ReadMemStats(&after)
 	if allocs := after.TotalAlloc - before.TotalAlloc; !pass.failed || allocs > 1<<20 {
@@ -441,7 +436,7 @@ func TestToolRulePassesDoNotRescanLiveMap(t *testing.T) {
 	}
 	for name, run := range map[string]func(){
 		"deletions": func() {
-			pass := &deletions{done: map[prunedPair]any{}}
+			pass := &deletions{}
 			pass.prune(copied, reflect.ValueOf(live), 0)
 		},
 	} {

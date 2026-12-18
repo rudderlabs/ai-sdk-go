@@ -17,7 +17,7 @@ func captureRuleProperties(live map[string]any, sources *ruleSources, seeds ...c
 		if omitted[name] {
 			continue // Main's omission still counts toward event fit.
 		}
-		pass := deletions{done: map[prunedPair]any{}, layouts: layouts}
+		pass := deletions{layouts: layouts}
 		if sources != nil {
 			pass.matched = sources.keys
 		}
@@ -168,14 +168,8 @@ func walkRuleData(root reflect.Value, budget *int, lists bool, inspect func(stri
 type deletions struct {
 	layouts map[unsafe.Pointer]*layout
 	matched map[visit]map[string]bool
-	done    map[prunedPair]any
 	scanned int  // entries visited or copied across the pass
 	failed  bool // the budget ran out before every deletion was seen
-}
-
-type prunedPair struct {
-	copied unsafe.Pointer
-	live   visit
 }
 
 func (d *deletions) scan(entries int) bool {
@@ -187,7 +181,7 @@ func (d *deletions) scan(entries int) bool {
 	return true
 }
 
-func (d *deletions) prune(captured any, live reflect.Value, depth int) (out any, changed bool) {
+func (d *deletions) prune(captured any, live reflect.Value, depth int) (any, bool) {
 	if list, ok := captured.([]any); ok && d.listHasPayload(list) {
 		budget := maxWalkNodes - d.scanned
 		d.failed = !walkRuleData(live, &budget, true, func(name string, value reflect.Value) bool {
@@ -228,22 +222,8 @@ func (d *deletions) prune(captured any, live reflect.Value, depth int) (out any,
 		d.failed = true
 		return captured, false
 	}
-	pair := prunedPair{copied, key}
-	if key.ptr != nil {
-		if pruned, seen := d.done[pair]; seen {
-			if pruned == nil {
-				return captured, false
-			}
-			return pruned, true
-		}
-		defer func() {
-			d.done[pair] = nil
-			if changed {
-				d.done[pair] = out
-			}
-		}()
-	}
 	pruned := c
+	changed := false
 	set := func(name string, value any) {
 		if !changed {
 			if !d.scan(len(c)) {

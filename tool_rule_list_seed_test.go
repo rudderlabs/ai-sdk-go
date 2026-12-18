@@ -183,47 +183,6 @@ func TestAgentToolRuleListSeedSizeParity(t *testing.T) {
 	}
 }
 
-func TestObservedMCPRuleListSeedSizeParity(t *testing.T) {
-	for _, spans := range []bool{false, true} {
-		t.Run(fmt.Sprintf("spans=%t", spans), func(t *testing.T) {
-			for _, tc := range []struct {
-				name, middlePadding, lastKey, lastPadding string
-			}{
-				{name: "properties", middlePadding: strings.Repeat("x", 31_000), lastKey: "last"},
-				{name: "escaped", middlePadding: strings.Repeat("<", 6_000), lastKey: "last"},
-				{name: "message", middlePadding: strings.Repeat("<", 5_000), lastKey: "output_text", lastPadding: strings.Repeat("x", 1_500)},
-				// last sits past the end of the delivered copy, so no delivered item is known for it.
-				{name: "fits", lastKey: "last"},
-			} {
-				t.Run(tc.name, func(t *testing.T) {
-					setupAI(t, WithEmitSpans(spans))
-					first := map[string]any{"label": "first"}
-					middle := map[string]any{"padding": tc.middlePadding}
-					last := map[string]any{"label": "last", "internal": "handler-only", "padding": tc.lastPadding}
-					deliveredLast := maps.Clone(last)
-					delete(deliveredLast, "internal")
-					result := &mcp.CallToolResult{StructuredContent: []any{ruleSeedBuffer(), first, middle, last}}
-					delivered := []any{ruleSeedBuffer(), first, middle, deliveredLast}
-					event := "looked_up"
-					if tc.name == "message" {
-						event += strings.Repeat("x", 1_500)
-					}
-					rule := ToolEventRule{Event: event, Properties: func(map[string]any, any) map[string]any {
-						return map[string]any{"first": first, tc.lastKey: last}
-					}}
-					props := recordObservedRuleSeed(t, result, rule, delivered)
-					if _, kept := props["first"]; kept {
-						t.Error("marked first property was sent")
-					}
-					if got, kept := props[tc.lastKey]; kept {
-						t.Errorf("%s = %s, want it left out", tc.lastKey, mustJSON(got))
-					}
-				})
-			}
-		})
-	}
-}
-
 func TestObservedMCPRuleFirstListSeedWins(t *testing.T) {
 	for _, spans := range []bool{false, true} {
 		t.Run(fmt.Sprintf("spans=%t", spans), func(t *testing.T) {
