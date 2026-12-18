@@ -289,6 +289,7 @@ func TestObservedMCPRuleListSeedPositions(t *testing.T) {
 				{"nested", []any{buffer, map[string]any{"nested": public}, map[string]any{"nested": private}}, nil, public, ""},
 				{"later_real_seed", aliases{[]any{buffer, public, private}, []any{public}}, nil, public, ""},
 				{"earlier_real_seed", aliases{[]any{public}, []any{buffer, public, private}}, nil, public, `{"label":"PUBLIC"}`},
+				{"earlier_real_seed_after_when", aliases{[]any{public}, []any{buffer, public, private}}, nil, public, `{"label":"PUBLIC"}`},
 				{"native_bytes", []any{buffer, native}, nil, native, ""},
 				// Past the end of the delivered copy: no delivered item is known for it.
 				{"reordered", []any{buffer, one, two}, []any{buffer, two, one}, two, ""},
@@ -304,6 +305,9 @@ func TestObservedMCPRuleListSeedPositions(t *testing.T) {
 					rule := ToolEventRule{Event: "looked_up", Properties: func(map[string]any, any) map[string]any {
 						return map[string]any{"selected": selected}
 					}}
+					if tc.name == "earlier_real_seed_after_when" {
+						rule.When = func(map[string]any, any) bool { return true }
+					}
 					result := &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "done"}}, StructuredContent: tc.original}
 					props := recordObservedRuleSeed(t, result, rule, tc.delivered)
 					got := ""

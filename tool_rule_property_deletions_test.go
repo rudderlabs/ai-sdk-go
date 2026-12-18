@@ -392,9 +392,10 @@ func TestToolRuleDeletionBudgetsSharedCopyEntries(t *testing.T) {
 	for index := range 1_000 {
 		wide[fmt.Sprint(index)] = true
 	}
-	copied, live := make([]any, 1_000), make([]any, 1_000)
-	for index := range copied {
-		copied[index], live[index] = wide, map[string]any{}
+	copied, live := make(map[string]any, 1_000), make(map[string]any, 1_000)
+	for index := range 1_000 {
+		key := fmt.Sprint(index)
+		copied[key], live[key] = wide, map[string]any{}
 	}
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)

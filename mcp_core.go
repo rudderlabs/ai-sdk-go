@@ -1082,6 +1082,9 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 					source = original
 				}
 				w := &walk{memo: seed.memo, layouts: seed.layouts, pairing: original != nil, afterPairing: []func(){}}
+				if rule.When != nil {
+					w.afterValues = []func(){}
+				}
 				seedMCPResult(w, source, resultContent.whole)
 				seed.pairing = w
 			}
@@ -1332,6 +1335,11 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, seeds ...c
 	if rule.Properties != nil {
 		for _, seed := range seeds {
 			if w := seed.pairing; w != nil {
+				values := w.afterValues
+				w.afterValues = nil
+				for _, finish := range values {
+					finish()
+				}
 				pending := w.afterPairing
 				w.afterPairing = nil
 				for _, finish := range pending {

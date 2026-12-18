@@ -276,6 +276,7 @@ type walk struct {
 	// The delivered keys a paired handler map held. Other delivered keys are middleware-added.
 	matched map[visit]map[string]bool
 	// Work that only runs for an accepted MCP rule. Nil means there is no deferral.
+	afterValues  []func()
 	afterPairing []func()
 
 	budget bool // the walk keeps at most maxWalkNodes values of each captured value
@@ -1418,6 +1419,10 @@ func (w *walk) seedPair(rv reflect.Value, captured any, depth int, omit bool) bo
 		return w.pairing
 	}
 	w.nodes++
+	if w.afterValues != nil && !rv.CanAddr() && (rv.Kind() == reflect.Struct || rv.Kind() == reflect.Array) {
+		w.afterValues = append(w.afterValues, func() { w.seedPair(rv, captured, depth, omit) })
+		return false
+	}
 	_, withheld := captured.(undelivered)
 	target, custom := customTarget(rv)
 	var key visit
@@ -1507,6 +1512,8 @@ func (w *walk) seedChildren(rv reflect.Value, captured any, depth int, omit bool
 		}
 		var matched map[string]bool
 		if len(m) != 0 {
+			elem := rv.Type().Elem().Kind()
+			deferValues := w.afterValues != nil && (elem == reflect.Struct || elem == reflect.Array)
 			if w.pairing {
 				matched = make(map[string]bool)
 			}
@@ -1515,12 +1522,25 @@ func (w *walk) seedChildren(rv reflect.Value, captured any, depth int, omit bool
 					w.memo[key] = seedValue(captured, true)
 					return
 				}
-				name, named := jsonKeyName(it.Key())
+				mapKey := it.Key()
+				name, named := jsonKeyName(mapKey)
 				if child, present := m[name]; named && present {
 					if matched != nil {
 						matched[name] = true
 					}
-					w.seedPair(it.Value(), child, depth+1, omit)
+					if deferValues {
+						w.nodes++
+						w.afterValues = append(w.afterValues, func() {
+							value := rv.MapIndex(mapKey)
+							if !value.IsValid() {
+								w.unplaced = w.pairing
+								return
+							}
+							w.seedPair(value, child, depth+1, omit)
+						})
+					} else {
+						w.seedPair(it.Value(), child, depth+1, omit)
+					}
 				} else if w.pairing {
 					w.nodes++
 				}
@@ -1698,14 +1718,8 @@ func (d *deletions) scan(entries int) bool {
 }
 
 func (d *deletions) prune(captured any, live reflect.Value, depth int) (out any, changed bool) {
-	var at unsafe.Pointer
-	switch c := captured.(type) {
-	case map[string]any:
-		at = reflect.ValueOf(c).UnsafePointer()
-	case []any:
-		at = reflect.ValueOf(c).UnsafePointer()
-	}
-	if at == nil || depth >= maxWalkDepth || d.failed {
+	c, ok := captured.(map[string]any)
+	if !ok || c == nil || depth >= maxWalkDepth || d.failed {
 		return captured, false
 	}
 	// App serializer output is not the value's own keys: it is kept as captured.
@@ -1728,7 +1742,7 @@ func (d *deletions) prune(captured any, live reflect.Value, depth int) (out any,
 		}
 		live = live.Elem()
 	}
-	pair := prunedPair{at, key}
+	pair := prunedPair{reflect.ValueOf(c).UnsafePointer(), key}
 	if key.ptr != nil {
 		if pruned, seen := d.done[pair]; seen {
 			if pruned == nil {
@@ -1743,107 +1757,80 @@ func (d *deletions) prune(captured any, live reflect.Value, depth int) (out any,
 			}
 		}()
 	}
-	switch c := captured.(type) {
-	case map[string]any:
-		pruned := c
-		set := func(name string, value any) {
-			if !changed {
-				if !d.scan(len(c)) {
-					return
-				}
-				pruned, changed = maps.Clone(c), true
-			}
-			if value == nil {
-				delete(pruned, name)
-			} else {
-				pruned[name] = value
-			}
-		}
-		switch live.Kind() {
-		case reflect.Map:
-			keys := reflect.New(live.Type().Key()).Elem()
-			if keys.Kind() != reflect.String && keys.Type().Implements(textType) {
-				return captured, false // app code names its keys
-			}
+	pruned := c
+	set := func(name string, value any) {
+		if !changed {
 			if !d.scan(len(c)) {
-				return captured, false
+				return
 			}
-			holds := func(name string) reflect.Value { return mapIndexByName(live, keys, name) }
-			if keys.Kind() == reflect.Interface {
-				if !d.scan(live.Len()) {
-					return captured, false
-				}
-				index := make(map[string]reflect.Value)
-				for it := live.MapRange(); it.Next(); {
-					if name, named := mapKey(it.Key()); named {
-						if _, present := c[name]; present || name == "uri" {
-							index[name] = it.Value()
-						}
-					}
-				}
-				holds = func(name string) reflect.Value { return index[name] }
-			}
-			matched, paired := d.matched[key]
-			for name, child := range c {
-				if d.failed {
-					return captured, false
-				}
-				if held := holds(name); held.IsValid() {
-					if value, cut := d.prune(child, held, depth+1); cut {
-						set(name, value)
-					}
-					continue
-				}
-				inlined := name == "mime_type" && c["type"] == "blob" && holds("uri").IsValid()
-				if !inlined && (!paired || matched[name]) && (name != "NaN" || !keys.CanFloat()) {
-					set(name, nil)
-				}
-			}
-		case reflect.Struct:
-			fields := cachedJSONFields(live.Type())
-			if !d.scan(len(fields)) {
-				return captured, false
-			}
-			for _, f := range fields {
-				if d.failed {
-					return captured, false
-				}
-				if child, present := c[f.name]; present {
-					if value, cut := d.prune(child, fieldAt(live, f.index), depth+1); cut {
-						set(f.name, value)
-					}
-				}
-			}
+			pruned, changed = maps.Clone(c), true
 		}
-		if d.failed {
-			return captured, false
+		if value == nil {
+			delete(pruned, name)
+		} else {
+			pruned[name] = value
 		}
-		return pruned, changed
-	case []any:
-		if (live.Kind() != reflect.Slice && live.Kind() != reflect.Array) || live.Len() != len(c) || plainItems(live.Type().Elem()) {
-			return captured, false
+	}
+	switch live.Kind() {
+	case reflect.Map:
+		keys := reflect.New(live.Type().Key()).Elem()
+		if keys.Kind() != reflect.String && keys.Type().Implements(textType) {
+			return captured, false // app code names its keys
 		}
 		if !d.scan(len(c)) {
 			return captured, false
 		}
-		pruned := c
-		for index, child := range c {
-			if value, cut := d.prune(child, live.Index(index), depth+1); cut {
-				if !changed {
-					if !d.scan(len(c)) {
-						return captured, false
-					}
-					pruned, changed = slices.Clone(c), true
-				}
-				pruned[index] = value
+		holds := func(name string) reflect.Value { return mapIndexByName(live, keys, name) }
+		if keys.Kind() == reflect.Interface {
+			if !d.scan(live.Len()) {
+				return captured, false
 			}
+			index := make(map[string]reflect.Value)
+			for it := live.MapRange(); it.Next(); {
+				if name, named := mapKey(it.Key()); named {
+					if _, present := c[name]; present || name == "uri" {
+						index[name] = it.Value()
+					}
+				}
+			}
+			holds = func(name string) reflect.Value { return index[name] }
+		}
+		matched, paired := d.matched[key]
+		for name, child := range c {
 			if d.failed {
 				return captured, false
 			}
+			if held := holds(name); held.IsValid() {
+				if value, cut := d.prune(child, held, depth+1); cut {
+					set(name, value)
+				}
+				continue
+			}
+			inlined := name == "mime_type" && c["type"] == "blob" && holds("uri").IsValid()
+			if !inlined && (!paired || matched[name]) && (name != "NaN" || !keys.CanFloat()) {
+				set(name, nil)
+			}
 		}
-		return pruned, changed
+	case reflect.Struct:
+		fields := cachedJSONFields(live.Type())
+		if !d.scan(len(fields)) {
+			return captured, false
+		}
+		for _, f := range fields {
+			if d.failed {
+				return captured, false
+			}
+			if child, present := c[f.name]; present {
+				if value, cut := d.prune(child, fieldAt(live, f.index), depth+1); cut {
+					set(f.name, value)
+				}
+			}
+		}
 	}
-	return captured, false
+	if d.failed {
+		return captured, false
+	}
+	return pruned, changed
 }
 
 func mapIndexByName(live, key reflect.Value, name string) reflect.Value {
