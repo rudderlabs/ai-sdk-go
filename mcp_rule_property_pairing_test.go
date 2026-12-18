@@ -67,7 +67,7 @@ func TestObservedMCPRuleWithoutPropertiesWalksNothing(t *testing.T) {
 	setupAI(t)
 	count := func(rule *ToolEventRule, sends bool) int {
 		calls := 0
-		rows := make([]any, 25_000)
+		rows := make([]any, 1_000)
 		for n := range rows {
 			rows[n] = map[string]any{"n": n}
 		}
@@ -106,12 +106,13 @@ func TestObservedMCPRuleWithoutPropertiesWalksNothing(t *testing.T) {
 // follows them is still paired within the node budget.
 func TestObservedMCPRuleSkipsScalarLists(t *testing.T) {
 	setupAI(t)
+	smallBudget(t)
 	user := map[string]any{"name": "Ada"}
 	structured := &struct {
 		Bytes   []byte         `json:"bytes"`
 		Numbers []float64      `json:"numbers"`
 		User    map[string]any `json:"user"`
-	}{make([]byte, 4*maxWalkNodes), make([]float64, 3*maxWalkNodes/2), user} // under the observer's 1 MiB body limit
+	}{make([]byte, maxWalkNodes+1), make([]float64, maxWalkNodes+1), user} // each list alone is over the node budget
 	props := ruleSeedProperties(t, structured, nil, func(map[string]any, any) map[string]any {
 		return map[string]any{"user": user}
 	})
