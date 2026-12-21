@@ -8,6 +8,7 @@ import (
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	rudderstackai "github.com/rudderlabs/ai-sdk-go"
+	"github.com/rudderlabs/ai-sdk-go/internal/hook"
 )
 
 func TestMCPGoResolveToolName(t *testing.T) {
@@ -36,6 +37,8 @@ func TestMCPGoResolveToolName(t *testing.T) {
 		}
 	})
 	t.Run("panic", func(t *testing.T) {
+		hook.Reset()
+		t.Cleanup(hook.Reset)
 		s := workspaceServer(t.Name(), nil)
 		r := wrap(t, s, Options{ResolveToolName: func(string, map[string]any) string { panic("callback failed") }})
 		var seen []rudderstackai.ErrorInfo

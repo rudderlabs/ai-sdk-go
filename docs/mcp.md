@@ -1,6 +1,6 @@
 # MCP servers
 
-Track which AI clients call your MCP server, their tools, outcomes and customers. The agents are the users. By default, server events never carry tool arguments (see the opt-in `ResolveToolName`), results, resource contents, prompt text or elicitation answers. The SDK reads no argument value itself; only your `ResolveToolName` callback does, and only its returned tool name is sent.
+Track which AI clients call your MCP server, their tools, outcomes and customers. The agents are the users. By default, server events never carry tool arguments (see the opt-in `ResolveToolName`), results, resource contents, prompt text or elicitation answers. The SDK reads argument values only for `retry_count` and `invalid_arguments`, and sends none on its own: only the name your callback returns.
 
 | MCP library | Package | Entry point | Protocol revisions |
 | --- | --- | --- | --- |
