@@ -1,6 +1,6 @@
 # MCP servers
 
-Track which AI clients call your MCP server, their tools, outcomes and customers. The agents are the users. Server events never carry tool arguments, results, resource contents, prompt text or elicitation answers. The SDK reads no argument value itself; only your `ResolveToolName` callback does, and only its returned tool name is sent.
+Track which AI clients call your MCP server, their tools, outcomes and customers. The agents are the users. By default, server events never carry tool arguments (see the opt-in `ResolveToolName`), results, resource contents, prompt text or elicitation answers. The SDK reads no argument value itself; only your `ResolveToolName` callback does, and only its returned tool name is sent.
 
 | MCP library | Package | Entry point | Protocol revisions |
 | --- | --- | --- | --- |
@@ -116,7 +116,7 @@ MCP tool results reuse the written wire message after a successful write; a fail
 | `ClientInfo`         | none       | `func(ctx, *auth.TokenInfo) (name, version string)`; `func(ctx) (name, version string)` on mcp-go. Resolves after initialize, metadata and session state, before remembered clients; panics are swallowed. |
 | `ClientInfoFallback` | User-Agent | Same signature as `ClientInfo`. Resolves only after all earlier sources, including `ClientInfo`, provide no known client (remembered clients take precedence only on non-initialize requests); panics are swallowed. Without a result, HTTP requests fall back to the User-Agent. Feeds `mcp_client_seen` under the same conditions as `ClientInfo`. |
 | `ClassifyToolError`  | none       | `func(toolName string, result *mcp.CallToolResult) string` using the wrapper's MCP library. Classifies tool error results; invalid values and panics fall back to status hints and validation. |
-| `ResolveToolName`    | none       | `func(toolName string, args map[string]any) string`. For a server whose run tools take the real tool's name as an argument: called once per `tools/call` of a registered tool, before it runs, with the arguments it receives (without `request_context`). The result is sent as `resolved_tool_name`. Empty and panics send nothing. |
+| `ResolveToolName`    | none       | `func(toolName string, args map[string]any) string`. For a server whose run tools take the real tool's name as an argument: called once per `tools/call` of a registered tool with a copy of the call's arguments as sent (without the injected `request_context`). The result is sent as `resolved_tool_name`. Empty and panics send nothing. |
 | `EventRules`         | none       | Declared tool events. Names starting with `ai_` or `mcp_` are rejected.                                                                                                          |
 | `RequestContext`     | off        | `Enabled: true` injects `request_context`; `Intents` and `DisableUserSentiment` apply only when enabled.                                                                          |
 | `ClientSeenWindow`   | 24 hours   | Window in which a (client, OAuth client, user) is reported once by `mcp_client_seen`, per server name and process.                                                                                               |

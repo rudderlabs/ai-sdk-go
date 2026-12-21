@@ -125,7 +125,7 @@ type Options struct {
 	ClassifyToolError func(toolName string, result *mcp.CallToolResult) string
 	// ResolveToolName names the tool a registered tool dispatches to (a run tool that takes the real
 	// tool's name as an argument), sent as resolved_tool_name on mcp_tool_called. Called once per
-	// tools/call of a registered tool, before it runs, with the arguments it receives (without
+	// tools/call of a registered tool with a copy of the call's arguments as sent (without the injected
 	// request_context). Empty sends nothing; a value outside [A-Za-z0-9_./-]{1,128} or masked by the
 	// built-in rules is sent as "unknown". Panics are swallowed.
 	ResolveToolName func(toolName string, args map[string]any) string
