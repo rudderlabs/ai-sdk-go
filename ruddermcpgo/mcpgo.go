@@ -68,6 +68,9 @@ type Options struct {
 	ClientInfoFallback func(ctx context.Context) (name, version string)
 	// ClassifyToolError classifies isError results using spec MCP categories.
 	ClassifyToolError func(toolName string, result *mcp.CallToolResult) string
+	// ResolveToolName names the tool a registered tool dispatches to, sent as resolved_tool_name on
+	// mcp_tool_called; see rudderstackai.Options.ResolveToolName.
+	ResolveToolName func(toolName string, args map[string]any) string
 	// EventRules declares tool events. Names starting with "ai_" or "mcp_" are rejected.
 	EventRules rudderstackai.EventRules
 	// RequestContext configures the optional request_context argument, off by default.
@@ -113,7 +116,7 @@ func (o Options) root() rudderstackai.Options {
 		Analytics: o.Analytics, EventRules: o.EventRules, RequestContext: o.RequestContext,
 		ClientSeenWindow: o.ClientSeenWindow, CaptureContent: o.CaptureContent, ContentCapture: o.ContentCapture,
 		CapabilityRequests: o.CapabilityRequests, FeedbackRequests: o.FeedbackRequests, MCPEvents: o.MCPEvents, Transport: o.Transport,
-		ServerName: o.ServerName, Redact: o.Redact, DisableRedaction: o.DisableRedaction,
+		ServerName: o.ServerName, Redact: o.Redact, DisableRedaction: o.DisableRedaction, ResolveToolName: o.ResolveToolName,
 	}
 	if o.Identify != nil {
 		identify := o.Identify

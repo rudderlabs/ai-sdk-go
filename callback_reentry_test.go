@@ -154,7 +154,7 @@ func TestSDK6111MCPMapEvictionReenter(t *testing.T) {
 }
 
 func TestSDK6111MCPCallbacksReenter(t *testing.T) {
-	for _, kind := range []string{"identify", "client_info", "client_info_fallback", "tool_error", "mcp_redact"} {
+	for _, kind := range []string{"identify", "client_info", "client_info_fallback", "tool_error", "resolve_tool_name", "mcp_redact"} {
 		for _, threaded := range []bool{false, true} {
 			t.Run(kind+map[bool]string{false: "/same", true: "/goroutine"}[threaded], func(t *testing.T) {
 				setupAI(t)
@@ -177,6 +177,8 @@ func TestSDK6111MCPCallbacksReenter(t *testing.T) {
 					opts.ClientInfoFallback = func(context.Context, *auth.TokenInfo) (string, string) { invoke(); return "client", "1" }
 				case "tool_error":
 					opts.ClassifyToolError = func(string, *mcp.CallToolResult) string { invoke(); return "api_error" }
+				case "resolve_tool_name":
+					opts.ResolveToolName = func(string, map[string]any) string { invoke(); return "t" }
 				case "mcp_redact":
 					opts.Redact = func(text string) (string, error) { invoke(); return text, nil }
 				}

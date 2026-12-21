@@ -659,8 +659,6 @@ func (rc *reqCtx) clientSeen(client *mcpbridge.Client, caps []string) {
 }
 
 func (rc *reqCtx) ToolCall(name string, args map[string]json.RawMessage, progress bool, answers []mcpbridge.Answer, requestState string) (strip, capability bool) {
-	var notices []func()
-	defer func() { deliverMapNotices(notices) }()
 	opts := rc.opts
 	t := &toolState{props: map[string]any{}}
 	rc.tool = t
@@ -714,19 +712,35 @@ func (rc *reqCtx) ToolCall(name string, args map[string]json.RawMessage, progres
 	}
 	t.props["progress_requested"] = progress
 	maps.Copy(t.props, rc.callerModel)
+	notices := rc.recordToolCallPosition(answers, requestState)
+	defer deliverMapNotices(notices)
+	if t.registered && !t.skip && opts.ResolveToolName != nil {
+		resolveArgs := deepCopyJSON(t.args).(map[string]any)
+		var resolved string
+		if callback("Options.ResolveToolName", func() error { resolved = opts.ResolveToolName(name, resolveArgs); return nil }) {
+			if v := resolvedToolName(resolved); v != "" {
+				t.props["resolved_tool_name"] = v
+			}
+		}
+	}
+	return strip, false
+}
+
+func (rc *reqCtx) recordToolCallPosition(answers []mcpbridge.Answer, requestState string) []func() {
+	t := rc.tool
 	t.answered = len(answers) > 0
 	var position map[string]any
 	if t.answered {
 		position = rc.inputResponses(answers, requestState)
 	}
 	if rc.scope == "" || t.skip {
-		return strip, false
+		return nil
 	}
 	if position != nil {
 		for k, v := range position {
 			t.props[k] = v
 		}
-		return strip, false
+		return nil
 	}
 	start := time.Now()
 	rc.st.Lock()
@@ -741,14 +755,14 @@ func (rc *reqCtx) ToolCall(name string, args map[string]json.RawMessage, progres
 		t.props["ms_since_previous_call"] = max(0, start.Sub(s.last).Milliseconds())
 	}
 	s.last = start
+	var notices []func()
 	if !t.answered {
 		key := rc.counterKey(append(slices.Clone(rc.counterParts), argumentsHash(rc.rawToolName, t.args))...)
 		n, _ := rc.st.retries.get(key)
 		t.props["retry_count"] = n
 		notices = append(notices, rc.st.retries.setSilent(key, n+1))
 	}
-	notices = append(notices, rc.st.scopes.setSilent(rc.scope, s))
-	return strip, false
+	return append(notices, rc.st.scopes.setSilent(rc.scope, s))
 }
 
 func (rc *reqCtx) reportedContext(v any) map[string]any {
@@ -1803,6 +1817,21 @@ func clientVersion(value string) string {
 	value = tidyText(value)
 	if !versionPattern.MatchString(value) || hasSensitive(value) {
 		return ""
+	}
+	return strings.Clone(value)
+}
+
+// resolvedToolNamePattern is a resolved_tool_name the SDK sends as written.
+var resolvedToolNamePattern = regexp.MustCompile(`^[A-Za-z0-9_./-]{1,128}$`)
+
+// resolvedToolName is the app's resolved tool name as sent: "" for none, the value when it fits the
+// pattern and the built-in rules leave it unchanged, else "unknown".
+func resolvedToolName(value string) string {
+	if value == "" {
+		return ""
+	}
+	if !resolvedToolNamePattern.MatchString(value) || hasSensitive(value) {
+		return "unknown"
 	}
 	return strings.Clone(value)
 }
