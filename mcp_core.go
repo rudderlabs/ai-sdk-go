@@ -1083,12 +1083,16 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 		extra["error_type"] = "api_error"
 	default:
 		size := 0
-		if _, declared := rc.declaredRule(); declared && !failed {
+		if rule, declared := rc.declaredRule(); declared && !failed {
 			// Rule properties reuse this report's content instead of serializing again.
-			resultContent = captureResolved(o.Result, func(resolved any) { result = resolvedObject(resolved) })
+			resultContent = captureResolvedWith(o.Result, false, func(resolved any) { result = resolvedObject(resolved) }, nil, original == nil && rule.Properties != nil)
 			size = resultContent.size
-			if original == nil {
-				seedMCPResult(&walk{memo: resultContent.memo, layouts: resultContent.layouts}, o.Result, resultContent.whole)
+			source := o.Result
+			if original != nil {
+				source = original
+			}
+			if rule.Properties != nil {
+				seedMCPResult(&walk{memo: resultContent.memo, layouts: resultContent.layouts}, source, resultContent.whole)
 			}
 		} else {
 			// Nothing is stored: the base encoding gives the classification inputs and size.
@@ -1326,6 +1330,7 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, original a
 	}
 	args := rc.tool.args
 	value := toolResultValue(result)
+	observed := rule.Properties != nil && original != nil && len(captured) > 0 && captured[0].memo != nil
 	if rule.When != nil {
 		send := false
 		callback("ToolEventRule.When", func() error { send = rule.When(args, value); return nil })
@@ -1336,8 +1341,8 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, original a
 	p := map[string]any{}
 	var sources *ruleSources
 	if rule.Properties != nil {
-		if original != nil && len(captured) > 0 && captured[0].memo != nil {
-			sources = newRuleSources(args, value, original, captured[0], rule.When != nil)
+		if observed {
+			sources = newRuleSources(decodedRuleContainers(args, value, captured[0].whole, rule.When != nil), original, captured[0], rule.When != nil)
 		}
 		var out map[string]any
 		if callback("ToolEventRule.Properties", func() error { out = rule.Properties(args, value); return nil }) {
@@ -2077,7 +2082,7 @@ func mcpWireErrorType(code int) string {
 func seedMCPResult(w *walk, original, captured any) {
 	rv := reflect.ValueOf(original)
 	w.seed(rv, captured, 0)
-	m, _ := captured.(map[string]any)
+	m, _ := seedObject(captured)
 	visitMCPResultFields(rv, func(value reflect.Value, key string) { w.seed(value, m[key], 0) })
 }
 

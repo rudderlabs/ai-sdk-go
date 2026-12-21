@@ -301,8 +301,9 @@ type walk struct {
 	// A copy counts the values its resolve left out once each, where it first reaches them.
 	countsLeftOut bool
 	leftOut       map[unsafe.Pointer]bool
-	layoutsOn     bool                         // resolve records layouts; a report's copy keeps them in copiedLayouts
-	trackOpacity  bool                         // rule output keeps opacity without changing budget accounting
+	layoutsOn     bool // resolve records layouts; a report's copy keeps them in copiedLayouts
+	trackOpacity  bool // rule output keeps opacity without changing budget accounting
+	markOpaque    bool
 	orders        map[unsafe.Pointer]*mapOrder // a copy orders each resolved map with a layout once
 }
 
@@ -514,9 +515,18 @@ func (w *walk) strip(v any) (out any, keep bool) {
 	return w.typed(reflect.ValueOf(v))
 }
 
+// opaqueRuleMap marks an existing detached snapshot without keeping another layout or owner.
+type opaqueRuleMap map[string]any
+
 func (w *walk) stripOpaque(value any) (any, bool) {
 	out, keep := w.strip(value)
-	if object, ok := out.(map[string]any); ok && (w.layoutsOn || w.trackOpacity) {
+	if object, ok := out.(map[string]any); ok {
+		if w.markOpaque {
+			return opaqueRuleMap(object), keep
+		}
+		if !w.trackOpacity {
+			return out, keep
+		}
 		key := reflect.ValueOf(object).UnsafePointer()
 		lay := layout{opaque: true}
 		if current := w.copiedLayouts[key]; current != nil {
@@ -826,16 +836,16 @@ const holderDepth = 2
 // consume reads the resolved tree synchronously, for base wire-shaped callback inputs. The
 // report stores only the stripped snapshot; neither this tree nor its bytes survive the pass.
 func captureResolved(v any, consume func(any), seeds ...captureSeed) captureReport {
-	return captureResolvedWith(v, false, consume, seeds)
+	return captureResolvedWith(v, false, consume, seeds, false)
 }
 
 // captureValueFields is captureValue for a map whose values are separate captured values, such as
 // a tool call's arguments and result.
 func captureValueFields(v map[string]any) captureReport {
-	return captureResolvedWith(v, true, nil, nil)
+	return captureResolvedWith(v, true, nil, nil, false)
 }
 
-func captureResolvedWith(v any, fields bool, consume func(any), seeds []captureSeed) captureReport {
+func captureResolvedWith(v any, fields bool, consume func(any), seeds []captureSeed, markOpaque bool) captureReport {
 	defer enterCapture()()
 	// Whole, as on main: sizes, status and rule seeds read all of it. The walk is memoised, so
 	// linear in distinct containers; only the content copy below is budgeted.
@@ -885,7 +895,7 @@ func captureResolvedWith(v any, fields bool, consume func(any), seeds []captureS
 	// so the work is linear in distinct containers. The copies are whole: a later captured value
 	// that reuses one keeps its own budget.
 	shared := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true, layouts: w.layouts, layoutsOn: true,
-		copies: map[copyKey]copied{}}
+		copies: map[copyKey]copied{}, markOpaque: markOpaque}
 	memo := make(map[visit]any, len(w.memo))
 	for key, value := range w.memo {
 		memo[key], _ = shared.strip(value)
@@ -1398,13 +1408,6 @@ func (w *walk) seedPair(rv reflect.Value, captured any, depth int, omit bool) {
 	if !rv.IsValid() || depth >= maxWalkDepth {
 		return
 	}
-	sources := w.ruleSources
-	if sources != nil {
-		if sources.budget <= 0 {
-			return
-		}
-		sources.budget--
-	}
 	if target, custom := customTarget(rv); custom {
 		w.usedSerializer = true
 		if key, stable := serializerMemoIdentity(rv, target); stable {
@@ -1420,15 +1423,8 @@ func (w *walk) seedPair(rv reflect.Value, captured any, depth int, omit bool) {
 		}
 		return
 	}
-	key, stable := serializerIdentity(rv)
-	if sources != nil && rv.Kind() == reflect.Slice && rv.Cap() == 0 {
-		return
-	}
-	if stable {
+	if key, stable := serializerIdentity(rv); stable {
 		if _, seen := w.memo[key]; seen {
-			if sources != nil {
-				delete(sources.keys, key)
-			}
 			return
 		}
 		w.memo[key] = seedValue(captured, omit)
@@ -1439,58 +1435,25 @@ func (w *walk) seedPair(rv reflect.Value, captured any, depth int, omit bool) {
 			w.seedPair(rv.Elem(), captured, depth+1, omit)
 		}
 	case reflect.Map:
-		if m, ok := captured.(map[string]any); ok {
-			var present map[string]bool
-			witness := false
-			if sources != nil {
-				if len(m) > sources.budget || rv.Len() > sources.budget {
-					return
-				}
-				sources.budget -= rv.Len()
-				present = make(map[string]bool, min(len(m), rv.Len()))
-			}
+		if m, ok := seedObject(captured); ok {
 			for it := rv.MapRange(); it.Next(); {
 				// Only keys named without app code; a missing entry is never seeded as null.
 				if name, ok := jsonKeyName(it.Key()); ok {
-					if child, exists := m[name]; exists {
-						held := it.Value()
-						if present != nil {
-							present[name] = true
-							witness = witness || deliveryWitness(held, child)
-						}
-						w.seedPair(held, child, depth+1, omit)
-						if present != nil && !witness {
-							if held.Kind() == reflect.Interface && !held.IsNil() {
-								held = held.Elem()
-							}
-							id, _ := serializerIdentity(held)
-							witness = sources.keys[id] != nil
-						}
+					if child, exists := m[name]; exists && canSeedMapValue(rv.Type().Elem(), child) {
+						w.seedPair(it.Value(), child, depth+1, omit)
 					}
 				}
-			}
-			if witness && (!sources.gated || len(present) == len(m)) {
-				sources.keys[key] = present
 			}
 		}
 	case reflect.Struct:
-		if m, ok := captured.(map[string]any); ok {
+		if m, ok := seedObject(captured); ok {
 			for _, f := range cachedJSONFields(rv.Type()) {
-				if sources != nil {
-					if child, exists := m[f.name]; exists {
-						w.seedPair(fieldAt(rv, f.index), child, depth+1, omit)
-					}
-					continue
-				}
 				if fv, ok := jsonFieldValue(rv, f); ok {
 					w.seedPair(fv, m[f.name], depth+1, omit)
 				}
 			}
 		}
 	case reflect.Slice, reflect.Array:
-		if sources != nil {
-			return
-		}
 		if list, ok := captured.([]any); ok {
 			paired := min(rv.Len(), len(list))
 			firstSkipped := paired
@@ -1501,6 +1464,30 @@ func (w *walk) seedPair(rv reflect.Value, captured any, depth int, omit bool) {
 				w.seedPair(rv.Index(index), list[index], depth+1, omit || index >= firstSkipped)
 			}
 		}
+	}
+}
+
+func seedObject(value any) (map[string]any, bool) {
+	switch object := value.(type) {
+	case map[string]any:
+		return object, true
+	case opaqueRuleMap:
+		return map[string]any(object), true
+	default:
+		return nil, false
+	}
+}
+
+func canSeedMapValue(typ reflect.Type, wire any) bool {
+	switch typ.Kind() {
+	case reflect.Struct:
+		_, ok := seedObject(wire)
+		return ok
+	case reflect.Array:
+		_, ok := wire.([]any)
+		return ok
+	default:
+		return true
 	}
 }
 
@@ -1774,8 +1761,15 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 				return value, true
 			}
 		}
+		if w.ruleSources != nil && !w.ruleSources.canResolve(rv) {
+			w.propertySeedHits++
+			return nil, false
+		}
 	}
 	t := rv.Type()
+	if t == reflect.TypeFor[opaqueRuleMap]() {
+		return w.stripOpaque(map[string]any(rv.Interface().(opaqueRuleMap)))
+	}
 	if t == serializedType {
 		return w.stripOpaque(rv.Interface().(serialized).value)
 	}
@@ -2038,7 +2032,7 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		var lay *layout
 		count := false // whether the entries resolve left out count here
 		if !w.resolve {
-			if lay = w.layouts[rv.UnsafePointer()]; lay != nil && !lay.orderOnly {
+			if lay = w.layouts[rv.UnsafePointer()]; lay != nil && !lay.orderOnly && (len(lay.names) > 0 || lay.lead > 0) {
 				count = w.countLeftOut(rv.UnsafePointer()) != nil
 			}
 		}
@@ -2053,7 +2047,7 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 		} else if order == nil {
 			slices.SortFunc(entries, func(a, b mapEntry) int { return strings.Compare(a.name, b.name) })
 		}
-		if order == nil && lay != nil && !lay.orderOnly && (count || len(entries) > 0) {
+		if order == nil && lay != nil && !lay.orderOnly && (count || len(lay.names) > 0 && len(entries) > 0) {
 			// A resolved container: its entries in walk order, the ones it left out included,
 			// which count without being copied. An empty one whose left-out entries counted
 			// elsewhere has nothing to order, so its other references never read its layout.
@@ -2165,7 +2159,8 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 			m = inlineFree(m)
 		}
 		if w.resolve {
-			if !w.budget && !legacyValidMapKey(t.Key()) {
+			retainOriginal := !w.budget && !legacyValidMapKey(t.Key())
+			if retainOriginal {
 				lay := w.layouts[reflect.ValueOf(m).UnsafePointer()]
 				if lay == nil {
 					lay = &layout{}
@@ -2186,16 +2181,10 @@ func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
 				}
 				if lay != nil {
 					kept.lead = lay.lead
-					kept.opaque = lay.opaque
 				}
 				w.keepLayout(m, kept)
 			case lay != nil:
 				w.keepLayout(m, lay)
-			}
-		}
-		if w.trackOpacity {
-			if source := w.layouts[rv.UnsafePointer()]; source != nil && source.opaque {
-				w.keepLayout(m, source)
 			}
 		}
 		return stripMap(m), true
@@ -2702,6 +2691,9 @@ func trimInputMessages(messages []any, over int) ([]any, bool) {
 func (w *walk) isBytes(v any) bool {
 	if w.resolve {
 		return false
+	}
+	if object, ok := v.(opaqueRuleMap); ok {
+		v = map[string]any(object)
 	}
 	if isBytes(v) {
 		return true

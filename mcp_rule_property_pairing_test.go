@@ -202,7 +202,9 @@ func TestObservedMCPRuleEditsToDecodedInputsAreSent(t *testing.T) {
 	server.AddTool(&mcp.Tool{Name: "lookup", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "done"}}, StructuredContent: map[string]any{"user": map[string]any{"name": "Ada", "ssn": "123"}}}, nil
 	})
-	rule := ToolEventRule{Event: "looked_up", Properties: func(args map[string]any, result any) map[string]any {
+	rule := ToolEventRule{Event: "looked_up", When: func(args map[string]any, result any) bool {
+		return args["query"] == "original" && result.(map[string]any)["user"] != nil
+	}, Properties: func(args map[string]any, result any) map[string]any {
 		args["query"] = "edited"
 		user := result.(map[string]any)["user"].(map[string]any)
 		delete(user, "ssn")
@@ -218,6 +220,82 @@ func TestObservedMCPRuleEditsToDecodedInputsAreSent(t *testing.T) {
 	if got := mustJSON(props["sent_user"]); got != `{"name":"changed"}` {
 		t.Errorf("sent_user = %s, want the rule's edits", got)
 	}
+}
+
+func TestObservedMCPRuleScalarDeliveryWitness(t *testing.T) {
+	setupAI(t)
+	type count uint16
+	type label string
+	type enabled bool
+	for name, values := range map[string][2]any{
+		"int": {3, 4}, "named_uint": {count(3), count(4)}, "uint64": {uint64(1<<64 - 1), uint64(1<<64 - 2)},
+		"float32": {float32(0.1), float32(0.2)}, "float64": {3.5, 4.5},
+		"json_number":  {json.Number("9007199254740993"), json.Number("9007199254740992")},
+		"named_string": {label("Ada"), label("Grace")}, "named_bool": {enabled(false), enabled(true)},
+		"invalid_utf8": {label("\xff\xfe"), label("\xff")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			handler := map[string]any{"value": values[0]}
+			changed := map[string]any{"value": values[1]}
+			props := ruleSeedProperties(t, map[string]any{"handler": handler, "changed": changed},
+				map[string]any{"handler": handler, "changed": handler}, func(map[string]any, any) map[string]any {
+					return map[string]any{"handler": handler, "changed": changed}
+				})
+			want := mustJSON(handler)
+			if name == "invalid_utf8" {
+				want = `{"value":"��"}`
+			}
+			if got := mustJSON(props["handler"]); got != want {
+				t.Errorf("handler = %s, want %s", got, want)
+			}
+			if _, present := props["changed"]; present {
+				t.Error("a different scalar must not establish delivery")
+			}
+		})
+	}
+}
+
+func TestObservedMCPRuleDecodedListMediaMarkersAreObjectLocal(t *testing.T) {
+	eachSpans(t, func(t *testing.T, spans bool) {
+		setupAI(t, WithEmitSpans(spans))
+		result := &mcp.CallToolResult{StructuredContent: map[string]any{
+			"safe":   []any{map[string]any{"data": "public"}, map[string]any{"type": "image"}},
+			"unsafe": []any{map[string]any{"data": "PRIVATE_CANARY"}},
+		}}
+		rule := ToolEventRule{Event: "looked_up", Properties: func(_ map[string]any, decoded any) map[string]any {
+			props := decoded.(map[string]any)
+			item := props["unsafe"].([]any)[0].(map[string]any)
+			item["type"] = "image"
+			return props
+		}}
+		props := recordObservedRuleSeed(t, result, rule, nil)
+		if got, want := mustJSON(props["safe"]), `[{"data":"public"},{"type":"image"}]`; got != want {
+			t.Errorf("safe = %s, want %s", got, want)
+		}
+		if strings.Contains(mustJSON(props), "PRIVATE_CANARY") {
+			t.Error("a marker on the payload owner must still mask its payload")
+		}
+	})
+}
+
+func TestObservedMCPRuleKeepsDeliveredListsInPairedObjects(t *testing.T) {
+	eachSpans(t, func(t *testing.T, spans bool) {
+		setupAI(t, WithEmitSpans(spans))
+		item := map[string]any{"label": "public"}
+		preview := []any{"public", item}
+		user := map[string]any{"id": "u", "preview": preview, "tags": []string{"public"}}
+		props := ruleSeedProperties(t, user, nil, func(map[string]any, any) map[string]any {
+			return map[string]any{"user": user, "preview": preview, "item": item}
+		})
+		if got, want := mustJSON(props["user"]), mustJSON(user); got != want {
+			t.Errorf("user = %s, want %s", got, want)
+		}
+		for _, name := range []string{"preview", "item"} {
+			if _, present := props[name]; present {
+				t.Errorf("%s must not be independently paired by position", name)
+			}
+		}
+	})
 }
 
 func TestObservedMCPRulePastTheProofBudget(t *testing.T) {

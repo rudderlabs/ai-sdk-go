@@ -106,6 +106,49 @@ func TestToolRuleNewMediaMarkerDoesNotExposeCapturedPayload(t *testing.T) {
 	})
 }
 
+func TestToolRuleListMediaMarkersAreObjectLocal(t *testing.T) {
+	eachSpans(t, func(t *testing.T, spans bool) {
+		thumbnail := map[string]string{"mime_type": "image/png"}
+		stats := map[string]any{"data": "public stats"}
+		part := map[string]any{"data": "PRIVATE_CANARY"}
+		props := ruleDeletionProperties(t, spans, map[string]any{
+			"parts":        []any{thumbnail, map[string]any{"stats": stats}},
+			"unsafe_parts": []any{map[string]any{"part": part}},
+		}, func(args map[string]any, _ any) map[string]any {
+			parts := args["parts"].([]any)
+			parts[0], parts[1] = parts[1], parts[0]
+			part["mime_type"] = "image/png"
+			delete(part, "data")
+			return args
+		})
+		if got, want := mustJSON(props["parts"]), `[{"mime_type":"image/png"},{"stats":{"data":"public stats"}}]`; got != want {
+			t.Errorf("parts = %s, want %s", got, want)
+		}
+		if _, present := props["unsafe_parts"]; present {
+			t.Error("the new marker must also protect a capture-time payload deleted inside a list")
+		}
+	})
+}
+
+func TestToolRuleKeepsReplacedChildAndPrunesUnchangedChild(t *testing.T) {
+	eachSpans(t, func(t *testing.T, spans bool) {
+		for name, replacement := range map[string]any{"nil": nil, "typed_nil": map[string]any(nil), "scalar": "elsewhere", "list": []any{}} {
+			t.Run(name, func(t *testing.T) {
+				address := map[string]any{"city": "Pune"}
+				contact := map[string]any{"keep": true, "remove": true}
+				props := ruleDeletionProperties(t, spans, map[string]any{"address": address, "contact": contact}, func(args map[string]any, _ any) map[string]any {
+					args["address"] = replacement
+					delete(contact, "remove")
+					return map[string]any{"args": args}
+				})
+				if got, want := mustJSON(props["args"]), `{"address":{"city":"Pune"},"contact":{"keep":true}}`; got != want {
+					t.Errorf("args = %s, want %s", got, want)
+				}
+			})
+		}
+	})
+}
+
 func TestToolRuleReplacementDoesNotPruneSerializerOutput(t *testing.T) {
 	eachSpans(t, func(t *testing.T, spans bool) {
 		calls := 0
