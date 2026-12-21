@@ -714,6 +714,18 @@ func (rc *reqCtx) ToolCall(name string, args map[string]json.RawMessage, progres
 	}
 	t.props["progress_requested"] = progress
 	maps.Copy(t.props, rc.callerModel)
+	if t.registered && !t.skip && opts.ResolveToolName != nil {
+		resolveArgs := t.args
+		if resolveArgs == nil {
+			resolveArgs = map[string]any{}
+		}
+		var resolved string
+		if callback("Options.ResolveToolName", func() error { resolved = opts.ResolveToolName(name, resolveArgs); return nil }) {
+			if v := resolvedToolName(resolved); v != "" {
+				t.props["resolved_tool_name"] = v
+			}
+		}
+	}
 	t.answered = len(answers) > 0
 	var position map[string]any
 	if t.answered {
@@ -1805,6 +1817,21 @@ func clientVersion(value string) string {
 		return ""
 	}
 	return strings.Clone(value)
+}
+
+// resolvedToolNamePattern is a resolved_tool_name the SDK sends as written.
+var resolvedToolNamePattern = regexp.MustCompile(`^[A-Za-z0-9_./-]{1,128}$`)
+
+// resolvedToolName is the app's resolved tool name as sent: "" for none, the value when it fits the
+// pattern and the built-in rules leave it unchanged, else "unknown".
+func resolvedToolName(value string) string {
+	if value == "" {
+		return ""
+	}
+	if !resolvedToolNamePattern.MatchString(value) || hasSensitive(value) {
+		return "unknown"
+	}
+	return value
 }
 
 // tidyText removes Cc first, so a tab or newline joins its neighbors, then turns each run of
