@@ -161,8 +161,7 @@ func inlineFree(part map[string]any) map[string]any {
 	case "blob", "image-data", "file-data":
 		delete(part, "content")
 	case "uri":
-		uri, _ := part["uri"].(string)
-		if len(uri) >= 5 && strings.EqualFold(uri[:5], "data:") {
+		if uri, _ := part["uri"].(string); isDataURI(uri) {
 			delete(part, "uri")
 			part["type"] = "blob"
 			delete(part, "content")
@@ -175,6 +174,11 @@ func inlineFree(part map[string]any) map[string]any {
 		}
 	}
 	return part
+}
+
+func isDataURI(value any) bool {
+	uri, _ := value.(string)
+	return len(uri) >= 5 && strings.EqualFold(uri[:5], "data:")
 }
 
 // dataURIMime is the media type of a data: URI (data:image/png;base64,...), when it names one.
@@ -268,6 +272,7 @@ type walk struct {
 	propertySeedHits  int
 	propertyOmissions map[string]bool
 	rule              *ruleWalk
+	recordRuleBoxes   bool
 
 	budget bool // the walk keeps at most maxWalkNodes values of each captured value
 	fields bool // the root map holds separate captured values, each with its own budget
@@ -332,6 +337,8 @@ type layout struct {
 	refused   []string                 // the entries whose own value encoding/json rejects
 	written   map[string]reflect.Value // original entries resolution left out
 	items     []writtenItem            // original list items resolution left out
+
+	strippedURI bool
 }
 
 type writtenItem struct {
@@ -451,7 +458,7 @@ func (w *walk) enter(rv reflect.Value) (visit, bool) {
 			w.depth++
 			return key, true
 		}
-		key = visit{rv.UnsafePointer(), rv.Type(), 0}
+		key = visit{ptr: rv.UnsafePointer(), typ: rv.Type()}
 		if rv.Kind() == reflect.Slice {
 			key.n = rv.Len()
 		}
@@ -561,6 +568,7 @@ type captureSeed struct {
 	original, captured any
 	memo               map[visit]any
 	layouts            map[unsafe.Pointer]*layout // the layouts of the copies in memo
+	keepContainers     bool
 }
 
 type omitRuleSeed struct{ value any }
@@ -816,20 +824,22 @@ const holderDepth = 2
 // consume reads the resolved tree synchronously, for base wire-shaped callback inputs. The
 // report stores only the stripped snapshot; neither this tree nor its bytes survive the pass.
 func captureResolved(v any, consume func(any), seeds ...captureSeed) captureReport {
-	return captureResolvedWith(v, false, consume, seeds)
+	return captureResolvedWith(v, false, false, consume, seeds)
 }
 
 // captureValueFields is captureValue for a map whose values are separate captured values, such as
 // a tool call's arguments and result.
 func captureValueFields(v map[string]any) captureReport {
-	return captureResolvedWith(v, true, nil, nil)
+	return captureResolvedWith(v, true, false, nil, nil)
 }
 
-func captureResolvedWith(v any, fields bool, consume func(any), seeds []captureSeed) captureReport {
+func captureResolvedWith(v any, fields, ruleBoxes bool, consume func(any), seeds []captureSeed) captureReport {
 	defer enterCapture()()
 	// Whole, as on main: sizes, status and rule seeds read all of it. The walk is memoised, so
 	// linear in distinct containers; only the content copy below is budgeted.
-	resolved, w := resolveCapture(v, seeds, false, false)
+	w := newCaptureWalk(seeds, false, false)
+	w.recordRuleBoxes = ruleBoxes
+	resolved, _ := w.strip(v)
 	if consume != nil {
 		consume(resolved)
 	}
@@ -874,11 +884,23 @@ func captureResolvedWith(v any, fields bool, consume func(any), seeds []captureS
 	// One pass copies each memoised container once per depth and reuses the copy where it appears,
 	// so the work is linear in distinct containers. The copies are whole: a later captured value
 	// that reuses one keeps its own budget.
-	shared := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true, layouts: w.layouts, layoutsOn: true,
+	shared := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true, layouts: w.layouts, layoutsOn: true, recordRuleBoxes: ruleBoxes || consume != nil,
 		copies: map[copyKey]copied{}}
 	memo := make(map[visit]any, len(w.memo))
 	for key, value := range w.memo {
-		memo[key], _ = shared.strip(value)
+		copied, keep := shared.strip(value)
+		memo[key] = seedValue(copied, key.ptr == nil && (!keep || shared.isBytes(copied)))
+	}
+	if ruleBoxes && len(w.rawMemo) != 0 {
+		depths := make(map[visit]int)
+		for at, value := range w.rawMemo {
+			if depth, seen := depths[at.visit]; value.keep && (!seen || at.depth < depth) {
+				depths[at.visit] = at.depth
+			}
+		}
+		for key, depth := range depths {
+			memo[key], _ = shared.strip(w.rawMemo[copyKey{key, depth}].out)
+		}
 	}
 	var whole any
 	if consume != nil { // only an MCP result seeds rule properties from its whole copy
@@ -1714,7 +1736,11 @@ func (w *walk) captureTyped(rv reflect.Value) (out any, keep bool) {
 	w.rejected = false
 	w.written = nil
 	if w.serializers && w.decoded == 0 {
-		if key, stable := serializerIdentity(rv); stable {
+		key, stable := serializerIdentity(rv)
+		if w.rule != nil && ruleContainer(rv) {
+			key, stable = ruleIdentity(rv)
+		}
+		if stable {
 			if value, seen := w.lookupMemo(key); seen {
 				return value, true
 			}
@@ -1782,6 +1808,9 @@ func (w *walk) captureTyped(rv reflect.Value) (out any, keep bool) {
 	}
 	key, ok := w.enter(rv)
 	if !ok {
+		if w.rule != nil && w.rule.handler != nil {
+			w.rule.depthCuts++
+		}
 		w.omitted = true
 		w.incomplete = true
 		return nil, false
@@ -1816,6 +1845,11 @@ func (w *walk) captureTyped(rv reflect.Value) (out any, keep bool) {
 	case reflect.Pointer, reflect.Interface:
 		if rv.IsNil() {
 			return nil, true
+		}
+		if w.resolve && w.decoded == 0 && (w.rule != nil || w.recordRuleBoxes) {
+			if id, ok := boxedRuleID(rv); ok {
+				return w.captureRuleBox(rv, id)
+			}
 		}
 		return w.typed(rv.Elem())
 	case reflect.String:
@@ -2100,7 +2134,9 @@ func (w *walk) captureTyped(rv reflect.Value) (out any, keep bool) {
 			w.omitted = true
 			return nil, false
 		}
+		strippedURI := false
 		if !w.resolve && !w.legacy {
+			strippedURI = w.recordRuleBoxes && m["type"] == "uri" && isDataURI(m["uri"])
 			m = inlineFree(m)
 		}
 		if w.resolve {
@@ -2129,6 +2165,15 @@ func (w *walk) captureTyped(rv reflect.Value) (out any, keep bool) {
 				w.keepLayout(m, kept)
 			case lay != nil:
 				w.keepLayout(m, lay)
+			}
+			if strippedURI {
+				key := reflect.ValueOf(m).UnsafePointer()
+				kept := layout{strippedURI: true}
+				if existing := w.copiedLayouts[key]; existing != nil {
+					kept = *existing
+					kept.strippedURI = true
+				}
+				w.keepLayout(m, &kept)
 			}
 		}
 		return stripMap(m), true

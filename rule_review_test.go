@@ -18,6 +18,11 @@ func eachRuleCapture(t *testing.T, run func(*testing.T, bool)) {
 
 func reviewObservedRule(t *testing.T, capture bool, handler, delivered any, args map[string]any, rule ToolEventRule) map[string]any {
 	t.Helper()
+	return runReviewObservedRule(t, capture, handler, delivered, args, rule).wait(t, "looked_up", 1)[0].Properties
+}
+
+func runReviewObservedRule(t *testing.T, capture bool, handler, delivered any, args map[string]any, rule ToolEventRule) *recorder {
+	t.Helper()
 	server := mcp.NewServer(&mcp.Implementation{Name: "review", Version: "1"}, nil)
 	server.AddTool(&mcp.Tool{Name: "lookup", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return &mcp.CallToolResult{StructuredContent: handler}, nil
@@ -36,7 +41,7 @@ func reviewObservedRule(t *testing.T, capture bool, handler, delivered any, args
 		})
 	}
 	callTool(t, connectMaybeObserved(t, server, true), "lookup", args, nil)
-	return rec.wait(t, rule.Event, 1)[0].Properties
+	return rec
 }
 
 func TestRuleReviewListAlias(t *testing.T) {
@@ -113,8 +118,9 @@ func TestRuleReviewVetoDoesNotRunIsZero(t *testing.T) {
 func TestRuleReviewOmittedSeedSpendsBudget(t *testing.T) {
 	eachRuleCapture(t, func(t *testing.T, capture bool) {
 		setupAI(t)
+		smallBudget(t)
 		first, saved := map[string]any{"id": "one"}, map[string]any{"id": "two"}
-		props := reviewObservedRule(t, capture, []any{first, saved}, []any{ruleSeedBuffer(), make([]string, 100010), make([]string, 100010)}, nil, ToolEventRule{
+		props := reviewObservedRule(t, capture, []any{first, saved}, []any{ruleSeedBuffer(), make([]string, maxWalkNodes+10), make([]string, maxWalkNodes+10)}, nil, ToolEventRule{
 			Properties: func(map[string]any, any) map[string]any {
 				return map[string]any{"a_padding": saved, "z_tail": "PRIVATE_CANARY"}
 			},

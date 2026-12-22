@@ -730,6 +730,7 @@ type recordedTool struct {
 	errorType                                           string
 	duration                                            *time.Duration
 	args, result                                        any
+	argsBeforeName                                      bool
 	argsContent, resultContent                          captureReport
 	hasResult, settled, fired                           bool
 	ruleOutcome                                         *toolRuleOutcome
@@ -2178,9 +2179,9 @@ func (i *Interaction) recordToolCalls(fromSpan, outputFailure bool, calls ...Too
 		}
 		captured := make([]captureReport, len(calls))
 		for n, call := range calls {
-			_, rule := cfg().toolRules[names[n]]
-			if captureOn || rule {
-				captured[n] = captureValueFields(map[string]any{"args": call.Args, "result": call.Result})
+			rule, declared := cfg().toolRules[names[n]]
+			if captureOn || declared {
+				captured[n] = captureResolvedWith(map[string]any{"args": call.Args, "result": call.Result}, true, rule.Properties != nil, nil, nil)
 			}
 		}
 		var fire []*recordedTool
@@ -2267,6 +2268,7 @@ func (i *Interaction) recordToolCalls(fromSpan, outputFailure bool, calls ...Too
 			fillString(&tool.agentName, call.AgentName)
 			if tool.args == nil {
 				tool.args = call.Args
+				tool.argsBeforeName = tool.name == ""
 				m, _ := captured[n].value.(map[string]any)
 				tool.argsContent = captureReport{value: m["args"], size: captured[n].sizes["args"], memo: captured[n].memo, layouts: captured[n].layouts}
 			}
@@ -2333,15 +2335,15 @@ func (i *Interaction) recordToolResult(id string, result ToolResult, hasResult, 
 			f.fold(result.Error, result.ErrorType, result.Duration)
 			i.foldedByID[id] = f
 		}
-		needed := false
+		needed, ruleBoxes := false, false
 		if tool != nil && !i.ended && !tool.capped {
-			_, rule := cfg().toolRules[first(tool.rawName, tool.name)]
-			needed = i.capture.Any || rule
+			rule, declared := cfg().toolRules[first(tool.rawName, tool.name)]
+			needed, ruleBoxes = i.capture.Any || declared, rule.Properties != nil
 		}
 		i.mu.Unlock()
 		var content captureReport
 		if needed && hasResult {
-			content = captureValue(result.Result)
+			content = captureResolvedWith(result.Result, false, ruleBoxes, nil, nil)
 		}
 		i.mu.Lock()
 		if tool != nil && tool.capped {
@@ -2551,7 +2553,9 @@ func evaluateToolRule(rule ToolEventRule, t recordedTool, capture capture.Resolv
 			}
 		}
 	}
-	properties, omitted := captureRuleProperties(custom, nil, captureSeed{memo: t.argsContent.memo, layouts: t.argsContent.layouts}, captureSeed{memo: t.resultContent.memo, layouts: t.resultContent.layouts})
+	properties, omitted := captureRuleProperties(custom, nil,
+		captureSeed{memo: t.argsContent.memo, layouts: t.argsContent.layouts, keepContainers: t.argsBeforeName},
+		captureSeed{memo: t.resultContent.memo, layouts: t.resultContent.layouts})
 	resultSize := -1
 	if t.hasResult {
 		resultSize = t.resultContent.size
