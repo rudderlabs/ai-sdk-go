@@ -2,10 +2,8 @@ package rudderstackai
 
 import (
 	"maps"
-	"math"
 	"reflect"
 	"slices"
-	"sort"
 )
 
 var (
@@ -14,10 +12,9 @@ var (
 )
 
 type rulePrior struct {
-	value                       any
-	node                        *handlerNode
-	seeded, fromArgs, unchanged bool
-	present                     bool
+	value            any
+	node             *handlerNode
+	seeded, fromArgs bool
 }
 
 type ruleValue struct {
@@ -57,38 +54,9 @@ func captureRuleProperties(properties map[string]any, handler *handlerRecord, se
 		rule.keepArgs = seeds[0].keepContainers
 	}
 	out, omitted := captureProperties(properties, rule, seeds)
-	if handler == nil {
-		return out, omitted
-	}
-	if handler.exceeded {
+	if handler != nil && handler.exceeded {
 		clear(out)
 		return out, nil
-	}
-	if len(rule.captured) == 0 {
-		return out, omitted
-	}
-	sizes := wholeSizes{counts: map[visit]int{}}
-	remaining := maxWalkNodes - 1
-	for _, key := range slices.Sorted(maps.Keys(out)) {
-		if remaining <= 0 {
-			delete(out, key)
-			continue
-		}
-		merged, keep, changed := rule.merge(out[key], handler.delivered)
-		if keep && changed {
-			position := (&walk{}).contentWalk()
-			position.nodes = maxWalkNodes - remaining
-			merged, keep = position.entry(merged)
-			remaining = maxWalkNodes - 1 - position.nodes
-			keep = keep && position.cuts == 0
-		} else if keep {
-			remaining -= sizes.count(merged)
-		}
-		if !keep || remaining < 0 {
-			delete(out, key)
-			continue
-		}
-		out[key] = merged
 	}
 	return out, omitted
 }
@@ -108,6 +76,9 @@ func (rule *ruleWalk) splitSeeds(memo map[visit]any) {
 	rule.seeds = map[visit]any{}
 	for key, value := range memo {
 		if key.typ.Implements(marshalerType) || key.typ.Implements(textType) {
+			if rule.handler != nil && rule.handler.nodes[ruleID(key)] != nil {
+				rule.seeds[key] = value
+			}
 			delete(memo, key)
 			continue
 		}
@@ -136,30 +107,33 @@ func (w *walk) ruleTyped(value reflect.Value) (any, bool) {
 	}
 	container := ruleContainer(value)
 	if !w.resolve {
+		if value.Type() == reflect.TypeFor[opaqueRuleValue]() {
+			return w.intersectOpaque(value.Interface().(opaqueRuleValue))
+		}
 		if !container {
 			return w.captureTyped(value)
 		}
 		key, _ := ruleIdentity(value)
 		info, marked := rule.resolved[key]
-		if !marked && rule.handler == nil {
+		if !marked {
 			return w.captureTyped(value)
 		}
 		return w.copyRuleValue(value, info)
 	}
 	key, stable := ruleIdentity(value)
-	if !container || rule.opaque != 0 {
+	var node *handlerNode
+	if stable && rule.handler != nil {
+		node = rule.handler.nodes[ruleID(key)]
+	}
+	if !container || rule.opaque != 0 && node == nil {
 		if container {
-			if old, ok := rule.seeds[key]; ok {
+			if old, ok := rule.seeds[key]; ok && rule.handler == nil {
 				if seed, omit := old.(omitRuleSeed); omit {
 					w.propertySeedHits++
 					old = seed.value
 				}
 				return old, true
 			}
-		}
-		if rule.prior.unchanged && !ruleScalar(value) {
-			w.omitted, w.rejected, w.written = !rule.prior.present, false, nil
-			return rule.prior.value, rule.prior.present
 		}
 		if rule.prior.seeded && rule.handler == nil && ruleNativeBytes(value) {
 			w.omitted, w.rejected, w.written = true, false, nil
@@ -177,36 +151,42 @@ func (w *walk) ruleTyped(value reflect.Value) (any, bool) {
 		}
 		rule.opaque++
 		defer func() { rule.opaque-- }()
-		return w.captureTyped(value)
+		out, keep := w.captureTyped(value)
+		if keep && node != nil && rule.prior.node == nil {
+			seed, seeded := rule.seeds[key]
+			out = opaqueRuleValue{out, node, seed, seeded}
+		}
+		return out, keep
 	}
 	prior := rule.prior
 	defer func() { rule.prior = prior }()
-	info := ruleValue{}
-	if rule.handler != nil && stable {
-		if info.node = rule.handler.nodes[ruleID(key)]; info.node != nil {
-			info.live = value.Interface()
-		}
+	info := ruleValue{node: node}
+	if node != nil {
+		info.live = value.Interface()
 	}
 	if old, seeded := rule.seeds[key]; stable && seeded {
 		if seed, omit := old.(omitRuleSeed); omit {
 			old = seed.value
 		}
 		_, fromArgs := rule.args[key]
-		info.prior = rulePrior{value: old, node: info.node, seeded: true, present: true, fromArgs: fromArgs}
-		info.sticky = old
-		if atStart, present := rule.args[key]; present {
-			info.sticky = atStart
-		}
-		if old, ok := info.sticky.(map[string]any); ok {
-			info.payload = markerPayload(old)
-			if lay := w.layouts[reflect.ValueOf(old).UnsafePointer()]; lay != nil && lay.strippedURI {
-				info.payload |= ruleURI
+		info.prior = rulePrior{value: old, seeded: true, fromArgs: fromArgs}
+		if rule.handler == nil {
+			info.sticky = old
+			if atStart, present := rule.args[key]; present {
+				info.sticky = atStart
+			}
+			if old, ok := info.sticky.(map[string]any); ok {
+				info.payload = markerPayload(old)
+				if lay := w.layouts[reflect.ValueOf(old).UnsafePointer()]; lay != nil && lay.strippedURI {
+					info.payload |= ruleURI
+				}
 			}
 		}
 		rule.prior = info.prior
 	} else {
 		rule.prior = rulePrior{seeded: prior.seeded, fromArgs: prior.fromArgs}
 	}
+	rule.prior.node = info.node
 	if info.node != nil && info.prior.seeded && !rule.seedDepth {
 		// A delivered seed enters the content walk without the resolve holder's depth.
 		depth := w.depth
@@ -215,9 +195,19 @@ func (w *walk) ruleTyped(value reflect.Value) (any, bool) {
 		defer func() { w.depth, rule.seedDepth = depth, false }()
 	}
 	cuts := w.cuts + rule.depthCuts
-	out, keep := w.captureTyped(value)
+	var out any
+	keep := true
+	if info.prior.seeded && info.node != nil && (info.node.shared || info.node.underList && prior.node == nil) {
+		if value.Kind() == reflect.Map {
+			out = map[string]any{}
+		} else {
+			out = []any{}
+		}
+	} else {
+		out, keep = w.captureTyped(value)
+	}
 	info.cut = cuts != w.cuts+rule.depthCuts
-	if info.node != nil || info.cut && rule.handler != nil {
+	if info.node != nil {
 		out = identifiableRuleOutput(out)
 	}
 	if copied, ok := ruleIdentity(reflect.ValueOf(out)); keep && ok {
@@ -262,64 +252,23 @@ func ruleNativeBytes(value reflect.Value) bool {
 	return false
 }
 
-func (w *walk) ruleChild(value reflect.Value, key string, index int) (any, bool) {
-	if w.rule == nil || !w.resolve || !w.rule.prior.seeded {
-		return w.typed(value)
-	}
-	prior := w.rule.prior
-	defer func() { w.rule.prior = prior }()
-	w.rule.prior = rulePrior{seeded: true, fromArgs: prior.fromArgs}
-	if prior.node == nil {
-		return w.typed(value)
-	}
-	if index < 0 {
-		old, existed := prior.node.object[key]
-		w.rule.prior.unchanged = existed && old == recordRuleEntry(value.Interface())
-	} else if index < len(prior.node.items) {
-		w.rule.prior.unchanged = prior.node.items[index] == recordRuleEntry(value.Interface())
-	}
-	switch old := prior.value.(type) {
-	case map[string]any:
-		if index < 0 {
-			w.rule.prior.value, w.rule.prior.present = old[key]
-		}
-	case []any:
-		if index < 0 {
-			break
-		}
-		lay := w.layouts[reflect.ValueOf(old).UnsafePointer()]
-		if lay != nil {
-			skipped := sort.Search(len(lay.skips), func(n int) bool { return lay.skips[n]+n >= index })
-			if skipped < len(lay.skips) && lay.skips[skipped]+skipped == index {
-				break
-			}
-			index -= skipped
-		}
-		if index < len(old) {
-			w.rule.prior.value = old[index]
-			w.rule.prior.present = true
-		}
-	}
-	return w.typed(value)
-}
-
 func (w *walk) copyRuleValue(value reflect.Value, info ruleValue) (any, bool) {
-	start, cuts := w.nodes, w.cuts+w.rule.depthCuts
+	cuts := w.cuts + w.rule.depthCuts
 	shadow := info.prior.seeded && !w.rule.shadow
+	var previous *walk
 	if shadow {
 		w.rule.shadow = true
+		previous = w.contentWalk()
+		previous.nodes, previous.depth = w.nodes, w.depth
+		previous.strip(info.prior.value)
 	}
 	out, keep := w.captureTyped(value)
 	info.cut = info.cut || cuts != w.cuts+w.rule.depthCuts
-	if info.node != nil || info.cut && w.rule.handler != nil {
+	if info.node != nil {
 		out = identifiableRuleOutput(out)
 	}
 	if shadow {
 		w.rule.shadow = false
-		// A deletion must not let a later value through a budget main already spent.
-		previous := &walk{path: map[visit]bool{}, legacy: w.legacy, preserve: true, budget: true, nodes: start,
-			depth: w.depth, layouts: w.layouts, countsLeftOut: true}
-		previous.strip(info.prior.value)
 		w.nodes = max(w.nodes, previous.nodes)
 		w.rule.cutSeed = w.rule.cutSeed || previous.cuts != 0 && (w.rule.handler != nil || info.cut)
 		if object, _ := info.sticky.(map[string]any); previous.cuts != 0 && object["type"] == "Buffer" {
@@ -335,7 +284,7 @@ func (w *walk) copyRuleValue(value reflect.Value, info ruleValue) (any, bool) {
 			info.payload.strip(w, object)
 		}
 	}
-	if key, ok := ruleIdentity(reflect.ValueOf(out)); keep && ok && w.rule.handler != nil && (info.node != nil || info.cut) {
+	if key, ok := ruleIdentity(reflect.ValueOf(out)); keep && ok && info.node != nil {
 		w.rule.captured[key] = info
 	}
 	return out, keep
@@ -361,50 +310,32 @@ type handlerNode struct {
 	index     int
 	underList bool
 	shared    bool
-	object    map[string]ruleEntry
-	items     []ruleEntry
-	payload   rulePayload
-	bytes     bool
+	object    map[string]any
+	items     []any
 }
 
 type ruleObjectID struct {
 	address uintptr
 	typ     reflect.Type
-	length  int
 }
 
 func ruleID(key visit) ruleObjectID {
-	return ruleObjectID{uintptr(key.ptr), key.typ, key.n}
+	return ruleObjectID{uintptr(key.ptr), key.typ}
 }
 
-func ruleBoxAddress(value reflect.Value) uintptr {
-	//nolint:staticcheck // Use the interface word only as a non-pinning token, never as a pointer.
-	return value.InterfaceData()[1]
+type opaqueRuleValue struct {
+	value  any
+	node   *handlerNode
+	seed   any
+	seeded bool
 }
 
-type ruleEntry struct {
-	identity ruleObjectID
-	scalar   any
-}
-
-func recordRuleEntry(value any) ruleEntry {
+func recordRuleScalar(value any) any {
 	rv := reflect.ValueOf(value)
-	if !rv.IsValid() {
-		return ruleEntry{}
+	if rv.IsValid() && !ruleScalar(rv) {
+		return struct{}{}
 	}
-	if ruleScalar(rv) {
-		if rv.Kind() == reflect.Float64 || rv.Kind() == reflect.Float32 {
-			value = math.Float64bits(rv.Float())
-		}
-		return ruleEntry{identity: ruleObjectID{typ: rv.Type()}, scalar: value}
-	}
-	if key, stable := ruleIdentity(rv); stable {
-		return ruleEntry{identity: ruleID(key)}
-	}
-	if ruleContainer(rv) {
-		return ruleEntry{identity: ruleObjectID{typ: rv.Type()}, scalar: rv.IsNil()}
-	}
-	return ruleEntry{identity: ruleObjectID{typ: rv.Type(), address: ruleBoxAddress(reflect.ValueOf(&value).Elem())}}
+	return value
 }
 
 type rulePayload uint8
@@ -413,7 +344,6 @@ const (
 	ruleMedia rulePayload = 1 << iota
 	ruleBlob
 	ruleURI
-	ruleBuffer
 )
 
 func markerPayload(object map[string]any) (payload rulePayload) {
@@ -445,118 +375,108 @@ func recordRuleHandler(original, delivered any) *handlerRecord {
 	return record
 }
 
-func (record *handlerRecord) add(value any, parent *handlerNode, name string, index, depth int) *handlerNode {
+func (record *handlerRecord) add(value any, parent *handlerNode, name string, index, depth int) {
 	rv := reflect.ValueOf(value)
-	if record.exceeded || !ruleContainer(rv) {
-		return nil
+	if record.exceeded || parent == nil && !ruleContainer(rv) {
+		return
 	}
 	key, stable := ruleIdentity(rv)
 	if !stable {
-		return nil
+		return
 	}
 	id := ruleID(key)
 	if previous := record.nodes[id]; previous != nil {
 		previous.shared = true
-		return previous
+		return
 	}
-	record.remaining -= rv.Len()
-	if record.remaining < 1 || depth >= maxWalkDepth {
-		record.exceeded = true
-		return nil
+	if ruleContainer(rv) {
+		record.remaining -= rv.Len()
+		if record.remaining < 1 || depth >= maxWalkDepth {
+			record.exceeded = true
+			return
+		}
 	}
 	node := &handlerNode{parent: parent, key: name, index: index, underList: index >= 0 || parent != nil && parent.underList}
 	record.nodes[id] = node
 	switch value := value.(type) {
 	case map[string]any:
-		node.payload = markerPayload(value)
-		kind, _ := typeText(reflect.ValueOf(value["type"]))
-		node.object = make(map[string]ruleEntry, len(value))
+		node.object = make(map[string]any, len(value))
 		for name, child := range value {
-			node.object[name] = recordRuleEntry(child)
-			entry := record.add(child, node, name, -1, depth+2)
-			if data, ok := child.([]any); name == "data" && kind == "Buffer" && ok && data != nil && (len(data) == 0 || entry != nil && entry.bytes) {
-				node.payload |= ruleBuffer
-			}
+			node.object[name] = recordRuleScalar(child)
+			record.add(child, node, name, -1, depth+2)
 		}
 	case []any:
-		node.bytes = true
-		node.items = make([]ruleEntry, len(value))
+		node.items = make([]any, len(value))
 		for index, child := range value {
-			node.items[index] = recordRuleEntry(child)
-			node.bytes = node.bytes && isByte(child)
+			node.items[index] = recordRuleScalar(child)
 			record.add(child, node, "", index, depth+2)
 		}
 	}
-	return node
 }
 
-func (node *handlerNode) delivered(root any) any {
+func (node *handlerNode) delivered(root any) (any, bool) {
 	if node.shared {
-		return nil
+		return nil, false
 	}
 	if node.parent == nil {
-		return root
+		return root, root != nil
 	}
-	parent := node.parent.delivered(root)
+	parent, _ := node.parent.delivered(root)
 	if node.index >= 0 {
 		list, _ := parent.([]any)
 		if node.index < len(list) {
-			return list[node.index]
+			return list[node.index], true
 		}
-		return nil
+		return nil, false
 	}
 	object, _ := parent.(map[string]any)
-	return object[node.key]
+	value, ok := object[node.key]
+	return value, ok
 }
 
-func (record *handlerRecord) unchanged(value any) bool {
-	key, _ := ruleIdentity(reflect.ValueOf(value))
-	node := record.nodes[ruleID(key)]
-	if node == nil {
-		return true
+func (w *walk) intersectOpaque(value opaqueRuleValue) (any, bool) {
+	var previous *walk
+	if value.seeded && !w.rule.shadow {
+		previous = w.contentWalk()
+		previous.nodes, previous.depth = w.nodes, w.depth
+		seed := value.seed
+		if omitted, ok := seed.(omitRuleSeed); ok {
+			seed = omitted.value
+		}
+		previous.strip(seed)
 	}
-	if node.shared {
-		return false
+	output, keep := w.strip(value.value)
+	if previous != nil {
+		w.nodes = max(w.nodes, previous.nodes)
 	}
-	switch value := value.(type) {
-	case map[string]any:
-		if len(node.object) != len(value) {
-			return false
-		}
-		for key, old := range node.object {
-			if now, ok := value[key]; !ok || old != recordRuleEntry(now) || !record.unchanged(now) {
-				return false
-			}
-		}
-	case []any:
-		if len(node.items) != len(value) {
-			return false
-		}
-		for index, old := range node.items {
-			if now := value[index]; old != recordRuleEntry(now) || !record.unchanged(now) {
-				return false
-			}
-		}
+	delivered, present := value.node.delivered(w.rule.handler.delivered)
+	if !keep || !present || value.node.underList || !reflect.DeepEqual(output, delivered) {
+		w.rule.cutSeed = true
+		return nil, false
 	}
-	return true
+	return output, true
 }
 
-func (rule *ruleWalk) merge(value, delivered any) (any, bool, bool) {
+func (rule *ruleWalk) intersect(value, delivered any) (any, bool, bool) {
 	key, _ := ruleIdentity(reflect.ValueOf(value))
 	info := rule.captured[key]
 	node := info.node
 	if node != nil && node.underList {
 		return nil, false, false
 	}
+	if node != nil {
+		visible, present := node.delivered(delivered)
+		if !present {
+			return nil, false, false
+		}
+		out, keep := rule.intersectNode(value, visible, info)
+		return out, keep, true
+	}
 	switch live := value.(type) {
 	case map[string]any:
-		if node != nil {
-			out, keep := rule.mergeObject(live, delivered, info)
-			return out, keep, true
-		}
 		var out map[string]any
 		for key, child := range live {
-			merged, keep, changed := rule.merge(child, delivered)
+			intersection, keep, changed := rule.intersect(child, delivered)
 			if !keep {
 				return nil, false, false
 			}
@@ -564,26 +484,16 @@ func (rule *ruleWalk) merge(value, delivered any) (any, bool, bool) {
 				if out == nil {
 					out = maps.Clone(live)
 				}
-				out[key] = merged
+				out[key] = intersection
 			}
 		}
 		if out != nil {
 			return out, true, true
 		}
 	case []any:
-		if node != nil {
-			list, ok := node.delivered(delivered).([]any)
-			if !ok || !rule.handler.unchanged(info.live) {
-				return nil, false, false
-			}
-			if info.cut {
-				return deliveredWithinCut(live, list), true, true
-			}
-			return list, true, true
-		}
 		var out []any
 		for index, child := range live {
-			merged, keep, changed := rule.merge(child, delivered)
+			intersection, keep, changed := rule.intersect(child, delivered)
 			if !keep {
 				return nil, false, false
 			}
@@ -591,7 +501,7 @@ func (rule *ruleWalk) merge(value, delivered any) (any, bool, bool) {
 				if out == nil {
 					out = slices.Clone(live)
 				}
-				out[index] = merged
+				out[index] = intersection
 			}
 		}
 		if out != nil {
@@ -601,91 +511,75 @@ func (rule *ruleWalk) merge(value, delivered any) (any, bool, bool) {
 	return value, true, false
 }
 
-func deliveredWithinCut(live, delivered any) any {
+func (rule *ruleWalk) intersectNode(live, delivered any, info ruleValue) (any, bool) {
+	node := info.node
+	if node.shared {
+		return nil, false
+	}
 	switch live := live.(type) {
 	case map[string]any:
 		visible, ok := delivered.(map[string]any)
 		if !ok {
-			return nil
+			return nil, false
 		}
-		out := make(map[string]any, min(len(live), len(visible)))
-		for key, child := range live {
-			if value, present := visible[key]; present {
-				out[key] = deliveredWithinCut(child, value)
+		out := make(map[string]any, len(live))
+		current := info.live.(map[string]any)
+		matched := false
+		for key, value := range visible {
+			old, existed := node.object[key]
+			if !existed {
+				old = struct{}{}
+			}
+			matched = matched || existed
+			raw, present := current[key]
+			if child, captured := live[key]; captured && present {
+				childKey, _ := ruleIdentity(reflect.ValueOf(child))
+				if recorded := rule.captured[childKey].node; recorded != nil && recorded.shared {
+					return nil, false
+				}
+				if child, keep := rule.intersectEntry(child, value, raw, old, node, key, -1); keep {
+					out[key] = child
+				}
+			} else if !existed && !present && !info.cut {
+				out[key] = value
 			}
 		}
-		return out
+		return out, matched
 	case []any:
 		visible, ok := delivered.([]any)
-		if !ok {
-			return nil
+		current := info.live.([]any)
+		if !ok || len(current) != len(visible) || len(live) != len(visible) {
+			return nil, false
 		}
-		out := make([]any, min(len(live), len(visible)))
+		out := make([]any, len(live))
 		for index := range out {
-			out[index] = deliveredWithinCut(live[index], visible[index])
+			var old any = struct{}{}
+			if index < len(node.items) {
+				old = node.items[index]
+			}
+			child, keep := rule.intersectEntry(live[index], visible[index], current[index], old, node, "", index)
+			if !keep {
+				return nil, false
+			}
+			out[index] = child
 		}
-		return out
-	case nil:
-		return nil
-	default:
-		switch delivered.(type) {
-		case map[string]any, []any:
-			return nil
-		}
-		return delivered
+		return out, true
 	}
+	return nil, false
 }
 
-func (rule *ruleWalk) mergeObject(live map[string]any, delivered any, info ruleValue) (any, bool) {
-	node := info.node
-	visible, ok := node.delivered(delivered).(map[string]any)
-	legacy := !cfg().emitSpans
-	if !ok || !legacy && node.payload&ruleBuffer != 0 {
-		return nil, false
-	}
-	out := make(map[string]any, len(live))
-	matched := false
-	current := info.live.(map[string]any)
-	for key, value := range visible {
-		_, existed := node.object[key]
-		matched = matched || existed
-		if _, present := current[key]; !existed && !present && !info.cut {
-			out[key] = value
+func (rule *ruleWalk) intersectEntry(live, delivered, raw, old any, parent *handlerNode, name string, index int) (any, bool) {
+	key, _ := ruleIdentity(reflect.ValueOf(live))
+	if child := rule.captured[key]; child.node != nil {
+		if child.node.parent == parent && child.node.key == name && child.node.index == index {
+			return rule.intersectNode(live, delivered, child)
 		}
-	}
-	if !matched {
-		return nil, false
-	}
-	for key, child := range live {
-		if old, existed := node.object[key]; existed && old == recordRuleEntry(current[key]) {
-			visibleChild, present := visible[key]
-			if !present {
-				continue
-			}
-			childKey, _ := ruleIdentity(reflect.ValueOf(child))
-			childInfo := rule.captured[childKey]
-			if childInfo.node == nil {
-				if childInfo.cut {
-					child = deliveredWithinCut(child, visibleChild)
-				} else if text, ok := old.scalar.(string); !ok || child == text {
-					child = visibleChild
-				}
-				out[key] = child
-				continue
-			}
-		}
-		merged, keep, _ := rule.merge(child, delivered)
-		if !keep {
+		if child.node.shared || child.node.underList {
 			return nil, false
 		}
-		out[key] = merged
 	}
-	if !legacy {
-		if isBytes(out) {
-			return nil, false
-		}
-		out = inlineFree(out)
+	if _, opaque := old.(struct{}); !opaque && reflect.DeepEqual(raw, old) && reflect.DeepEqual(live, old) {
+		return delivered, true
 	}
-	(node.payload | info.payload | markerPayload(live) | markerPayload(visible)).strip(&walk{legacy: legacy}, out)
-	return stripMap(out), true
+	return live, reflect.DeepEqual(live, delivered)
 }

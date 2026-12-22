@@ -1329,10 +1329,11 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, original a
 	args := rc.tool.args
 	value := toolResultValue(result)
 	var handler *handlerRecord
-	if result["structuredContent"] != nil && rule.Properties != nil && len(captured) != 0 && captured[0].memo != nil {
+	if rule.Properties != nil && len(captured) != 0 && captured[0].memo != nil {
 		if envelope := mcpResultEnvelope(original); envelope.IsValid() {
 			delivered, _ := captured[0].value.(map[string]any)
 			handler = recordRuleHandler(envelope.FieldByName("StructuredContent").Interface(), delivered["structuredContent"])
+			handler.add(result["structuredContent"], nil, "", -1, 0)
 		}
 	}
 	if rule.When != nil {

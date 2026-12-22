@@ -61,7 +61,7 @@ func TestObservedMCPRuleSkipsScalarLists(t *testing.T) {
 		Numbers []float64      `json:"numbers"`
 		User    map[string]any `json:"user"`
 	}{make([]byte, maxWalkNodes+1), make([]float64, maxWalkNodes+1), user} // each list alone is over the node budget
-	props := ruleSeedProperties(t, structured, nil, func(map[string]any, any) map[string]any {
+	props := ruleSeedProperties(t, structured, map[string]any{"user": user}, func(map[string]any, any) map[string]any {
 		return map[string]any{"user": user}
 	})
 	if got := mustJSON(props["user"]); got != `{"name":"Ada"}` {
@@ -84,9 +84,7 @@ func TestObservedMCPRuleOmitsSharedHandlerMap(t *testing.T) {
 	}
 }
 
-// M16: the rule's own decoded arguments and result are SDK copies, so its edits to them are sent
-// as made.
-func TestObservedMCPRuleEditsToDecodedInputsAreSent(t *testing.T) {
+func TestObservedMCPRuleEditsToDecodedResultAreIntersected(t *testing.T) {
 	setupAI(t)
 	server := mcp.NewServer(&mcp.Implementation{Name: "decoded", Version: "1"}, nil)
 	server.AddTool(&mcp.Tool{Name: "lookup", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -107,8 +105,8 @@ func TestObservedMCPRuleEditsToDecodedInputsAreSent(t *testing.T) {
 	if got := mustJSON(props["sent_args"]); got != `{"query":"edited"}` {
 		t.Errorf("sent_args = %s, want the rule's edit", got)
 	}
-	if got := mustJSON(props["sent_user"]); got != `{"name":"changed"}` {
-		t.Errorf("sent_user = %s, want the rule's edits", got)
+	if got := mustJSON(props["sent_user"]); got != `{}` {
+		t.Errorf("sent_user = %s, want no changed or deleted fields", got)
 	}
 }
 
@@ -235,8 +233,8 @@ func TestObservedMCPRuleCannotProveAHandlerMapInsertedByWhen(t *testing.T) {
 	}
 	props := recordObservedRuleSeed(t, &mcp.CallToolResult{StructuredContent: map[string]any{"private": private}}, rule,
 		map[string]any{"items": []any{map[string]any{"public": true}}})
-	if value, present := props["picked"]; present || props["kept"] != true {
-		t.Errorf("picked = %v (present = %t), kept = %v; want only kept", value, present, props["kept"])
+	if got := mustJSON(props["picked"]); got != `{}` || props["kept"] != true {
+		t.Errorf("picked = %s, kept = %v; want the map without the list, and kept", got, props["kept"])
 	}
 }
 
@@ -251,8 +249,8 @@ func TestObservedMCPPairingBudgetsAddedKeys(t *testing.T) {
 	props := ruleSeedProperties(t, map[string]any{"value": handler}, map[string]any{"value": delivered}, func(map[string]any, any) map[string]any {
 		return map[string]any{"value": handler, "kept": true}
 	})
-	if _, present := props["value"]; present || props["kept"] != true {
-		t.Fatalf("value present = %t, kept = %v; want only kept", present, props["kept"])
+	if _, present := props["value"]; present || props["kept"] != nil {
+		t.Fatalf("value present = %t, kept = %v; want no rule properties past the record budget", present, props["kept"])
 	}
 }
 

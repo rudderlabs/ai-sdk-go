@@ -18,7 +18,7 @@ func TestRound1MergeReusesUnaffectedBranches(t *testing.T) {
 		rule := &ruleWalk{handler: record, captured: map[visit]ruleValue{
 			outputID: {node: record.nodes[ruleID(originalID)], live: changed},
 		}}
-		merged, keep, _ := rule.merge(live, map[string]any{"name": "delivered"})
+		merged, keep, _ := rule.intersect(live, map[string]any{"name": "delivered"})
 		if !keep || mustJSON(merged) != `[{"safe":["value"]},{"name":"delivered"}]` {
 			t.Fatalf("unexpected merge: %v", merged)
 		}

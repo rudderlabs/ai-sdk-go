@@ -740,8 +740,22 @@ func captureProperties(p map[string]any, rule *ruleWalk, seeds []captureSeed) (m
 		if rule != nil {
 			rule.cutSeed = false
 		}
+		start := c.nodes
 		if v, keep := c.strip(value); keep && (rule == nil || !rule.cutSeed) {
-			out[k] = v
+			if rule != nil && rule.handler != nil && len(rule.captured) != 0 {
+				var changed bool
+				v, keep, changed = rule.intersect(v, rule.handler.delivered)
+				if keep && changed {
+					position := c.contentWalk()
+					position.nodes = start
+					v, keep = position.entry(v)
+					c.nodes = max(c.nodes, position.nodes)
+					keep = keep && position.cuts == 0
+				}
+			}
+			if keep {
+				out[k] = v
+			}
 		}
 	}
 	return out, omitted
@@ -887,8 +901,8 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 		copies: map[copyKey]copied{}}
 	memo := make(map[visit]any, len(w.memo))
 	for key, value := range w.memo {
-		copied, keep := shared.strip(value)
-		memo[key] = seedValue(copied, key.ptr == nil && (!keep || shared.isBytes(copied)))
+		copied, _ := shared.strip(value)
+		memo[key] = copied
 	}
 	var whole any
 	if consume != nil { // only an MCP result seeds rule properties from its whole copy
@@ -1932,7 +1946,7 @@ func (w *walk) captureTyped(rv reflect.Value) (out any, keep bool) {
 				}
 				continue
 			}
-			e, ok := w.ruleChild(rv.Index(n), "", n)
+			e, ok := w.typed(rv.Index(n))
 			rejected = rejected || w.rejected
 			if w.resolve && w.written != nil {
 				items = append(items, writtenItem{at: len(list), value: *w.written, placeholder: !ok && !w.omitted && !w.legacy})
@@ -2077,7 +2091,7 @@ func (w *walk) captureTyped(rv reflect.Value) (out any, keep bool) {
 			if properties {
 				w.propertySeedHits = 0
 			}
-			if e, ok := w.ruleChild(entry.value, entry.name, -1); ok && !w.isBytes(e) {
+			if e, ok := w.typed(entry.value); ok && !w.isBytes(e) {
 				m[entry.name] = e
 			} else {
 				omitted = true

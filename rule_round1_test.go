@@ -52,7 +52,7 @@ func TestRound1EmptySlice(t *testing.T) {
 				return map[string]any{"picked": handler}
 			},
 		})
-		if got := mustJSON(props["picked"]); got != `{"items":[]}` {
+		if got := mustJSON(props["picked"]); got != `{}` {
 			t.Errorf("picked = %s", got)
 		}
 	})

@@ -20,8 +20,8 @@ func TestRound3ObservedStructuredContentCannotBorrowText(t *testing.T) {
 				return map[string]any{"picked": handler}
 			},
 		})
-		if got, present := props["picked"]; !present || got != nil {
-			t.Errorf("picked = %s (present=%t), want null", mustJSON(got), present)
+		if got, present := props["picked"]; present {
+			t.Errorf("picked = %s, want omitted", mustJSON(got))
 		}
 	})
 }
@@ -79,7 +79,7 @@ func TestRound3ObservedEmptyMapEntry(t *testing.T) {
 		props := reviewObservedRule(t, capture, handler, delivered, nil, ToolEventRule{
 			Properties: func(map[string]any, any) map[string]any { return map[string]any{"picked": handler} },
 		})
-		if got := mustJSON(props["picked"]); got != `{"items":["CLIENT_VISIBLE"]}` {
+		if got := mustJSON(props["picked"]); got != `{}` {
 			t.Errorf("picked = %s", got)
 		}
 	})
@@ -106,7 +106,7 @@ func TestRound3ObservedBufferRecordBudget(t *testing.T) {
 			data[index] = int(1)
 		}
 		handler := map[string]any{"type": "Buffer", "data": data}
-		props := reviewObservedRule(t, capture, handler, nil, nil, ToolEventRule{
+		props := reviewObservedRule(t, capture, handler, map[string]any{"kind": "public"}, nil, ToolEventRule{
 			Properties: func(map[string]any, any) map[string]any { return map[string]any{"picked": "ok"} },
 		})
 		if got := props["picked"]; got != "ok" {

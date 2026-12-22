@@ -269,7 +269,7 @@ func TestRuleReviewWhenCannotRegisterDetachedHandlerReferences(t *testing.T) {
 				return map[string]any{"args_view": args, "result_view": result, "keep": true}
 			},
 		})
-		if props["args_view"] != nil || props["result_view"] != nil || props["keep"] != true {
+		if props["args_view"] != nil || mustJSON(props["result_view"]) != `{"name":"Ada"}` || props["keep"] != true {
 			t.Errorf("unproved references in properties: %s", mustJSON(props))
 		}
 	})
