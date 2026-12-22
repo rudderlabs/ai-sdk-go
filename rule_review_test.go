@@ -140,20 +140,13 @@ func TestRuleReviewRejectingWhenKeepsNoSerializerLayouts(t *testing.T) {
 		}}
 		rec := setupAI(t, WithCaptureContent(capture), WithEventRules(EventRules{Tools: map[string]ToolEventRule{"lookup": rule}}))
 		_, interaction = StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
-		payload := &ruleReviewSerializer{calls: &calls}
+		payload := map[string]any{"type": "image", "data": map[deletionTextKey]any{{"key", &calls}: "removed"}}
 		interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: map[string]any{"echo": payload}, Result: "ok", Error: Ptr(false)})
 		interaction.End(EndOptions{})
 		if calls != 1 || len(rec.named("looked_up")) != 0 {
 			t.Errorf("serializer calls=%d, rule events=%d", calls, len(rec.named("looked_up")))
 		}
 	})
-}
-
-type ruleReviewSerializer struct{ calls *int }
-
-func (value *ruleReviewSerializer) MarshalJSON() ([]byte, error) {
-	*value.calls++
-	return []byte(`{"plain":true}`), nil
 }
 
 func TestR3RetainedMediaOwner(t *testing.T) {
@@ -202,7 +195,7 @@ func TestR3SharedParent(t *testing.T) {
 			props := reviewObservedRule(t, capture, map[string]any{"left": left, "right": right}, nil, nil, ToolEventRule{
 				Properties: func(map[string]any, any) map[string]any { return map[string]any{"left": left, "right": right} },
 			})
-			if props["left"] == nil || props["right"] == nil {
+			if props["left"] != nil || props["right"] != nil {
 				t.Errorf("left=%s right=%s", mustJSON(props["left"]), mustJSON(props["right"]))
 				break
 			}
@@ -210,7 +203,7 @@ func TestR3SharedParent(t *testing.T) {
 	})
 }
 
-func TestR3WhenAddedKeyLimit(t *testing.T) {
+func TestR3DistinguishesWhenDeletionFromMiddlewareAddition(t *testing.T) {
 	eachRuleCapture(t, func(t *testing.T, capture bool) {
 		setupAI(t)
 		for _, gated := range []bool{false, true} {
@@ -221,9 +214,6 @@ func TestR3WhenAddedKeyLimit(t *testing.T) {
 			}
 			props := reviewObservedRule(t, capture, map[string]any{"user": user}, map[string]any{"user": map[string]any{"name": "Ada", "region": "EU"}}, nil, rule)
 			want := `{"name":"Ada","region":"EU"}`
-			if gated {
-				want = `null`
-			}
 			if got := mustJSON(props["user"]); got != want {
 				t.Errorf("gated=%t user=%s", gated, got)
 			}
@@ -233,13 +223,13 @@ func TestR3WhenAddedKeyLimit(t *testing.T) {
 			When:       func(map[string]any, any) bool { delete(user, "region"); return true },
 			Properties: func(map[string]any, any) map[string]any { return map[string]any{"user": user} },
 		})
-		if props["user"] != nil {
-			t.Errorf("a deletion by When is indistinguishable from a delivery-only key: %s", mustJSON(props["user"]))
+		if got := mustJSON(props["user"]); got != `{"name":"Ada"}` {
+			t.Errorf("the field deleted by When was restored: %s", got)
 		}
 	})
 }
 
-func TestR3FreshPropertiesWhenLimit(t *testing.T) {
+func TestR3FreshPropertiesAfterWhen(t *testing.T) {
 	eachRuleCapture(t, func(t *testing.T, capture bool) {
 		setupAI(t)
 		props := reviewObservedRule(t, capture, map[string]any{"name": "Ada"}, nil, nil, ToolEventRule{
@@ -248,8 +238,8 @@ func TestR3FreshPropertiesWhenLimit(t *testing.T) {
 				return map[string]any{"person": map[string]any{"name": result.(map[string]any)["name"]}, "list": []string{"a", "b"}, "keep": true}
 			},
 		})
-		if props["person"] != nil || props["list"] != nil || props["keep"] != true {
-			t.Errorf("unattributed containers after an accepting When: %s", mustJSON(props))
+		if mustJSON(props["person"]) != `{"name":"Ada"}` || mustJSON(props["list"]) != `["a","b"]` || props["keep"] != true {
+			t.Errorf("fresh properties lost after an accepting When: %s", mustJSON(props))
 		}
 	})
 }
@@ -307,7 +297,7 @@ func TestR3TypedListMedia(t *testing.T) {
 			_, interaction := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
 			interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: args, Result: "ok", Error: Ptr(false)})
 			interaction.End(EndOptions{})
-			if got := mustJSON(rec.props(t, rule.Event)["items"]); got != `[{"data":"safe"},{"label":"photo"}]` {
+			if got := mustJSON(rec.props(t, rule.Event)["items"]); got != `[{"data":"safe"},{"label":"photo","type":"image"}]` {
 				t.Errorf("items=%s", got)
 			}
 		})
@@ -326,6 +316,19 @@ func TestR3PairedListMedia(t *testing.T) {
 				t.Errorf("parent=%s", got)
 			}
 		})
+	})
+}
+
+func TestObservedMCPRuleUnchangedTypedList(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		setupAI(t)
+		items := []string{"hello", "world"}
+		props := reviewObservedRule(t, capture, map[string]any{"items": items}, map[string]any{"items": []string{"delivered"}}, nil, ToolEventRule{
+			Properties: func(map[string]any, any) map[string]any { return map[string]any{"items": items} },
+		})
+		if got := mustJSON(props["items"]); got != `["delivered"]` {
+			t.Errorf("items = %s, want the delivered opaque list", got)
+		}
 	})
 }
 

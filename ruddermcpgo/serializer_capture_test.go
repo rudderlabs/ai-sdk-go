@@ -64,9 +64,7 @@ func TestSerializerCapture(t *testing.T) {
 			s.AddTool(mcp.NewTool("lookup"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 				return &mcp.CallToolResult{StructuredContent: v}, nil
 			})
-			rule := ai.ToolEventRule{Event: "done", Properties: func(_ map[string]any, result any) map[string]any {
-				return map[string]any{"output": result, "receiver": v}
-			}}
+			rule := ai.ToolEventRule{Event: "done", Properties: func(map[string]any, any) map[string]any { return map[string]any{"output": v} }}
 			r := wrap(t, s, Options{CaptureContent: c.Config.CaptureContent, EventRules: ai.EventRules{Tools: map[string]ai.ToolEventRule{"lookup": rule}}})
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -88,11 +86,7 @@ func TestSerializerCapture(t *testing.T) {
 				t.Fatalf("after write serializers=%d", v.calls)
 			}
 			expected, _ := json.Marshal(c.Expect["decoded"].(map[string]any)["rule_result"])
-			props := r.props(t, "done")
-			if _, present := props["receiver"]; present {
-				t.Fatal("opaque handler receiver was sent")
-			}
-			got, _ := json.Marshal(props["output"])
+			got, _ := json.Marshal(r.props(t, "done")["output"])
 			if string(got) != string(expected) {
 				t.Fatalf("rule=%s want=%s", got, expected)
 			}

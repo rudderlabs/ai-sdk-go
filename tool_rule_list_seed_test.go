@@ -20,9 +20,9 @@ func TestPairedToolRuleArgumentListSeeds(t *testing.T) {
 			private := map[string]any{"label": "PRIVATE"}
 			args := map[string]any{"items": []any{ruleSeedBuffer(), private, public, private}}
 			report := captureResolved(args, func(any) {})
-			w := &walk{memo: map[visit]any{}, layouts: report.layouts}
-			w.seed(reflect.ValueOf(args), report.whole, 0)
-			props, omitted := capturePropertiesWithOmissions(map[string]any{"selected": public}, captureSeed{memo: w.memo, layouts: report.layouts})
+			props, omitted := capturePropertiesWithOmissions(map[string]any{"selected": public}, captureSeed{
+				original: args, captured: report.whole, layouts: report.layouts,
+			})
 			if !omitted["selected"] {
 				t.Errorf("selected property was not marked for omission: %v", props)
 			}
@@ -77,7 +77,7 @@ func TestObservedMCPRuleListSeedClassification(t *testing.T) {
 					"file":       file,
 					"file_alias": file,
 					"sibling":    map[string]any{"type": "image", "data": "PRIVATE_SIBLING"},
-				}, nil},
+				}, map[string]string{"sibling": `{"type":"image"}`}},
 				{"buffer", map[string]any{
 					"payload": []any{map[string]any{"type": "Buffer", "data": []any{&nonbyte, 1}, "label": "KEEP"}, "tail"},
 				}, nil},
@@ -207,7 +207,7 @@ func TestObservedMCPRuleFirstListSeedWins(t *testing.T) {
 	}
 }
 
-func TestObservedMCPRuleVetoesUnprovedEmptyObject(t *testing.T) {
+func TestObservedMCPRuleKeepsDeliveredEmptySeeds(t *testing.T) {
 	for _, spans := range []bool{false, true} {
 		t.Run(fmt.Sprintf("spans=%t", spans), func(t *testing.T) {
 			setupAI(t, WithEmitSpans(spans))
@@ -219,8 +219,8 @@ func TestObservedMCPRuleVetoesUnprovedEmptyObject(t *testing.T) {
 				return original
 			}}
 			props := recordObservedRuleSeed(t, &mcp.CallToolResult{StructuredContent: original}, rule, delivered)
-			if _, present := props["object"]; present || mustJSON(props["slice"]) != `[]` {
-				t.Errorf("props = %v, want only the empty slice", props)
+			if got := mustJSON(map[string]any{"slice": props["slice"], "object": props["object"]}); got != `{"object":{},"slice":[]}` {
+				t.Errorf("selected props = %s, want the delivered empty values", got)
 			}
 		})
 	}
@@ -247,12 +247,9 @@ func TestObservedMCPRuleListSeedPositions(t *testing.T) {
 				{"neighbor", []any{buffer, private, public, private}, nil, selectedContainer, ""},
 				{"nested", []any{buffer, map[string]any{"nested": public}, map[string]any{"nested": private}}, nil, public, ""},
 				{"later_real_seed", aliases{[]any{buffer, public, private}, []any{public}}, nil, public, ""},
-				{"earlier_real_seed", aliases{[]any{public}, []any{buffer, public, private}}, nil, public, ""},
-				{"earlier_real_seed_after_when", aliases{[]any{public}, []any{buffer, public, private}}, nil, public, ""},
+				{"earlier_real_seed", aliases{[]any{public}, []any{buffer, public, private}}, nil, public, `{"label":"PUBLIC"}`},
 				{"native_bytes", []any{buffer, native}, nil, native, ""},
-				// Past the end of the delivered copy: no delivered item is known for it.
 				{"reordered", []any{buffer, one, two}, []any{buffer, two, one}, two, ""},
-				// A delivered list of another length pairs nothing by position.
 				{"shortened", []any{map[string]any{"label": "PUBLIC", "internal": private}, one}, []any{public}, nil, ""},
 				{"wire_buffer", []any{public, private}, []any{buffer, private}, selectedContainer, ""},
 			} {
@@ -264,9 +261,6 @@ func TestObservedMCPRuleListSeedPositions(t *testing.T) {
 					rule := ToolEventRule{Event: "looked_up", Properties: func(map[string]any, any) map[string]any {
 						return map[string]any{"selected": selected}
 					}}
-					if tc.name == "earlier_real_seed_after_when" {
-						rule.When = func(map[string]any, any) bool { return true }
-					}
 					result := &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "done"}}, StructuredContent: tc.original}
 					props := recordObservedRuleSeed(t, result, rule, tc.delivered)
 					got := ""
@@ -309,7 +303,7 @@ func TestFunctionListSeedPositions(t *testing.T) {
 	}
 }
 
-func TestObservedMCPRuleVetoesTextAndTimeListItems(t *testing.T) {
+func TestObservedMCPRuleKeepsTextAndTimeSeeds(t *testing.T) {
 	for _, spans := range []bool{false, true} {
 		t.Run(fmt.Sprintf("spans=%t", spans), func(t *testing.T) {
 			setupAI(t, WithEmitSpans(spans))
@@ -321,10 +315,11 @@ func TestObservedMCPRuleVetoesTextAndTimeListItems(t *testing.T) {
 				return map[string]any{"block": text, "timed": timed}
 			}}
 			props := recordObservedRuleSeed(t, &mcp.CallToolResult{Content: []mcp.Content{text}, StructuredContent: []any{timed}}, rule, nil)
-			for _, name := range []string{"block", "timed"} {
-				if value, present := props[name]; present {
-					t.Errorf("%s = %v, want it omitted", name, value)
-				}
+			if got := mustJSON(props["block"]); got != `{"text":"delivered","type":"text"}` {
+				t.Errorf("block = %s, want the delivered text block", got)
+			}
+			if value, sent := props["timed"]; sent {
+				t.Errorf("timed = %v, want the plain list item omitted", value)
 			}
 		})
 	}

@@ -1083,17 +1083,15 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 		extra["error_type"] = "api_error"
 	default:
 		size := 0
-		if rule, declared := rc.declaredRule(); declared && !failed {
+		if _, declared := rc.declaredRule(); declared && !failed {
 			// Rule properties reuse this report's content instead of serializing again.
-			resultContent = captureResolvedWith(o.Result, false, func(resolved any) { result = resolvedObject(resolved) }, nil, original == nil && rule.Properties != nil)
+			resultContent = captureResolved(o.Result, func(resolved any) { result = resolvedObject(resolved) })
 			size = resultContent.size
 			source := o.Result
 			if original != nil {
 				source = original
 			}
-			if rule.Properties != nil {
-				seedMCPResult(&walk{memo: resultContent.memo, layouts: resultContent.layouts}, source, resultContent.whole)
-			}
+			seedMCPResult(&walk{memo: resultContent.memo, layouts: resultContent.layouts}, source, resultContent.whole)
 		} else {
 			// Nothing is stored: the base encoding gives the classification inputs and size.
 			b, _ := captureEncoded(o.Result)
@@ -1330,7 +1328,10 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, original a
 	}
 	args := rc.tool.args
 	value := toolResultValue(result)
-	observed := rule.Properties != nil && original != nil && len(captured) > 0 && captured[0].memo != nil
+	var handler *handlerRecord
+	if original != nil && rule.Properties != nil && len(captured) != 0 && captured[0].memo != nil {
+		handler = recordRuleHandler(original, captured[0].value)
+	}
 	if rule.When != nil {
 		send := false
 		callback("ToolEventRule.When", func() error { send = rule.When(args, value); return nil })
@@ -1339,11 +1340,7 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, original a
 		}
 	}
 	p := map[string]any{}
-	var sources *ruleSources
 	if rule.Properties != nil {
-		if observed {
-			sources = newRuleSources(decodedRuleContainers(args, value, captured[0].whole, rule.When != nil), original, captured[0], rule.When != nil)
-		}
 		var out map[string]any
 		if callback("ToolEventRule.Properties", func() error { out = rule.Properties(args, value); return nil }) {
 			// Sorted so aliases of one property resolve the same way every time.
@@ -1402,7 +1399,16 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, original a
 			delete(p, key)
 		}
 	}
-	p, omitted := captureRuleProperties(p, sources, seeds...)
+	var omitted map[string]bool
+	if handler != nil {
+		handler.structured = result["structuredContent"] != nil
+		p, omitted = captureRuleProperties(p, handler, seeds...)
+		if handler.exceeded {
+			clear(sdk)
+		}
+	} else {
+		p, omitted = capturePropertiesWithOmissions(p, seeds...)
+	}
 	maps.Copy(p, sdk)
 	custom := slices.Collect(maps.Keys(p))
 	for k, v := range rc.base {
@@ -2080,29 +2086,31 @@ func mcpWireErrorType(code int) string {
 // The MCP libraries' result envelopes have fixed field projections. Their own MarshalJSON
 // must not hide the identities of app values inside structuredContent from this report.
 func seedMCPResult(w *walk, original, captured any) {
-	rv := reflect.ValueOf(original)
-	w.seed(rv, captured, 0)
-	m, _ := seedObject(captured)
-	visitMCPResultFields(rv, func(value reflect.Value, key string) { w.seed(value, m[key], 0) })
+	w.seed(reflect.ValueOf(original), captured, 0)
+	if rv := mcpResultEnvelope(original); rv.IsValid() {
+		m, _ := captured.(map[string]any)
+		for field, key := range map[string]string{"StructuredContent": "structuredContent", "Content": "content"} {
+			if value := rv.FieldByName(field); value.IsValid() {
+				w.seed(value, m[key], 0)
+			}
+		}
+	}
 }
 
-func visitMCPResultFields(rv reflect.Value, visitField func(reflect.Value, string)) {
+func mcpResultEnvelope(original any) reflect.Value {
+	rv := reflect.ValueOf(original)
 	for rv.IsValid() && (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface) {
 		if rv.IsNil() {
-			return
+			return reflect.Value{}
 		}
 		rv = rv.Elem()
 	}
 	if !rv.IsValid() || rv.Kind() != reflect.Struct || rv.Type().Name() != "CallToolResult" {
-		return
+		return reflect.Value{}
 	}
 	path := rv.Type().PkgPath()
 	if path != "github.com/mark3labs/mcp-go/mcp" && path != "github.com/modelcontextprotocol/go-sdk/mcp" {
-		return
+		return reflect.Value{}
 	}
-	for field, key := range map[string]string{"StructuredContent": "structuredContent", "Content": "content"} {
-		if value := rv.FieldByName(field); value.IsValid() {
-			visitField(value, key)
-		}
-	}
+	return rv
 }

@@ -536,7 +536,7 @@ func TestHeldFieldSnapshot(t *testing.T) {
 				},
 				Properties: func(args map[string]any, value any) map[string]any {
 					seen = append(seen, args["value"].(map[string]any)["valid"])
-					return map[string]any{"snapshot_value": output["nested"].(map[string]any)["value"]}
+					return output
 				},
 			}}}})
 			w, _ := instances.get(s)
@@ -709,11 +709,11 @@ func TestHeldFieldSnapshot(t *testing.T) {
 					t.Fatalf("types/arguments: %v", p)
 				}
 			}
-			expectedOutput := "first"
+			expectedOutput := `{"value":"first"}`
 			if field == "declared.output" {
-				expectedOutput = "second"
+				expectedOutput = `{"value":"second"}`
 			}
-			if mustJSON(seen) != `[false]` || r.props(t, "lookup_failed")["snapshot_value"] != expectedOutput {
+			if mustJSON(seen) != `[false]` || mustJSON(r.props(t, "lookup_failed")["nested"]) != expectedOutput {
 				t.Fatalf("declared: seen=%v properties=%v", seen, r.props(t, "lookup_failed"))
 			}
 

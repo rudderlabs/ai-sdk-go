@@ -2180,7 +2180,7 @@ func (i *Interaction) recordToolCalls(fromSpan, outputFailure bool, calls ...Too
 		for n, call := range calls {
 			_, rule := cfg().toolRules[names[n]]
 			if captureOn || rule {
-				captured[n] = captureResolvedWith(map[string]any{"args": call.Args, "result": call.Result}, true, nil, nil, len(cfg().toolRules) != 0)
+				captured[n] = captureValueFields(map[string]any{"args": call.Args, "result": call.Result})
 			}
 		}
 		var fire []*recordedTool
@@ -2341,7 +2341,7 @@ func (i *Interaction) recordToolResult(id string, result ToolResult, hasResult, 
 		i.mu.Unlock()
 		var content captureReport
 		if needed && hasResult {
-			content = captureResolvedWith(result.Result, false, nil, nil, len(cfg().toolRules) != 0)
+			content = captureValue(result.Result)
 		}
 		i.mu.Lock()
 		if tool != nil && tool.capped {
@@ -2551,7 +2551,6 @@ func evaluateToolRule(rule ToolEventRule, t recordedTool, capture capture.Resolv
 			}
 		}
 	}
-	// Rule callbacks see the originals above. Encoding sees their detached report snapshots.
 	properties, omitted := captureRuleProperties(custom, nil, captureSeed{memo: t.argsContent.memo, layouts: t.argsContent.layouts}, captureSeed{memo: t.resultContent.memo, layouts: t.resultContent.layouts})
 	resultSize := -1
 	if t.hasResult {

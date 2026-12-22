@@ -36,30 +36,35 @@ type Case struct {
 
 // known makes a newly added applicable case fail until a driver covers it.
 var known = map[string]bool{
-	"A1-delete-nested-key":                 true,
-	"A2-two-properties-share-a-report":     true,
-	"A3-result-is-the-arguments-object":    true,
-	"A5-rule-built-object":                 true,
-	"A7-refilled-list":                     true,
-	"A8-changed-scalar-and-replaced-child": true,
-	"B1-marker-deleted-map":                true,
-	"B1-marker-deleted-list-item":          true,
-	"B2-marker-added-data-replaced":        true,
-	"B4-list-item-removed":                 true,
-	"M1-deleted-key-through-handler":       true,
-	"M1-deleted-key-through-result":        true,
-	"M2-middleware-replaced-object":        true,
-	"M4-masked-field-through-handler":      true,
-	"M4-masked-field-through-result":       true,
-	"M5-dropped-list-item":                 true,
-	"M6-replaced-list-item":                true,
-	"M7-under-dropped-item":                true,
-	"M7-under-item-replaced-by-string":     true,
-	"M7-under-removed-key":                 true,
-	"M8-first-item-removed":                true,
-	"M9-bytes-first-list":                  true,
-	"M20-middleware-added-key":             true,
-	"S1-fits-after-deletions":              true,
+	"A1-delete-nested-key":                  true,
+	"A2-two-properties-share-a-report":      true,
+	"A3-result-is-the-arguments-object":     true,
+	"A5-rule-built-object":                  true,
+	"A7-refilled-list":                      true,
+	"A8-changed-scalar-and-replaced-child":  true,
+	"A9-masked-nested-value":                true,
+	"B1-marker-deleted-map":                 true,
+	"B1-marker-deleted-list-item":           true,
+	"B2-marker-added-data-replaced":         true,
+	"B4-list-item-removed":                  true,
+	"M1-deleted-key-through-handler":        true,
+	"M1-deleted-key-through-result":         true,
+	"M2-middleware-replaced-object":         true,
+	"M4-masked-field-through-handler":       true,
+	"M4-masked-field-through-result":        true,
+	"M5-dropped-list-item":                  true,
+	"M6-replaced-list-item":                 true,
+	"M7-under-dropped-item":                 true,
+	"M7-under-item-replaced-by-string":      true,
+	"M7-under-removed-key":                  true,
+	"M8-first-item-removed":                 true,
+	"M9-bytes-first-list":                   true,
+	"M10-rule-masks-handler-field":          true,
+	"M10-rule-masks-result-field":           true,
+	"M11-rule-change-keeps-middleware-mask": true,
+	"M12-unchanged-handler-list":            true,
+	"M20-middleware-added-key":              true,
+	"S1-fits-after-deletions":               true,
 }
 
 // Load reads the cases that apply to Go and fails on one no driver knows.
@@ -87,10 +92,10 @@ func Load(path string) ([]Case, error) {
 	return cases, nil
 }
 
-// Captures is the capture_content settings the case runs with: both when it names none.
+// Captures also checks the other capture setting for cases with an explicit setting.
 func (c Case) Captures() []bool {
 	if c.Config.CaptureContent != nil {
-		return []bool{*c.Config.CaptureContent}
+		return []bool{*c.Config.CaptureContent, !*c.Config.CaptureContent}
 	}
 	return []bool{true, false}
 }
@@ -139,18 +144,31 @@ func (c Case) ResultOf(arguments any) any {
 // (arguments, result, handler), then builds what the rule returns.
 func (c Case) Properties(roots map[string]any) map[string]any {
 	for _, edit := range c.Setup.Edits {
-		target := resolve(roots, edit["ref"].(string))
+		ref := edit["ref"].(string)
+		target := resolve(roots, ref)
 		switch op := edit["op"]; op {
 		case "delete":
 			delete(target.(map[string]any), edit["key"].(string))
 		case "set":
 			target.(map[string]any)[edit["key"].(string)] = Materialize(edit["value"])
 		case "remove_index":
-			// A Go slice cannot shrink in place: the later items move up and the freed slot is
-			// cleared, as slices.Delete leaves the array the report holds.
 			list, index := target.([]any), int(edit["index"].(float64))
-			copy(list[index:], list[index+1:])
-			list[len(list)-1] = nil
+			shortened := slices.Delete(list, index, index+1)
+			if dot := strings.LastIndexByte(ref, '.'); dot >= 0 {
+				parent, key := ref[:dot], ref[dot+1:]
+				switch container := resolve(roots, parent).(type) {
+				case map[string]any:
+					container[key] = shortened
+				case []any:
+					position, err := strconv.Atoi(key)
+					if err != nil {
+						panic(err)
+					}
+					container[position] = shortened
+				}
+			} else {
+				roots[ref] = shortened
+			}
 		case "replace_items":
 			copy(target.([]any), Materialize(edit["value"]).([]any))
 		default:

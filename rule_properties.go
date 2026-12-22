@@ -1,768 +1,500 @@
 package rudderstackai
 
 import (
-	"encoding/json"
 	"maps"
 	"math"
 	"reflect"
-	"strconv"
-	"unicode/utf8"
-	"unsafe"
+	"slices"
+	"sort"
 )
 
-func captureRuleProperties(live map[string]any, sources *ruleSources, seeds ...captureSeed) (map[string]any, map[string]bool) {
-	out, omitted, layouts := captureProperties(live, sources, true, seeds)
-	if sources != nil {
-		sources.retainReachable()
+var (
+	ruleMapType  = reflect.TypeFor[map[string]any]()
+	ruleListType = reflect.TypeFor[[]any]()
+)
+
+type rulePrior struct {
+	value                 any
+	memo                  map[visit]any
+	seeded, present, item bool
+}
+
+type ruleValue struct {
+	prior  rulePrior
+	sticky any
+	node   *handlerNode
+	cut    bool
+}
+
+type ruleWalk struct {
+	handler  *handlerRecord
+	seeds    map[visit]any
+	args     map[visit]any
+	report   map[visit]any
+	resolved map[visit]ruleValue
+	captured map[visit]ruleValue
+	prior    rulePrior
+	opaque   int
+	cutSeed  bool
+	shadow   bool
+}
+
+func captureRuleProperties(properties map[string]any, handler *handlerRecord, seeds ...captureSeed) (map[string]any, map[string]bool) {
+	if len(properties) == 0 {
+		return map[string]any{}, nil
 	}
-	for name, value := range out {
-		if omitted[name] {
-			continue // Main's omission still counts toward event fit.
+	rule := &ruleWalk{handler: handler, resolved: map[visit]ruleValue{}}
+	if handler != nil {
+		rule.captured = map[visit]ruleValue{}
+	}
+	if handler == nil && len(seeds) != 0 {
+		rule.args = seeds[0].memo
+	}
+	if len(seeds) != 0 {
+		rule.report = seeds[len(seeds)-1].memo
+	}
+	out, omitted := captureProperties(properties, rule, seeds)
+	if handler == nil {
+		return out, omitted
+	}
+	if handler.exceeded {
+		clear(out)
+		return out, nil
+	}
+	if len(rule.captured) == 0 {
+		return out, omitted
+	}
+	delivered := ruleDeliveredValue(handler.delivered, handler.structured)
+	sizes := wholeSizes{counts: map[visit]int{}}
+	remaining := maxWalkNodes - 1
+	for _, key := range slices.Sorted(maps.Keys(out)) {
+		if remaining <= 0 {
+			delete(out, key)
+			continue
 		}
-		pass := deletions{layouts: layouts, seeds: seeds, observed: sources != nil}
-		if sources != nil {
-			pass.matched = sources.keys
+		merged, keep := rule.merge(out[key], delivered)
+		if keep {
+			remaining -= sizes.count(merged)
 		}
-		rv := reflect.ValueOf(live[name])
-		pruned, _ := pass.prune(value, rv, 0)
-		if pass.failed || sources != nil && !sources.allows(rv) {
-			if omitted == nil {
-				omitted = map[string]bool{}
-			}
-			omitted[name] = true
-			delete(out, name)
-		} else {
-			out[name] = pruned
+		if !keep || remaining < 0 {
+			delete(out, key)
+			continue
 		}
+		out[key] = merged
 	}
 	return out, omitted
 }
 
-type ruleSources struct {
-	handler  any
-	keys     map[visit]map[string]bool
-	decoded  map[visit]bool
-	origins  map[visit]bool
-	slices   []ruleSlice
-	memo     map[visit]any
-	layouts  map[unsafe.Pointer]*layout
-	complete bool
-	gated    bool
+func ruleContainer(value reflect.Value) bool {
+	return value.IsValid() && (value.Type() == ruleMapType || value.Type() == ruleListType)
 }
 
-// After When, the argument root is still ours, but its children may have been replaced.
-func decodedRuleContainers(args, result, whole any, gated bool) map[visit]bool {
-	decoded := map[visit]bool{}
-	remember := func(_ reflect.Value, _ string, value reflect.Value) ruleWalkStep {
-		if id, ok := serializerIdentity(value); ok {
-			if decoded[id] {
-				return ruleWalkSkip
-			}
-			decoded[id] = true
-		}
-		return ruleWalkContinue
-	}
-	if gated {
-		if id, ok := serializerIdentity(reflect.ValueOf(args)); ok {
-			decoded[id] = true
-		}
-		object, _ := seedObject(whole)
-		wire := object["structuredContent"]
-		if wire == nil {
-			wire = object["content"]
-		}
-		budget := maxWalkNodes
-		if !matchesRuleWire(reflect.ValueOf(result), wire, &budget, 0) {
-			return decoded
-		}
-		args = nil
-	}
-	for _, input := range []any{result, args} {
-		budget := maxWalkNodes
-		walkRuleData(reflect.ValueOf(input), &budget, true, remember)
-	}
-	return decoded
-}
-
-func newRuleSources(decoded map[visit]bool, handler any, report captureReport, gated bool) *ruleSources {
-	sources := &ruleSources{handler: handler, keys: map[visit]map[string]bool{}, decoded: decoded, memo: report.memo,
-		layouts: report.layouts, gated: gated, origins: map[visit]bool{}}
-	budget := maxWalkNodes
-	root := reflect.ValueOf(handler)
-	sources.complete = sources.recordOrigins(root, &budget, 0)
-	budget = maxWalkNodes
-	object, _ := seedObject(report.whole)
-	sources.prove(root, report.whole, &budget, 0)
-	visitMCPResultFields(root, func(value reflect.Value, name string) { sources.prove(value, object[name], &budget, 0) })
-	return sources
-}
-
-// A post-gate witness can authorize a main seed, but cannot give that seed a new value.
-func (s *ruleSources) prove(value reflect.Value, wire any, budget *int, depth int) bool {
-	if !value.IsValid() || depth >= maxWalkDepth || *budget <= 0 {
-		return false
-	}
-	*budget--
-	if _, opaque := customTarget(value); opaque {
-		return false
-	}
-	switch value.Kind() {
-	case reflect.Interface, reflect.Pointer:
-		witness := s.prove(value.Elem(), wire, budget, depth+1)
-		return value.Kind() == reflect.Interface && witness
-	case reflect.Struct:
-		if object, ok := wire.(map[string]any); ok {
-			for _, field := range cachedJSONFields(value.Type()) {
-				if child, present := object[field.name]; present {
-					s.prove(fieldAt(value, field.index), child, budget, depth+1)
-				}
-			}
-		}
-	case reflect.Map:
-		id, stable := serializerIdentity(value)
-		object, ok := wire.(map[string]any)
-		seed, seeded := s.memo[id].(map[string]any)
-		if !ok || !stable || !seeded || len(object) > *budget || value.Len() > *budget || !matchesRuleWire(reflect.ValueOf(seed), object, budget, depth) {
-			return false
-		}
-		if _, visited := s.keys[id]; visited {
-			return s.keys[id] != nil
-		}
-		s.keys[id] = nil
-		*budget -= value.Len()
-		present := make(map[string]bool, min(len(object), value.Len()))
-		witness := false
-		for it := value.MapRange(); it.Next(); {
-			if name, named := jsonKeyName(it.Key()); named {
-				if child, exists := object[name]; exists {
-					present[name] = true
-					held := it.Value()
-					witness = s.prove(held, child, budget, depth+1) || deliveryWitness(held, child) || witness
-				}
-			}
-		}
-		if witness && (!s.gated || len(present) == len(object)) {
-			s.keys[id] = present
-			return true
-		}
-	}
-	return false
-}
-
-type ruleSlice struct {
-	id    visit
-	first uintptr
-	end   uintptr
-}
-
-func (s *ruleSources) recordOrigins(value reflect.Value, budget *int, depth int) bool {
-	if !value.IsValid() {
-		return true
-	}
-	if *budget <= 0 || depth >= maxWalkDepth {
-		return false
-	}
-	*budget--
-	if id, stable := serializerIdentity(value); stable && (value.Kind() != reflect.Slice || value.Cap() != 0) {
-		if s.origins[id] {
-			return true
-		}
-		s.origins[id] = true
-		if value.Kind() == reflect.Slice && value.Type().Elem().Size() != 0 {
-			first := value.Pointer()
-			s.slices = append(s.slices, ruleSlice{id, first, first + uintptr(value.Cap())*value.Type().Elem().Size()})
-		}
-	}
-	switch value.Kind() {
-	case reflect.Interface, reflect.Pointer:
-		return s.recordOrigins(value.Elem(), budget, depth+1)
-	case reflect.Map:
-		if value.Len() > *budget {
-			return false
-		}
-		for it := value.MapRange(); it.Next(); {
-			if !s.recordOrigins(it.Key(), budget, depth+1) || !s.recordOrigins(it.Value(), budget, depth+1) {
-				return false
-			}
-		}
-	case reflect.Slice, reflect.Array:
-		switch value.Type().Elem().Kind() {
-		case reflect.Interface, reflect.Pointer, reflect.Map, reflect.Slice, reflect.Array, reflect.Struct:
-			for index := range value.Len() {
-				if !s.recordOrigins(value.Index(index), budget, depth+1) {
-					return false
-				}
-			}
-		}
-	case reflect.Struct:
-		for index := range value.NumField() {
-			if !s.recordOrigins(value.Field(index), budget, depth+1) {
-				return false
-			}
-		}
-	case reflect.Func, reflect.Chan, reflect.UnsafePointer:
-		return false
-	}
-	return true
-}
-
-func (s *ruleSources) canResolve(value reflect.Value) bool {
-	if _, opaque := customTarget(value); opaque {
-		return false
-	}
-	switch value.Kind() {
-	case reflect.Pointer, reflect.Struct, reflect.Array:
-		return false
-	case reflect.Map, reflect.Slice:
-		id, stable := serializerIdentity(value)
-		return !stable || !s.origins[id] || value.Kind() == reflect.Slice && value.Len() == 0 && value.Cap() == 0
-	default:
-		return true
-	}
-}
-
-func deliveryWitness(live reflect.Value, wire any) bool {
-	if live.Kind() == reflect.Interface {
-		live = live.Elem()
-	}
-	if !live.IsValid() || !live.CanInterface() {
-		return false
-	}
-	if _, custom := customTarget(live); custom {
-		return false
-	}
-	value := live.Interface()
-	switch wire := wire.(type) {
-	case string:
-		if live.Kind() != reflect.String || live.Type() == jsonNumberType {
-			return false
-		}
-		text := live.String()
-		if !utf8.ValidString(text) {
-			text = string([]rune(text))
-		}
-		return text == wire
-	case bool:
-		return live.Kind() == reflect.Bool && live.Bool() == wire
-	case json.Number:
-		if live.CanInt() || live.CanUint() || live.CanFloat() || live.Type() == jsonNumberType {
-			encoded, err := json.Marshal(value)
-			return err == nil && string(encoded) == string(wire)
-		}
-		return false
-	}
-	return plain(value) && value != nil && reflect.DeepEqual(value, wire)
-}
-
-func (s *ruleSources) allows(live reflect.Value) bool {
-	budget := maxWalkNodes
-	return walkRuleData(live, &budget, true, func(_ reflect.Value, _ string, value reflect.Value) ruleWalkStep {
-		if _, opaque := customTarget(value); opaque {
-			return ruleWalkReject
-		}
-		switch value.Kind() {
-		case reflect.Map, reflect.Slice:
-			id, _ := serializerIdentity(value)
-			if s.keys[id] != nil {
-				return ruleWalkSkip
-			}
-			if value.Kind() == reflect.Slice && value.Len() == 0 && value.Cap() == 0 {
-				return ruleWalkSkip
-			}
-			if _, seeded := s.memo[id]; seeded || s.origins[id] {
-				return ruleWalkReject
-			}
-			if s.decoded[id] {
-				return ruleWalkContinue
-			}
-			if s.gated || !s.complete {
-				return ruleWalkReject
-			}
-			if value.Kind() == reflect.Slice {
-				if !s.safeSubslice(value, &budget) {
-					return ruleWalkReject
-				}
-			} else if value.Type() == reflect.TypeFor[map[string]any]() {
-				if object := value.Interface().(map[string]any); hasRulePayload(object, cfg().emitSpans) && ruleMediaObject(object) {
-					return ruleWalkReject
-				}
-			}
-		case reflect.Pointer, reflect.Struct, reflect.Array:
-			return ruleWalkReject
-		}
-		return ruleWalkContinue
-	})
-}
-
-func (s *ruleSources) safeSubslice(value reflect.Value, budget *int) bool {
-	first, size := value.Pointer(), value.Type().Elem().Size()
-	end := first + uintptr(value.Len())*size
-	for _, origin := range s.slices {
-		*budget--
-		if *budget <= 0 {
-			return false
-		}
-		if size == 0 || value.Type().Elem() != origin.id.typ.Elem() || end <= origin.first || first >= origin.end {
+func (rule *ruleWalk) splitSeeds(memo map[visit]any) {
+	rule.seeds = map[visit]any{}
+	for key, value := range memo {
+		if key.typ != ruleMapType && key.typ != ruleListType {
 			continue
 		}
-		if first < origin.first {
-			return false
-		}
-		start := int((first - origin.first) / size)
-		wire, ok := s.memo[origin.id].([]any)
-		if !ok || len(wire) != origin.id.n || value.Len() > len(wire)-start || value.Len() > *budget {
-			return false
-		}
-		if lay := s.layouts[reflect.ValueOf(wire).UnsafePointer()]; lay != nil && len(lay.skips) != 0 {
-			return false
-		}
-		*budget -= value.Len()
-		for index := range value.Len() {
-			if !deliveryWitness(value.Index(index), wire[start+index]) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func ruleMediaObject(object map[string]any) bool {
-	for name, value := range object {
-		media, blob := markers(name, reflect.ValueOf(value))
-		if media || blob && cfg().emitSpans {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *ruleSources) retainReachable() {
-	if len(s.keys) == 0 {
-		return
-	}
-	seen := make(map[visit]bool, len(s.keys))
-	budget := maxWalkNodes
-	inspect := func(_ reflect.Value, _ string, value reflect.Value) ruleWalkStep {
-		if id, ok := serializerIdentity(value); ok && s.keys[id] != nil {
-			seen[id] = true
-		}
-		return ruleWalkContinue
-	}
-	rv := reflect.ValueOf(s.handler)
-	walkRuleData(rv, &budget, false, inspect)
-	visitMCPResultFields(rv, func(value reflect.Value, _ string) { walkRuleData(value, &budget, false, inspect) })
-	maps.DeleteFunc(s.keys, func(id visit, _ map[string]bool) bool { return !seen[id] })
-}
-
-type ruleWalkStep int
-
-const (
-	ruleWalkContinue ruleWalkStep = iota
-	ruleWalkSkip
-	ruleWalkReject
-)
-
-func walkRuleData(root reflect.Value, budget *int, lists bool, inspect func(reflect.Value, string, reflect.Value) ruleWalkStep) bool {
-	var next func(reflect.Value, string, reflect.Value, int) bool
-	next = func(parent reflect.Value, name string, value reflect.Value, depth int) bool {
-		if !value.IsValid() {
-			return true
-		}
-		if depth >= maxWalkDepth || *budget <= 0 {
-			return false
-		}
-		*budget--
-		switch inspect(parent, name, value) {
-		case ruleWalkSkip:
-			return true
-		case ruleWalkReject:
-			return false
-		}
-		if _, opaque := customTarget(value); opaque {
-			return true
-		}
-		switch value.Kind() {
-		case reflect.Interface, reflect.Pointer:
-			return next(reflect.Value{}, "", value.Elem(), depth+1)
-		case reflect.Map:
-			if value.Len() > *budget {
-				return false
-			}
-			for it := value.MapRange(); it.Next(); {
-				key := it.Key()
-				name, plainKey := jsonKeyName(key)
-				if !plainKey && lists {
-					name, plainKey = mapKey(key)
-				}
-				if !plainKey {
-					*budget--
-					continue
-				}
-				if !next(value, name, it.Value(), depth+1) {
-					return false
-				}
-			}
-		case reflect.Slice, reflect.Array:
-			if lists && value.Type().Elem().Kind() != reflect.Uint8 {
-				for index := range value.Len() {
-					if !next(reflect.Value{}, "", value.Index(index), depth+1) {
-						return false
-					}
-				}
-			}
-		case reflect.Struct:
-			for _, field := range cachedJSONFields(value.Type()) {
-				if !next(value, field.name, fieldAt(value, field.index), depth+1) {
-					return false
-				}
-			}
-		}
-		return true
-	}
-	return next(reflect.Value{}, "", root, 0)
-}
-
-type deletions struct {
-	layouts  map[unsafe.Pointer]*layout
-	matched  map[visit]map[string]bool
-	seeds    []captureSeed
-	observed bool
-	scanned  int  // entries visited or copied across the pass
-	failed   bool // the budget ran out before every deletion was seen
-}
-
-func (d *deletions) scan(entries int) bool {
-	if d.failed || entries > maxWalkNodes-d.scanned {
-		d.failed = true
-		return false
-	}
-	d.scanned += entries
-	return true
-}
-
-func (d *deletions) prune(captured any, live reflect.Value, depth int) (any, bool) {
-	return d.pruneSeeded(captured, live, depth, false)
-}
-
-func (d *deletions) pruneSeeded(captured any, live reflect.Value, depth int, seeded bool) (any, bool) {
-	if list, ok := captured.([]any); ok {
-		if seeded || d.hasSeed(live) {
-			d.checkListMedia(list, live)
-		}
-		return captured, false
-	}
-	c, ok := captured.(map[string]any)
-	if !ok || c == nil || d.failed {
-		return captured, false
-	}
-	copied := reflect.ValueOf(c).UnsafePointer()
-	lay := d.layouts[copied]
-	if lay != nil && lay.opaque {
-		return captured, false
-	}
-	// App serializer output is not the value's own keys: it is kept as captured.
-	var key visit
-	for ; depth < maxWalkDepth; depth++ {
-		if !live.IsValid() {
-			break
-		}
-		if _, custom := customTarget(live); custom {
-			return captured, false
-		}
-		if id, stable := serializerIdentity(live); stable {
-			key = id
-			_, found := d.seed(id)
-			seeded = seeded || found
-		}
-		if live.Kind() != reflect.Interface && live.Kind() != reflect.Pointer {
-			break
-		}
-		if live.IsNil() {
-			break
-		}
-		live = live.Elem()
-	}
-	if depth >= maxWalkDepth {
-		d.failed = true
-		return captured, false
-	}
-	if live.Kind() != reflect.Map && live.Kind() != reflect.Struct || live.Kind() == reflect.Map && live.IsNil() {
-		return captured, false
-	}
-	pruned := c
-	changed := false
-	set := func(name string, value any) {
-		if !changed {
-			if !d.scan(len(c)) {
-				return
-			}
-			pruned, changed = maps.Clone(c), true
-		}
-		if value == nil {
-			delete(pruned, name)
-		} else {
-			pruned[name] = value
-		}
-	}
-	switch live.Kind() {
-	case reflect.Map:
-		keys := reflect.New(live.Type().Key()).Elem()
-		if keys.Kind() != reflect.String && keys.Type().Implements(textType) {
-			return captured, false // app code names its keys
-		}
-		if !d.scan(len(c)) {
-			return captured, false
-		}
-		holds := func(name string) reflect.Value { return mapIndexByName(live, keys, name) }
-		if keys.Kind() == reflect.Interface {
-			if !d.scan(live.Len()) {
-				return captured, false
-			}
-			index := make(map[string]reflect.Value)
-			for it := live.MapRange(); it.Next(); {
-				if name, named := mapKey(it.Key()); named {
-					if _, present := c[name]; present || name == "uri" || name == "type" || mediaKeys[name] {
-						if index[name].IsValid() {
-							d.failed = true
-							return captured, false
-						}
-						index[name] = it.Value()
-					}
-				}
-			}
-			holds = func(name string) reflect.Value { return index[name] }
-		}
-		matched, paired := d.matched[key]
-		media, blob := markers("type", holds("type"))
-		for marker := range mediaKeys {
-			media = media || holds(marker).IsValid()
-		}
-		for name, child := range c {
-			if d.failed {
-				return captured, false
-			}
-			if held := holds(name); held.IsValid() {
-				if (media && payloadKeys[name] || blob && name == "content" && cfg().emitSpans) && !provedReplacement(held, child) {
-					set(name, nil)
-					continue
-				}
-				if value, cut := d.pruneSeeded(child, held, depth+1, seeded); cut {
-					set(name, value)
-				}
+		if rule.handler == nil {
+			if _, omit := value.(omitRuleSeed); omit {
 				continue
 			}
-			inlined := name == "mime_type" && c["type"] == "blob" && holds("uri").IsValid()
-			if !inlined && (!paired || matched[name]) && (name != "NaN" || !keys.CanFloat()) {
-				set(name, nil)
-			}
+		} else if rule.handler.nodes[key] == nil {
+			continue
 		}
-	case reflect.Struct:
-		fields := cachedJSONFields(live.Type())
-		if !d.scan(len(fields)) {
-			return captured, false
-		}
-		media, blob := structMarkers(live)
-		for _, f := range fields {
-			if d.failed {
-				return captured, false
-			}
-			if child, present := c[f.name]; present {
-				held := fieldAt(live, f.index)
-				if (media && payloadKeys[f.name] || blob && f.name == "content" && cfg().emitSpans) && !provedReplacement(held, child) {
-					set(f.name, nil)
-					continue
-				}
-				if value, cut := d.pruneSeeded(child, held, depth+1, seeded); cut {
-					set(f.name, value)
-				}
-			}
-		}
+		rule.seeds[key] = value
+		delete(memo, key)
 	}
-	if d.failed {
-		return captured, false
-	}
-	return pruned, changed
 }
 
-func provedReplacement(live reflect.Value, captured any) bool {
-	if live.Kind() == reflect.Interface {
-		live = live.Elem()
+func (w *walk) ruleTyped(value reflect.Value) (any, bool) {
+	rule := w.rule
+	if !value.IsValid() || value.Kind() == reflect.Interface {
+		return w.captureTyped(value)
 	}
-	return live.IsValid() && live.CanInterface() && plain(live.Interface()) && plain(captured) && !reflect.DeepEqual(live.Interface(), captured)
+	container := ruleContainer(value)
+	if !w.resolve {
+		if !container {
+			return w.captureTyped(value)
+		}
+		key, _ := serializerIdentity(value)
+		info, marked := rule.resolved[key]
+		if !marked {
+			return w.captureTyped(value)
+		}
+		return w.copyRuleValue(value, info)
+	}
+	key, stable := serializerIdentity(value)
+	if !container || rule.opaque != 0 {
+		if container {
+			if old, ok := rule.seeds[key]; ok {
+				if seed, omit := old.(omitRuleSeed); omit {
+					w.propertySeedHits++
+					old = seed.value
+				}
+				return old, true
+			}
+		}
+		if rule.prior.seeded && !ruleScalar(value) {
+			if !rule.prior.present {
+				w.omitted, w.rejected, w.written = true, false, nil
+				return nil, false
+			}
+			w.omitted, w.rejected, w.written = false, false, nil
+			if old, reused := rule.prior.memo[key]; rule.prior.item && stable && reused {
+				if seed, omit := old.(omitRuleSeed); omit {
+					w.propertySeedHits++
+					old = seed.value
+				}
+				return old, true
+			}
+			return rule.prior.value, true
+		}
+		rule.opaque++
+		defer func() { rule.opaque-- }()
+		return w.captureTyped(value)
+	}
+	prior := rule.prior
+	defer func() { rule.prior = prior }()
+	info := ruleValue{}
+	if rule.handler != nil {
+		info.node = rule.handler.nodes[key]
+	}
+	if old, seeded := rule.seeds[key]; stable && seeded {
+		if seed, omit := old.(omitRuleSeed); omit {
+			old = seed.value
+		}
+		memo := rule.report
+		if _, present := memo[key]; !present {
+			memo = rule.args
+		}
+		info.prior = rulePrior{value: old, memo: memo, seeded: true, present: true}
+		info.sticky = old
+		if atStart, present := rule.args[key]; present {
+			info.sticky = atStart
+		}
+		rule.prior = info.prior
+	} else {
+		rule.prior = rulePrior{seeded: prior.seeded, memo: prior.memo}
+	}
+	cuts := w.cuts
+	out, keep := w.captureTyped(value)
+	if copied, ok := serializerIdentity(reflect.ValueOf(out)); keep && ok && (info.node != nil || info.prior.seeded) {
+		info.cut = cuts != w.cuts || rule.resolved[copied].cut
+		rule.resolved[copied] = info
+	}
+	return out, keep
 }
 
-func (d *deletions) checkListMedia(list []any, live reflect.Value) {
-	if !d.listHasPayload(list) || d.failed {
+func ruleScalar(value reflect.Value) bool {
+	if value.Type().PkgPath() != "" {
+		return false
+	}
+	switch value.Kind() {
+	case reflect.Bool, reflect.String, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr, reflect.Float32, reflect.Float64:
+		return true
+	}
+	return false
+}
+
+func (w *walk) ruleChild(value reflect.Value, key string, index int) (any, bool) {
+	if w.rule == nil || !w.resolve || !w.rule.prior.seeded {
+		return w.typed(value)
+	}
+	prior := w.rule.prior
+	defer func() { w.rule.prior = prior }()
+	w.rule.prior = rulePrior{seeded: true, memo: prior.memo, item: index >= 0}
+	switch old := prior.value.(type) {
+	case map[string]any:
+		if index < 0 {
+			w.rule.prior.value, w.rule.prior.present = old[key]
+		}
+	case []any:
+		if index < 0 {
+			break
+		}
+		lay := w.layouts[reflect.ValueOf(old).UnsafePointer()]
+		if lay != nil {
+			skipped := sort.Search(len(lay.skips), func(n int) bool { return lay.skips[n]+n >= index })
+			if skipped < len(lay.skips) && lay.skips[skipped]+skipped == index {
+				break
+			}
+			index -= skipped
+		}
+		if index < len(old) {
+			w.rule.prior.value = old[index]
+			w.rule.prior.present = true
+		}
+	}
+	return w.typed(value)
+}
+
+func (w *walk) copyRuleValue(value reflect.Value, info ruleValue) (any, bool) {
+	start, cuts := w.nodes, w.cuts
+	shadow := info.prior.seeded && !w.rule.shadow
+	if shadow {
+		w.rule.shadow = true
+	}
+	out, keep := w.captureTyped(value)
+	info.cut = info.cut || cuts != w.cuts
+	if shadow {
+		w.rule.shadow = false
+		// A deletion must not let a later value through a budget main already spent.
+		previous := &walk{path: map[visit]bool{}, legacy: w.legacy, preserve: true, budget: true, nodes: start,
+			depth: w.depth, layouts: w.layouts, countsLeftOut: true}
+		previous.strip(info.prior.value)
+		w.nodes = max(w.nodes, previous.nodes)
+		w.rule.cutSeed = w.rule.cutSeed || previous.cuts != 0
+	}
+	if info.prior.seeded && w.rule.handler == nil {
+		if object, ok := out.(map[string]any); ok {
+			old, _ := info.sticky.(map[string]any)
+			if info.sticky == nil || w.isBytes(old) {
+				return nil, false
+			}
+			kind, _ := old["type"].(string)
+			w.cutPayload(object, mediaMap(old), kind == "blob" || kind == "image-data" || kind == "file-data")
+		}
+	}
+	if key, ok := serializerIdentity(reflect.ValueOf(out)); keep && ok && info.node != nil {
+		w.rule.captured[key] = info
+	}
+	return out, keep
+}
+
+type handlerRecord struct {
+	nodes      map[visit]*handlerNode
+	delivered  any
+	remaining  int
+	exceeded   bool
+	structured bool
+}
+
+type handlerNode struct {
+	parent    *handlerNode
+	key       string
+	index     int
+	underList bool
+	shared    bool
+	object    map[string]any
+	items     []any
+	value     any
+}
+
+func recordRuleHandler(original, delivered any) *handlerRecord {
+	record := &handlerRecord{nodes: map[visit]*handlerNode{}, delivered: delivered, remaining: maxWalkNodes}
+	if envelope := mcpResultEnvelope(original); envelope.IsValid() {
+		original = envelope.FieldByName("StructuredContent").Interface()
+		if original == nil {
+			original = envelope.FieldByName("Content").Interface()
+		}
+	} else if envelope, ok := original.(map[string]any); ok {
+		if value := envelope["structuredContent"]; value != nil {
+			original = value
+		} else if value := envelope["content"]; value != nil {
+			original = value
+		}
+	}
+	record.add(original, nil, "", -1, 0)
+	return record
+}
+
+func (record *handlerRecord) add(value any, parent *handlerNode, name string, index, depth int) {
+	rv := reflect.ValueOf(value)
+	if record.exceeded || !ruleContainer(rv) || rv.IsNil() || rv.Kind() == reflect.Slice && rv.Cap() == 0 {
 		return
 	}
-	budget := maxWalkNodes - d.scanned
-	suspect := false
-	d.failed = !walkRuleData(live, &budget, true, func(parent reflect.Value, name string, value reflect.Value) ruleWalkStep {
-		media, blob := markers(name, value)
-		if media || blob && cfg().emitSpans {
-			if !d.observed && parent.Kind() == reflect.Map {
-				id, _ := serializerIdentity(parent)
-				seed, _ := d.seed(id)
-				if owner, ok := seed.(map[string]any); ok && !hasRulePayload(owner, cfg().emitSpans) {
-					return ruleWalkContinue
+	key, _ := serializerIdentity(rv)
+	if previous := record.nodes[key]; previous != nil {
+		previous.shared = true
+		return
+	}
+	record.remaining -= rv.Len()
+	if record.remaining < 1 || depth >= maxWalkDepth {
+		record.exceeded = true
+		return
+	}
+	node := &handlerNode{parent: parent, key: name, index: index, underList: index >= 0 || parent != nil && parent.underList, value: value}
+	record.nodes[key] = node
+	switch value := value.(type) {
+	case map[string]any:
+		node.object = maps.Clone(value)
+		for name, child := range value {
+			record.add(child, node, name, -1, depth+2)
+		}
+	case []any:
+		node.items = slices.Clone(value)
+		for index, child := range value {
+			record.add(child, node, "", index, depth+2)
+		}
+	}
+}
+
+func ruleDeliveredValue(value any, structured bool) any {
+	result, _ := value.(map[string]any)
+	if structured {
+		return result["structuredContent"]
+	}
+	return captureContent(toolResultValue(result))
+}
+
+func (node *handlerNode) delivered(root any) any {
+	if node.shared {
+		return nil
+	}
+	if node.parent == nil {
+		return root
+	}
+	parent := node.parent.delivered(root)
+	if node.index >= 0 {
+		list, _ := parent.([]any)
+		if node.index < len(list) {
+			return list[node.index]
+		}
+		return nil
+	}
+	object, _ := parent.(map[string]any)
+	return object[node.key]
+}
+
+func sameRuleEntry(before, after any) bool {
+	left, right := reflect.ValueOf(before), reflect.ValueOf(after)
+	if !left.IsValid() || !right.IsValid() {
+		return !left.IsValid() && !right.IsValid()
+	}
+	if left.Type() != right.Type() {
+		return false
+	}
+	if ruleScalar(left) {
+		if left.Kind() == reflect.Float64 || left.Kind() == reflect.Float32 {
+			return math.Float64bits(left.Float()) == math.Float64bits(right.Float())
+		}
+		return left.Equal(right)
+	}
+	if key, stable := serializerIdentity(left); stable {
+		other, _ := serializerIdentity(right)
+		return key == other
+	}
+	return left == right
+}
+
+func (record *handlerRecord) unchanged(value any) bool {
+	key, _ := serializerIdentity(reflect.ValueOf(value))
+	node := record.nodes[key]
+	if node == nil {
+		return true
+	}
+	if node.shared {
+		return false
+	}
+	switch value := value.(type) {
+	case map[string]any:
+		if len(node.object) != len(value) {
+			return false
+		}
+		for key, old := range node.object {
+			if now, ok := value[key]; !ok || !sameRuleEntry(old, now) || !record.unchanged(now) {
+				return false
+			}
+		}
+	case []any:
+		for index, old := range node.items {
+			if now := value[index]; !sameRuleEntry(old, now) || !record.unchanged(now) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (rule *ruleWalk) merge(value, delivered any) (any, bool) {
+	key, _ := serializerIdentity(reflect.ValueOf(value))
+	info := rule.captured[key]
+	node := info.node
+	if node != nil && (node.underList || info.cut) {
+		return nil, false
+	}
+	switch live := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(live))
+		if node != nil {
+			return rule.mergeObject(out, live, delivered, info)
+		}
+		for key, child := range live {
+			merged, keep := rule.merge(child, delivered)
+			if !keep {
+				return nil, false
+			}
+			out[key] = merged
+		}
+		return out, true
+	case []any:
+		if node != nil {
+			list, ok := node.delivered(delivered).([]any)
+			return list, ok && rule.handler.unchanged(node.value)
+		}
+		out := make([]any, len(live))
+		for index, child := range live {
+			merged, keep := rule.merge(child, delivered)
+			if !keep {
+				return nil, false
+			}
+			out[index] = merged
+		}
+		return out, true
+	default:
+		return value, true
+	}
+}
+
+func (rule *ruleWalk) mergeObject(out, live map[string]any, delivered any, info ruleValue) (any, bool) {
+	node := info.node
+	visible, ok := node.delivered(delivered).(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	matched := false
+	current := node.value.(map[string]any)
+	for key, value := range visible {
+		_, existed := node.object[key]
+		matched = matched || existed
+		if _, present := current[key]; !existed && !present {
+			out[key] = value
+		}
+	}
+	if !matched {
+		return nil, false
+	}
+	for key, child := range live {
+		if old, existed := node.object[key]; existed && sameRuleEntry(old, current[key]) {
+			visibleChild, present := visible[key]
+			if !present {
+				continue
+			}
+			childKey, _ := serializerIdentity(reflect.ValueOf(child))
+			if rule.captured[childKey].node == nil {
+				if text, ok := old.(string); !ok || child == text {
+					child = visibleChild
 				}
-			}
-			suspect = true
-			return ruleWalkReject
-		}
-		return ruleWalkContinue
-	})
-	if suspect && d.observed {
-		d.failed = !matchesRuleWire(live, list, &budget, 0)
-	}
-	d.scanned = maxWalkNodes - budget
-}
-
-func (d *deletions) seed(id visit) (any, bool) {
-	for index := len(d.seeds) - 1; index >= 0; index-- {
-		if value, exists := d.seeds[index].memo[id]; exists {
-			return value, true
-		}
-	}
-	return nil, false
-}
-
-func (d *deletions) hasSeed(value reflect.Value) bool {
-	for depth := 0; value.Kind() == reflect.Interface || value.Kind() == reflect.Pointer; depth++ {
-		if depth == maxWalkDepth {
-			return true
-		}
-		if id, stable := serializerIdentity(value); stable {
-			if _, exists := d.seed(id); exists {
-				return true
+				out[key] = child
+				continue
 			}
 		}
-		value = value.Elem()
+		merged, keep := rule.merge(child, delivered)
+		if !keep {
+			return nil, false
+		}
+		out[key] = merged
 	}
-	id, _ := serializerIdentity(value)
-	_, exists := d.seed(id)
-	return exists
-}
-
-func matchesRuleWire(live reflect.Value, wire any, budget *int, depth int) bool {
-	if *budget <= 0 || depth >= maxWalkDepth {
-		return false
+	legacy := !cfg().emitSpans
+	if !legacy {
+		if isBytes(out) {
+			return nil, false
+		}
+		out = inlineFree(out)
 	}
-	*budget--
-	if live.Kind() == reflect.Interface {
-		live = live.Elem()
-	}
-	if !live.IsValid() {
-		return wire == nil
-	}
-	if _, opaque := customTarget(live); opaque {
-		return false
-	}
-	switch wire := wire.(type) {
-	case []any:
-		if live.Kind() != reflect.Slice && live.Kind() != reflect.Array || live.Len() != len(wire) {
-			return false
-		}
-		for index, child := range wire {
-			if !matchesRuleWire(live.Index(index), child, budget, depth+1) {
-				return false
-			}
-		}
-		return true
-	case map[string]any:
-		if live.Kind() != reflect.Map || live.Type().Key().Kind() != reflect.String || live.Len() != len(wire) || len(wire) > *budget {
-			return false
-		}
-		if live.UnsafePointer() == reflect.ValueOf(wire).UnsafePointer() {
-			return true
-		}
-		key := reflect.New(live.Type().Key()).Elem()
-		for name, child := range wire {
-			key.SetString(name)
-			item := live.MapIndex(key)
-			if !item.IsValid() || !matchesRuleWire(item, child, budget, depth+1) {
-				return false
-			}
-		}
-		return true
-	default:
-		return deliveryWitness(live, wire)
-	}
-}
-
-func (d *deletions) listHasPayload(value any) bool {
-	if !d.scan(1) {
-		return false
-	}
-	switch children := value.(type) {
-	case map[string]any:
-		if hasRulePayload(children, cfg().emitSpans) {
-			return true
-		}
-		for _, child := range children {
-			if d.failed {
-				break
-			}
-			if d.listHasPayload(child) {
-				return true
-			}
-		}
-	case []any:
-		for _, child := range children {
-			if d.failed {
-				break
-			}
-			if d.listHasPayload(child) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func hasRulePayload(object map[string]any, spans bool) bool {
-	if spans {
-		if _, ok := object["content"]; ok {
-			return true
-		}
-	}
-	for name := range payloadKeys {
-		if _, ok := object[name]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-func mapIndexByName(live, key reflect.Value, name string) reflect.Value {
-	switch {
-	case key.Kind() == reflect.String:
-		key.SetString(name)
-	case key.CanInt():
-		value, err := strconv.ParseInt(name, 10, key.Type().Bits())
-		if err != nil || strconv.FormatInt(value, 10) != name {
-			return reflect.Value{}
-		}
-		key.SetInt(value)
-	case key.CanUint():
-		value, err := strconv.ParseUint(name, 10, key.Type().Bits())
-		if err != nil || strconv.FormatUint(value, 10) != name {
-			return reflect.Value{}
-		}
-		key.SetUint(value)
-	case key.Kind() == reflect.Bool:
-		if name != "true" && name != "false" {
-			return reflect.Value{}
-		}
-		key.SetBool(name == "true")
-	case key.CanFloat():
-		value, err := strconv.ParseFloat(name, key.Type().Bits())
-		if err != nil || primitiveFloatKey(value) != name || math.IsNaN(value) {
-			return reflect.Value{}
-		}
-		key.SetFloat(value)
-	default:
-		return reflect.Value{}
-	}
-	return live.MapIndex(key)
+	stripping := walk{legacy: legacy}
+	stripping.cutPayload(out, mediaMap(live) || mediaMap(visible), false)
+	return stripMap(out), true
 }

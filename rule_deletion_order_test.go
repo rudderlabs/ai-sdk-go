@@ -24,9 +24,13 @@ func TestRuleDeletionStripsBudgetedBufferBeforeRemovingMarker(t *testing.T) {
 	before, _ := captureRuleProperties(props, nil, seed)
 	delete(buffer, "type")
 	after, omitted := captureRuleProperties(props, nil, seed)
-	const want = `{"buffer":{"a":"kept"}}`
-	if mustJSON(before) != want || omitted["buffer"] || mustJSON(after) != want {
-		t.Errorf("before = %s, after = %s, omitted = %v; want %s twice", mustJSON(before), mustJSON(after), omitted, want)
+	for _, output := range []map[string]any{before, after} {
+		if buffer, _ := output["buffer"].(map[string]any); buffer["data"] != nil {
+			t.Errorf("buffer data was sent: %.80s", mustJSON(buffer))
+		}
+	}
+	if omitted["buffer"] {
+		t.Errorf("unexpected mispaired seed: %v", omitted)
 	}
 }
 

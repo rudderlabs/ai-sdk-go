@@ -129,11 +129,11 @@ func TestRound2MCPRuleBufferShapedProperties(t *testing.T) {
 			s.AddTool(&mcp.Tool{Name: "lookup", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
 			})
-			r := wrap(t, s, Options{EventRules: EventRules{Tools: map[string]ToolEventRule{"lookup": {Event: "looked_up", Properties: func(args map[string]any, _ any) map[string]any {
-				return map[string]any{"type": "Buffer", "data": args["data"]}
+			r := wrap(t, s, Options{EventRules: EventRules{Tools: map[string]ToolEventRule{"lookup": {Event: "looked_up", Properties: func(map[string]any, any) map[string]any {
+				return map[string]any{"type": "Buffer", "data": []int{1, 2}}
 			}}}}})
 			cs := connectMaybeObserved(t, s, observe)
-			if _, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "lookup", Arguments: map[string]any{"data": []int{1, 2}}}); err != nil {
+			if _, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "lookup"}); err != nil {
 				t.Fatal(err)
 			}
 			p := r.wait(t, "looked_up", 1)[0].Properties
@@ -178,12 +178,12 @@ func TestRound2MCPSeedMapKeys(t *testing.T) {
 				t.Fatal(err)
 			}
 			p := r.wait(t, "looked_up", 1)[0].Properties
-			got, present := p["child"]
-			if calls != 1 { // the library's write
-				t.Fatalf("calls=%d, want 1", calls)
+			want := 1 // the library's write
+			if key == "text" {
+				want = 2 // not seeded, so the rule property runs it once more
 			}
-			if present {
-				t.Fatalf("child=%v, want opaque handler property left out", got)
+			if mustJSON(p["child"]) != `{"v":1}` || calls != want {
+				t.Fatalf("child=%v calls=%d want %d", p["child"], calls, want)
 			}
 		})
 	}
