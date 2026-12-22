@@ -756,7 +756,6 @@ func captureProperties(p map[string]any, rule *ruleWalk, seeds []captureSeed) (m
 					position.nodes = start
 					v, keep = position.entry(v)
 					c.nodes = max(c.nodes, position.nodes)
-					keep = keep && position.cuts == 0
 				}
 			}
 			if keep {
@@ -2028,6 +2027,10 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 		}
 		w.rejected = false
 		w.written = nil
+		if t == reflect.TypeFor[intersectedRuleList]() && len(list) != rv.Len() {
+			w.omitted = true
+			return nil, false
+		}
 		if (len(skips) > 0 || len(items) > 0 || rejected && w.resolve) && cap(list) > 0 && w.layoutsOn {
 			w.keepLayout(list, &layout{skips: skips, items: items, rejected: rejected && w.resolve})
 		}

@@ -25,6 +25,8 @@ type ruleValue struct {
 	payload rulePayload
 }
 
+type intersectedRuleList []any
+
 type ruleWalk struct {
 	handler     *handlerRecord
 	seeds       map[visit]any
@@ -376,7 +378,7 @@ func (w *walk) copyRuleValue(value reflect.Value, info ruleValue) (any, bool) {
 	if shadow {
 		w.rule.shadow = false
 		w.nodes = max(w.nodes, previous.nodes)
-		w.rule.cutSeed = w.rule.cutSeed || previous.cuts != 0 && (w.rule.handler != nil || info.cut)
+		w.rule.cutSeed = w.rule.cutSeed || w.rule.handler == nil && previous.cuts != 0 && info.cut
 		if object, _ := info.sticky.(map[string]any); previous.cuts != 0 && object["type"] == "Buffer" {
 			info.payload |= ruleMedia
 		}
@@ -642,7 +644,7 @@ func (rule *ruleWalk) intersectNode(live, delivered any, info ruleValue) (any, b
 		if !ok || len(current) != len(visible) || len(live) != len(visible) {
 			return nil, false
 		}
-		out := make([]any, len(live))
+		out := make(intersectedRuleList, len(live))
 		for index := range out {
 			var old any = struct{}{}
 			if index < len(node.items) {

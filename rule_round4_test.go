@@ -2,8 +2,12 @@ package rudderstackai
 
 import (
 	"encoding/json"
+	"os"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type round4Marker string
@@ -73,10 +77,12 @@ func TestRound4ObservedIntersection(t *testing.T) {
 						t.Errorf("wire-only serializer should be omitted, got %v", props)
 					}
 				} else if name == "budget" {
-					for _, key := range []string{"picked", "z_tail"} {
-						if _, present := props[key]; present {
-							t.Errorf("%s must be omitted", key)
-						}
+					if _, present := props["z_tail"]; present {
+						t.Error("z_tail must be omitted")
+					}
+					main, _ := capturePropertiesWithOmissions(map[string]any{"a_pad": make([]any, 300), "picked": delivered})
+					if !reflect.DeepEqual(props["picked"], main["picked"]) {
+						t.Error("picked differs from ordinary capture at the same position")
 					}
 					if padding, _ := props["a_pad"].([]any); len(padding) != 300 {
 						t.Errorf("a_pad had %d items, want 300", len(padding))
@@ -87,6 +93,51 @@ func TestRound4ObservedIntersection(t *testing.T) {
 			})
 		})
 	}
+}
+
+func connectObservedRuleStdio(t *testing.T, server *mcp.Server) *mcp.ClientSession {
+	t.Helper()
+	pipe := func() (*os.File, *os.File) {
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = reader.Close(); _ = writer.Close() })
+		return reader, writer
+	}
+	serverIn, clientOut := pipe()
+	clientIn, serverOut := pipe()
+	stdin, stdout := os.Stdin, os.Stdout
+	os.Stdin, os.Stdout = serverIn, serverOut
+	ctx, transport := ObserveMCPTransport(t.Context(), &mcp.StdioTransport{})
+	os.Stdin, os.Stdout = stdin, stdout
+	return connectOverContext(ctx, t, server, transport, &mcp.IOTransport{Reader: clientIn, Writer: clientOut})
+}
+
+func TestObservedRuleBudgetCutRejectsIncompleteRecordedList(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		setupAI(t, WithEmitSpans(true))
+		smallBudget(t)
+		items := []any{true, true}
+		handler := map[string]any{"keep": true, "payload": false, "rows": items}
+		delivered := map[string]any{"keep": true, "payload": make([]any, 600), "rows": items}
+		raw := map[string]any{"a_pad": make([]any, 393), "picked": delivered}
+		ordinary, _ := capturePropertiesWithOmissions(raw)
+		if got := mustJSON(ordinary["picked"].(map[string]any)["rows"]); got != `[true]` {
+			t.Fatalf("test did not cut a list item: rows = %s", got)
+		}
+		recorder := runReviewObservedRuleOn(t, capture, handler, delivered, nil, ToolEventRule{
+			Properties: func(map[string]any, any) map[string]any {
+				return map[string]any{"a_pad": raw["a_pad"], "picked": handler}
+			},
+		}, connectObservedRuleStdio)
+		props := recorder.wait(t, "looked_up", 1)[0].Properties
+		want := ordinary["picked"].(map[string]any)
+		delete(want, "rows")
+		if !reflect.DeepEqual(props["picked"], want) {
+			t.Error("picked must keep the budgeted map without the incomplete recorded list")
+		}
+	})
 }
 
 func TestRound4CaptureReportMemoHasIdentity(t *testing.T) {

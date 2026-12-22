@@ -23,6 +23,13 @@ func reviewObservedRule(t *testing.T, capture bool, handler, delivered any, args
 
 func runReviewObservedRule(t *testing.T, capture bool, handler, delivered any, args map[string]any, rule ToolEventRule) *recorder {
 	t.Helper()
+	return runReviewObservedRuleOn(t, capture, handler, delivered, args, rule, func(t *testing.T, server *mcp.Server) *mcp.ClientSession {
+		return connectMaybeObserved(t, server, true)
+	})
+}
+
+func runReviewObservedRuleOn(t *testing.T, capture bool, handler, delivered any, args map[string]any, rule ToolEventRule, connect func(*testing.T, *mcp.Server) *mcp.ClientSession) *recorder {
+	t.Helper()
 	server := mcp.NewServer(&mcp.Implementation{Name: "review", Version: "1"}, nil)
 	server.AddTool(&mcp.Tool{Name: "lookup", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return &mcp.CallToolResult{StructuredContent: handler}, nil
@@ -43,7 +50,7 @@ func runReviewObservedRule(t *testing.T, capture bool, handler, delivered any, a
 			}
 		})
 	}
-	callTool(t, connectMaybeObserved(t, server, true), "lookup", args, nil)
+	callTool(t, connect(t, server), "lookup", args, nil)
 	return rec
 }
 
