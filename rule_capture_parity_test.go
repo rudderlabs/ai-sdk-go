@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"os"
 	"strings"
 	"testing"
 
@@ -15,6 +16,13 @@ type overwriteMarshal struct{ change func() }
 
 func (value overwriteMarshal) MarshalJSON() ([]byte, error) {
 	value.change()
+	return []byte(`"encoded"`), nil
+}
+
+type overwriteRecast map[string]any
+
+func (value overwriteRecast) MarshalJSON() ([]byte, error) {
+	value["hook"].(func())()
 	return []byte(`"encoded"`), nil
 }
 
@@ -29,10 +37,11 @@ func TestRuleCaptureDifferential(t *testing.T) {
 	for _, capture := range []bool{false, true} {
 		t.Run(fmt.Sprintf("capture=%t", capture), func(t *testing.T) {
 			t.Run("direct", func(t *testing.T) { testRuleCaptureDirect(t, capture) })
-			for _, hook := range []string{"marshal", "zero"} {
-				t.Run(hook, func(t *testing.T) { testRuleCaptureObserved(t, capture, hook) })
+			for _, transport := range []string{"io", "stdio"} {
+				for _, hook := range []string{"marshal", "recast", "zero", "budget"} {
+					t.Run(transport+"/"+hook, func(t *testing.T) { testRuleCaptureObserved(t, capture, hook, transport) })
+				}
 			}
-			t.Run("budget", func(t *testing.T) { testRuleCaptureObserved(t, capture, "budget") })
 		})
 	}
 }
@@ -69,7 +78,7 @@ func testRuleCaptureDirect(t *testing.T, capture bool) {
 	t.Logf("PROBE direct capture=%t calls=%d/%d/%d snapshot=%s size=%d base=%s", capture, callsAtReport, calls, extra, mustJSON(argReport.value), argReport.size, ruleStableBase(properties))
 }
 
-func testRuleCaptureObserved(t *testing.T, capture bool, scenario string) {
+func testRuleCaptureObserved(t *testing.T, capture bool, scenario, transport string) {
 	setupAI(t, WithCaptureContent(capture))
 	payload := map[string]any{"label": "PRIVATE_CANARY"}
 	calls := 0
@@ -78,6 +87,8 @@ func testRuleCaptureObserved(t *testing.T, capture bool, scenario string) {
 	switch scenario {
 	case "marshal":
 		removed = map[string]any{"hook": overwriteMarshal{mask}}
+	case "recast":
+		removed = map[string]any{"hook": mask}
 	case "zero":
 		removed = map[string]any{"hook": struct {
 			Probe overwriteZero `json:"probe,omitzero"`
@@ -97,7 +108,11 @@ func testRuleCaptureObserved(t *testing.T, capture bool, scenario string) {
 		return &mcp.CallToolResult{StructuredContent: handler}, nil
 	})
 	rule := ToolEventRule{Event: "looked_up", Properties: func(map[string]any, any) map[string]any {
-		return map[string]any{"a_removed": removed, "z_payload": payload}
+		properties := map[string]any{"a_handler": handler, "z_payload": payload}
+		if scenario == "recast" {
+			properties["b_recast"] = overwriteRecast(removed.(map[string]any))
+		}
+		return properties
 	}}
 	recorder := wrap(t, server, Options{ContentCapture: &ContentCapture{Default: Ptr(capture)}, EventRules: EventRules{Tools: map[string]ToolEventRule{"lookup": rule}}})
 	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
@@ -109,17 +124,45 @@ func testRuleCaptureObserved(t *testing.T, capture bool, scenario string) {
 			return result, err
 		}
 	})
-	callTool(t, connectMaybeObserved(t, server, true), "lookup", nil, nil)
-	props := recorder.wait(t, rule.Event, 1)[0].Properties
-	want, wantCalls := `{"label":"PUBLIC"}`, 1
-	if scenario == "budget" {
-		want, wantCalls = "null", 0
+	var client *mcp.ClientSession
+	if transport == "stdio" {
+		serverIn, clientOut := ruleCapturePipe(t)
+		clientIn, serverOut := ruleCapturePipe(t)
+		savedIn, savedOut := os.Stdin, os.Stdout
+		os.Stdin, os.Stdout = serverIn, serverOut
+		ctx, observed := ObserveMCPTransport(t.Context(), &mcp.StdioTransport{})
+		os.Stdin, os.Stdout = savedIn, savedOut
+		client = connectOverContext(ctx, t, server, observed, &mcp.IOTransport{Reader: clientIn, Writer: clientOut})
+	} else {
+		client = connectMaybeObserved(t, server, true)
 	}
-	if got := mustJSON(props["z_payload"]); got != want || calls != wantCalls {
-		t.Errorf("payload = %s, calls = %d; want %s and %d", got, calls, want, wantCalls)
+	callTool(t, client, "lookup", nil, nil)
+	props := recorder.wait(t, rule.Event, 1)[0].Properties
+	want := `{"label":"PRIVATE_CANARY"}`
+	if scenario == "budget" {
+		want = "null"
+	}
+	if got := mustJSON(props["z_payload"]); got != want || calls != 0 {
+		t.Errorf("payload = %s, calls = %d; want %s and 0", got, calls, want)
+	}
+	if _, present := props["b_recast"]; present {
+		t.Error("recast handler map was emitted")
+	}
+	if scenario != "budget" && mustJSON(props["a_handler"]) != `{"keep":true}` {
+		t.Errorf("handler = %v, want only the delivered sibling", props["a_handler"])
 	}
 	base := recorder.wait(t, "mcp_tool_called", 1)[0].Properties
 	t.Logf("PROBE %s capture=%t calls=%d payload=%s base=%s", scenario, capture, calls, mustJSON(props["z_payload"]), ruleStableBase(base))
+}
+
+func ruleCapturePipe(t *testing.T) (*os.File, *os.File) {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reader.Close(); _ = writer.Close() })
+	return reader, writer
 }
 
 func ruleStableBase(properties map[string]any) string {

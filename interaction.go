@@ -2457,7 +2457,7 @@ func allowToolEventProperty(key string, capture capture.Resolved) bool {
 func (t *recordedTool) releaseRuleInputs() {
 	t.args, t.result = nil, nil
 	t.argsContent.memo, t.resultContent.memo = nil, nil
-	t.argsContent.boxes = nil
+	t.argsContent.boxes, t.resultContent.boxes = nil, nil
 }
 
 // fireToolEvents sends the declared tool event of each settled call (any call when final), once.
@@ -2556,7 +2556,7 @@ func evaluateToolRule(rule ToolEventRule, t recordedTool, capture capture.Resolv
 	}
 	properties, omitted := captureRuleProperties(custom, nil,
 		captureSeed{memo: t.argsContent.memo, boxes: t.argsContent.boxes, layouts: t.argsContent.layouts, keepContainers: t.argsBeforeName},
-		captureSeed{memo: t.resultContent.memo, layouts: t.resultContent.layouts})
+		captureSeed{memo: t.resultContent.memo, boxes: t.resultContent.boxes, layouts: t.resultContent.layouts})
 	resultSize := -1
 	if t.hasResult {
 		resultSize = t.resultContent.size

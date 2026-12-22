@@ -27,19 +27,20 @@ type ruleValue struct {
 }
 
 type ruleWalk struct {
-	handler   *handlerRecord
-	seeds     map[visit]any
-	args      map[visit]any
-	boxes     map[boxedID]boxedOutput
-	result    map[visit]any
-	resolved  map[visit]ruleValue
-	captured  map[visit]ruleValue
-	prior     rulePrior
-	cutSeed   bool
-	shadow    bool
-	keepArgs  bool
-	depthCuts int
-	seedDepth bool
+	handler     *handlerRecord
+	seeds       map[visit]any
+	args        map[visit]any
+	argBoxes    map[boxedID]boxedOutput
+	resultBoxes map[boxedID]boxedOutput
+	result      map[visit]any
+	resolved    map[visit]ruleValue
+	captured    map[visit]ruleValue
+	prior       rulePrior
+	cutSeed     bool
+	shadow      bool
+	keepArgs    bool
+	depthCuts   int
+	seedDepth   bool
 }
 
 func captureRuleProperties(properties map[string]any, handler *handlerRecord, seeds ...captureSeed) (map[string]any, map[string]bool) {
@@ -52,10 +53,11 @@ func captureRuleProperties(properties map[string]any, handler *handlerRecord, se
 	}
 	if handler == nil && len(seeds) != 0 {
 		rule.args = seeds[0].memo
-		rule.boxes = seeds[0].boxes
+		rule.argBoxes = seeds[0].boxes
 		rule.keepArgs = seeds[0].keepContainers
 		if len(seeds) > 1 {
 			rule.result = seeds[1].memo
+			rule.resultBoxes = seeds[1].boxes
 		}
 	}
 	out, omitted := captureProperties(properties, rule, seeds)
@@ -74,6 +76,18 @@ type boxedID struct {
 type boxedOutput struct {
 	value any
 	kept  bool
+}
+
+func (rule *ruleWalk) boxedOutput(id boxedID) (boxedOutput, bool) {
+	first, second := rule.resultBoxes, rule.argBoxes
+	if rule.prior.fromArgs {
+		first, second = second, first
+	}
+	if output, seen := first[id]; seen {
+		return output, true
+	}
+	output, seen := second[id]
+	return output, seen
 }
 
 func serializerBox(value reflect.Value) boxedID {
@@ -114,24 +128,21 @@ func (w *walk) keepBoxedSeeds(captured any, seeds []boxedSeed) {
 	}
 }
 
-func (w *walk) fillBoxedOutputs(args any, boxes map[boxedID]boxedOutput) {
-	root, ok := serializerIdentity(reflect.ValueOf(args))
-	if !ok {
-		return
-	}
-	var collect func(visit)
-	collect = func(key visit) {
-		seeds := w.boxedCopies[key]
-		delete(w.boxedCopies, key)
+func (w *walk) fillBoxedOutputs(source, copied any, boxes map[boxedID]boxedOutput) {
+	var collect func([]boxedSeed)
+	collect = func(seeds []boxedSeed) {
 		for _, seed := range seeds {
 			if seed.id.typ == 0 {
-				collect(seed.value.(visit))
+				key := seed.value.(visit)
+				children := w.boxedCopies[key]
+				delete(w.boxedCopies, key)
+				collect(children)
 			} else if !boxes[seed.id].kept {
 				boxes[seed.id] = boxedOutput{seed.value, true}
 			}
 		}
 	}
-	collect(root)
+	collect(w.addBoxedSeed(nil, reflect.ValueOf(source), copied))
 }
 
 func ruleContainer(value reflect.Value) bool {
@@ -192,6 +203,10 @@ func (w *walk) ruleTyped(value reflect.Value, boxed bool) (any, bool) {
 		node = rule.handler.nodes[ruleID(key)]
 	}
 	if !container {
+		if rule.handler != nil && w.omitHandlerOpaque(value, key, node) {
+			w.omitted, w.rejected, w.written = true, false, nil
+			return nil, false
+		}
 		if rule.prior.seeded && rule.handler == nil && ruleNativeBytes(value) {
 			w.omitted, w.rejected, w.written = true, false, nil
 			return nil, false
@@ -269,6 +284,33 @@ func (w *walk) ruleTyped(value reflect.Value, boxed bool) (any, bool) {
 		}
 	}
 	return out, keep
+}
+
+func (w *walk) omitHandlerOpaque(value reflect.Value, key visit, node *handlerNode) bool {
+	rule := w.rule
+	if target, custom := customTarget(value); custom {
+		if node == nil && key.ptr != nil {
+			switch {
+			case value.Kind() == reflect.Map && value.Type().ConvertibleTo(ruleMapType):
+				key.typ = ruleMapType
+			case value.Kind() == reflect.Slice && value.Type().ConvertibleTo(ruleListType):
+				key.typ = ruleListType
+			}
+			node = rule.handler.nodes[ruleID(key)]
+		}
+		if node != nil || rule.prior.node != nil || rule.prior.seeded || rule.handler.boxes[serializerBox(target)] {
+			memoKey, _ := serializerMemoIdentity(value, target)
+			_, captured := w.memo[memoKey]
+			seededRoot := node != nil && node.parent == nil && node.object == nil && node.items == nil
+			return !captured || rule.handler.byteTransport && !seededRoot
+		}
+	}
+	if parent := rule.prior.node; parent != nil && rule.prior.seeded && !ruleScalar(value) {
+		_, present := parent.delivered(rule.handler.delivered)
+		_, captured := w.memo[key]
+		return !present && !captured
+	}
+	return false
 }
 
 func ruleScalar(value reflect.Value) bool {
@@ -350,10 +392,12 @@ func identifiableRuleOutput(value any) any {
 }
 
 type handlerRecord struct {
-	nodes     map[ruleObjectID]*handlerNode
-	delivered any
-	remaining int
-	exceeded  bool
+	nodes         map[ruleObjectID]*handlerNode
+	boxes         map[boxedID]bool
+	delivered     any
+	remaining     int
+	exceeded      bool
+	byteTransport bool
 }
 
 type handlerNode struct {
@@ -432,6 +476,16 @@ func (record *handlerRecord) add(value any, parent *handlerNode, name string, in
 	}
 	key, stable := ruleIdentity(rv)
 	if !stable {
+		if rv.IsValid() {
+			if target, custom := customTarget(rv); custom {
+				if box := serializerBox(target); box.typ != 0 {
+					if record.boxes == nil {
+						record.boxes = map[boxedID]bool{}
+					}
+					record.boxes[box] = true
+				}
+			}
+		}
 		return
 	}
 	id := ruleID(key)

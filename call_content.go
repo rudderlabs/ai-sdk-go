@@ -857,7 +857,7 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 	// Whole, as on main: sizes, status and rule seeds read all of it. The walk is memoised, so
 	// linear in distinct containers; only the content copy below is budgeted.
 	w := newCaptureWalk(seeds, false, false)
-	w.recordBoxes = fields && ruleURI
+	w.recordBoxes = ruleURI
 	resolved, _ := w.strip(v)
 	if consume != nil {
 		consume(resolved)
@@ -918,8 +918,13 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 		whole, _ = shared.strip(resolved)
 	}
 	if shared.boxedCopies != nil {
-		argsKey, _ := serializerIdentity(reflect.ValueOf(v.(map[string]any)["args"]))
-		shared.fillBoxedOutputs(memo[argsKey], w.boxes)
+		root := resolved
+		if fields {
+			root = resolved.(map[string]any)["args"]
+		}
+		if copied, keep := shared.entry(root); keep {
+			shared.fillBoxedOutputs(root, copied, w.boxes)
+		}
 	}
 	return captureReport{value: out, whole: whole, size: size, sizes: sizes, memo: memo, boxes: w.boxes, layouts: shared.copiedLayouts}
 }
@@ -1625,11 +1630,11 @@ func (w *walk) custom(rv reflect.Value, boxed bool) (out any, handled, keep bool
 	}
 	key, stable := serializerMemoIdentity(rv, target)
 	var box boxedID
-	if !stable && (boxed || target.Kind() == reflect.Interface) && (w.recordBoxes || w.rule != nil && len(w.rule.boxes) != 0) {
+	if !stable && (boxed || target.Kind() == reflect.Interface) && (w.recordBoxes || w.rule != nil && (w.rule.argBoxes != nil || w.rule.resultBoxes != nil)) {
 		box = serializerBox(target)
 		if w.rule != nil {
 			// A stale address can only reuse output already captured for this call.
-			if output, seen := w.rule.boxes[box]; seen {
+			if output, seen := w.rule.boxedOutput(box); seen {
 				w.omitted = !output.kept
 				return output.value, true, output.kept
 			}
@@ -2002,7 +2007,7 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 				list = append(list, nil)
 			} else if ok && !w.isBytes(e) {
 				list = append(list, e)
-				if w.preserve && w.boxedCopies != nil {
+				if w.boxedCopies != nil {
 					boxes = w.addBoxedSeed(boxes, item, e)
 				}
 			} else if w.layoutsOn {
@@ -2119,7 +2124,7 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 		var refused []string
 		var written map[string]reflect.Value
 		properties := w.propertyOmissions != nil && w.depth == 1
-		boxFields := w.recordBoxes && w.depth == 1
+		boxFields := w.fields && w.recordBoxes && w.depth == 1
 		// Entries whose keys are left out still count; with no place in the order they count first.
 		for ; dropped > 0; dropped-- {
 			if !w.take() {

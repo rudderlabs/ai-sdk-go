@@ -1333,6 +1333,7 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, original a
 		if envelope := mcpResultEnvelope(original); envelope.IsValid() {
 			delivered, _ := captured[0].value.(map[string]any)
 			handler = recordRuleHandler(envelope.FieldByName("StructuredContent").Interface(), delivered["structuredContent"])
+			handler.byteTransport = true
 			handler.add(result["structuredContent"], nil, "", -1, 0)
 		}
 	}

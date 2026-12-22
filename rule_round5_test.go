@@ -21,6 +21,36 @@ func TestRound5ObservedRawMessage(t *testing.T) {
 	})
 }
 
+type round5Box struct {
+	label *string
+	calls *int
+}
+
+func (value round5Box) MarshalJSON() ([]byte, error) {
+	*value.calls++
+	return json.Marshal(*value.label)
+}
+
+func TestRound5DirectBoxedResultMemoWins(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		label, calls := "PRIVATE", 0
+		args := map[string]any{"label": round5Box{&label, &calls}}
+		rec := setupAI(t, WithCaptureContent(capture), WithEventRules(EventRules{Tools: map[string]ToolEventRule{
+			"lookup": {Event: "looked_up", Properties: func(map[string]any, any) map[string]any {
+				return map[string]any{"picked": args}
+			}},
+		}}))
+		_, interaction := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+		interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: args})
+		label = "PUBLIC"
+		interaction.RecordToolResult("t", ToolResult{Result: args, Error: Ptr(false)})
+		interaction.End(EndOptions{})
+		if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != `{"label":"PUBLIC"}` || calls != 2 {
+			t.Errorf("picked = %s, calls = %d; want result memo and 2 calls", got, calls)
+		}
+	})
+}
+
 func TestRound5DirectResultMemoWins(t *testing.T) {
 	eachRuleCapture(t, func(t *testing.T, capture bool) {
 		label := "PRIVATE"
