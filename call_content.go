@@ -891,17 +891,6 @@ func captureResolvedWith(v any, fields, ruleBoxes bool, consume func(any), seeds
 		copied, keep := shared.strip(value)
 		memo[key] = seedValue(copied, key.ptr == nil && (!keep || shared.isBytes(copied)))
 	}
-	if ruleBoxes && len(w.rawMemo) != 0 {
-		depths := make(map[visit]int)
-		for at, value := range w.rawMemo {
-			if depth, seen := depths[at.visit]; value.keep && (!seen || at.depth < depth) {
-				depths[at.visit] = at.depth
-			}
-		}
-		for key, depth := range depths {
-			memo[key], _ = shared.strip(w.rawMemo[copyKey{key, depth}].out)
-		}
-	}
 	var whole any
 	if consume != nil { // only an MCP result seeds rule properties from its whole copy
 		whole, _ = shared.strip(resolved)

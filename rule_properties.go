@@ -75,8 +75,14 @@ func captureRuleProperties(properties map[string]any, handler *handlerRecord, se
 			delete(out, key)
 			continue
 		}
-		merged, keep, _ := rule.merge(out[key], delivered)
-		if keep {
+		merged, keep, changed := rule.merge(out[key], delivered)
+		if keep && changed {
+			position := (&walk{}).contentWalk()
+			position.nodes = maxWalkNodes - remaining
+			merged, keep = position.entry(merged)
+			remaining = maxWalkNodes - 1 - position.nodes
+			keep = keep && position.cuts == 0
+		} else if keep {
 			remaining -= sizes.count(merged)
 		}
 		if !keep || remaining < 0 {
@@ -583,7 +589,7 @@ func (record *handlerRecord) unchanged(value any) bool {
 			return false
 		}
 		for key, old := range node.object {
-			if now, ok := value[key]; !ok || !old.matches(now) || !record.unchanged(now) {
+			if now, ok := value[key]; !ok || old != recordRuleEntry(now) || !record.unchanged(now) {
 				return false
 			}
 		}
@@ -592,7 +598,7 @@ func (record *handlerRecord) unchanged(value any) bool {
 			return false
 		}
 		for index, old := range node.items {
-			if now := value[index]; !old.matches(now) || !record.unchanged(now) {
+			if now := value[index]; old != recordRuleEntry(now) || !record.unchanged(now) {
 				return false
 			}
 		}

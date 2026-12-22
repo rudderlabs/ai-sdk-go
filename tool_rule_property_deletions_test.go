@@ -239,15 +239,15 @@ func TestToolRuleKeepsFilteredSerializerOutputOut(t *testing.T) {
 	})
 }
 
-// C4: raw JSON whose buffer the rule reuses keeps its report-time value.
-func TestToolRuleKeepsReportedRawMessage(t *testing.T) {
+// C4: raw JSON decodes are not seeded into tool rules.
+func TestToolRuleDecodesNestedRawMessageAfterEdits(t *testing.T) {
 	eachSpans(t, func(t *testing.T, spans bool) {
 		raw := json.RawMessage(`{"value":"before"}`)
 		props := ruleDeletionProperties(t, spans, map[string]any{"nested": map[string]any{"raw": raw}}, func(args map[string]any, _ any) map[string]any {
 			copy(raw, `{"value":"after!"}`)
 			return map[string]any{"sent": args}
 		})
-		if got, want := mustJSON(props["sent"]), `{"nested":{"raw":{"value":"before"}}}`; got != want {
+		if got, want := mustJSON(props["sent"]), `{"nested":{"raw":{"value":"after!"}}}`; got != want {
 			t.Errorf("sent = %s, want %s", got, want)
 		}
 	})
