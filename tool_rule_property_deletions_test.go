@@ -52,9 +52,7 @@ func (k deletionTextKey) MarshalText() ([]byte, error) {
 	return []byte(k.name), nil
 }
 
-// A9: a deletion inside serializer output or a map whose keys MarshalText names is not seen, and
-// no app code runs again to look for one.
-func TestToolRuleDeletionsBehindAppCodeAreNotSeen(t *testing.T) {
+func TestToolRuleReserializesLiveValueWithoutRenamingTypedMapKeys(t *testing.T) {
 	eachSpans(t, func(t *testing.T, spans bool) {
 		keyCalls := 0
 		gone := deletionTextKey{"gone", &keyCalls}
@@ -69,11 +67,11 @@ func TestToolRuleDeletionsBehindAppCodeAreNotSeen(t *testing.T) {
 			delete(plain, "gone")
 			return map[string]any{"sent": args}
 		})
-		if got, want := mustJSON(props["sent"]), `{"doc":{"gone":"b","keep":"a"},"keyed":{"gone":"b","keep":"a"},"plain":{"keep":"a"}}`; got != want {
+		if got, want := mustJSON(props["sent"]), `{"doc":{"keep":"a"},"keyed":{"gone":"b","keep":"a"},"plain":{"keep":"a"}}`; got != want {
 			t.Errorf("sent = %s, want %s", got, want)
 		}
-		if doc.calls != 1 || keyCalls != reported {
-			t.Errorf("MarshalJSON calls = %d, MarshalText calls = %d (report: %d); want no call after the report", doc.calls, keyCalls, reported)
+		if doc.calls != 2 || keyCalls != reported {
+			t.Errorf("MarshalJSON calls = %d, MarshalText calls = %d (report: %d); want only the live value reserialized", doc.calls, keyCalls, reported)
 		}
 	})
 }
@@ -191,9 +189,7 @@ func (v deletionValueReceiver) MarshalJSON() ([]byte, error) {
 	return json.Marshal(fmt.Sprintf("value-%d", *v.calls))
 }
 
-// C1, C2: an unchanged container keeps the one output of each by-value serializer it holds,
-// whatever the receiver holds.
-func TestToolRuleKeepsByValueSerializerOutput(t *testing.T) {
+func TestToolRuleCapturesByValueSerializersInLiveContainers(t *testing.T) {
 	for name, payload := range map[string]any{"plain": nil, "nan": math.NaN(), "func": func() {}} {
 		for _, shape := range []string{"map", "slice", "struct"} {
 			t.Run(name+"/"+shape, func(t *testing.T) {
@@ -202,19 +198,21 @@ func TestToolRuleKeepsByValueSerializerOutput(t *testing.T) {
 					item := deletionValueReceiver{payload: payload, calls: &calls}
 					var container any
 					var want string
+					wantCalls := 2
 					switch shape {
 					case "map":
-						container, want = map[string]any{"a": item}, `{"a":"value-1"}`
+						container, want = map[string]any{"a": item}, `{"a":"value-2"}`
 					case "slice":
-						container, want = []any{item}, `["value-1"]`
+						container, want = []any{item}, `["value-2"]`
 					case "struct":
 						container, want = &struct{ A deletionValueReceiver }{item}, `{"A":"value-1"}`
+						wantCalls = 1
 					}
 					props := ruleDeletionProperties(t, spans, map[string]any{"value": container}, func(args map[string]any, _ any) map[string]any {
 						return map[string]any{"sent": args}
 					})
-					if got := mustJSON(props["sent"]); got != `{"value":`+want+`}` || calls != 1 {
-						t.Errorf("sent = %s, calls = %d; want %s from one call", got, calls, want)
+					if got := mustJSON(props["sent"]); got != `{"value":`+want+`}` || calls != wantCalls {
+						t.Errorf("sent = %s, calls = %d; want %s from %d calls", got, calls, want, wantCalls)
 					}
 				})
 			})
@@ -233,8 +231,8 @@ func TestToolRuleKeepsFilteredSerializerOutputOut(t *testing.T) {
 		props := ruleDeletionProperties(t, spans, args, func(args map[string]any, _ any) map[string]any {
 			return map[string]any{"sent": args}
 		})
-		if got := mustJSON(props["sent"]); got != `{"null":null}` || calls != 2 {
-			t.Errorf("sent = %s, calls = %d; want the buffer left out and one call each", got, calls)
+		if got := mustJSON(props["sent"]); got != `{"null":null}` || calls != 4 {
+			t.Errorf("sent = %s, calls = %d; want the buffer left out and two calls each", got, calls)
 		}
 	})
 }

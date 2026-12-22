@@ -2335,15 +2335,15 @@ func (i *Interaction) recordToolResult(id string, result ToolResult, hasResult, 
 			f.fold(result.Error, result.ErrorType, result.Duration)
 			i.foldedByID[id] = f
 		}
-		needed, ruleBoxes := false, false
+		needed, ruleURI := false, false
 		if tool != nil && !i.ended && !tool.capped {
 			rule, declared := cfg().toolRules[first(tool.rawName, tool.name)]
-			needed, ruleBoxes = i.capture.Any || declared, rule.Properties != nil
+			needed, ruleURI = i.capture.Any || declared, rule.Properties != nil
 		}
 		i.mu.Unlock()
 		var content captureReport
 		if needed && hasResult {
-			content = captureResolvedWith(result.Result, false, ruleBoxes, nil, nil)
+			content = captureResolvedWith(result.Result, false, ruleURI, nil, nil)
 		}
 		i.mu.Lock()
 		if tool != nil && tool.capped {

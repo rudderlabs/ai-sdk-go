@@ -48,7 +48,7 @@ func TestRound1EmptySlice(t *testing.T) {
 		handler := map[string]any{"items": []any{}}
 		props = reviewObservedRule(t, capture, handler, map[string]any{"items": []any{173, 222}}, nil, ToolEventRule{
 			Properties: func(map[string]any, any) map[string]any {
-				handler["items"] = []any{}
+				handler["items"] = make([]any, 0, 1)
 				return map[string]any{"picked": handler}
 			},
 		})

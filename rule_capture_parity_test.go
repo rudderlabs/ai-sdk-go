@@ -56,16 +56,17 @@ func testRuleCaptureDirect(t *testing.T, capture bool) {
 	recorder := setupAI(t, WithCaptureContent(capture), WithEmitSpans(true), WithEventRules(EventRules{Tools: map[string]ToolEventRule{"lookup": rule}}))
 	_, interaction := StartInteraction(context.Background(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
 	interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: args})
+	callsAtReport := calls
 	argReport := interaction.toolsByID["t"].argsContent
 	interaction.RecordToolResult("t", ToolResult{Result: "done", Error: Ptr(false)})
 	interaction.End(EndOptions{})
 	properties := recorder.props(t, event)
 	picked := properties["picked"].(map[string]any)
-	if extra != 1 || calls != 1 || picked["new"] != "encoded" || picked["serializer"] != "encoded" || picked["native"] != nil || picked["buffer"] != nil || strings.Contains(mustJSON(picked), "PRIVATE_CANARY") {
-		t.Fatalf("serializer calls %d/%d or unexpected captured values: %v", calls, extra, picked)
+	if callsAtReport != 1 || extra != 1 || calls != 2 || picked["new"] != "encoded" || picked["serializer"] != "encoded" || picked["native"] != nil || picked["buffer"] != nil || strings.Contains(mustJSON(picked), "PRIVATE_CANARY") {
+		t.Fatalf("serializer calls report=%d total=%d added=%d or unexpected captured values: %v", callsAtReport, calls, extra, picked)
 	}
 	delete(properties, "picked")
-	t.Logf("PROBE direct capture=%t calls=%d/%d snapshot=%s size=%d base=%s", capture, calls, extra, mustJSON(argReport.value), argReport.size, ruleStableBase(properties))
+	t.Logf("PROBE direct capture=%t calls=%d/%d/%d snapshot=%s size=%d base=%s", capture, callsAtReport, calls, extra, mustJSON(argReport.value), argReport.size, ruleStableBase(properties))
 }
 
 func testRuleCaptureObserved(t *testing.T, capture bool, scenario string) {

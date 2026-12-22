@@ -67,7 +67,6 @@ func captureRuleProperties(properties map[string]any, handler *handlerRecord, se
 	if len(rule.captured) == 0 {
 		return out, omitted
 	}
-	delivered := ruleDeliveredValue(handler.delivered, handler.structured)
 	sizes := wholeSizes{counts: map[visit]int{}}
 	remaining := maxWalkNodes - 1
 	for _, key := range slices.Sorted(maps.Keys(out)) {
@@ -75,7 +74,7 @@ func captureRuleProperties(properties map[string]any, handler *handlerRecord, se
 			delete(out, key)
 			continue
 		}
-		merged, keep, changed := rule.merge(out[key], delivered)
+		merged, keep, changed := rule.merge(out[key], handler.delivered)
 		if keep && changed {
 			position := (&walk{}).contentWalk()
 			position.nodes = maxWalkNodes - remaining
@@ -108,6 +107,10 @@ func ruleIdentity(value reflect.Value) (visit, bool) {
 func (rule *ruleWalk) splitSeeds(memo map[visit]any) {
 	rule.seeds = map[visit]any{}
 	for key, value := range memo {
+		if key.typ.Implements(marshalerType) || key.typ.Implements(textType) {
+			delete(memo, key)
+			continue
+		}
 		if key.typ != ruleMapType && key.typ != ruleListType {
 			continue
 		}
@@ -162,7 +165,7 @@ func (w *walk) ruleTyped(value reflect.Value) (any, bool) {
 			w.omitted, w.rejected, w.written = true, false, nil
 			return nil, false
 		}
-		if stable && rule.prior.fromArgs {
+		if _, custom := customTarget(value); stable && rule.prior.fromArgs && !custom {
 			if old, reused := rule.args[key]; reused {
 				w.omitted, w.rejected, w.written = false, false, nil
 				if seed, omit := old.(omitRuleSeed); omit {
@@ -271,9 +274,9 @@ func (w *walk) ruleChild(value reflect.Value, key string, index int) (any, bool)
 	}
 	if index < 0 {
 		old, existed := prior.node.object[key]
-		w.rule.prior.unchanged = existed && old.matches(value.Interface())
+		w.rule.prior.unchanged = existed && old == recordRuleEntry(value.Interface())
 	} else if index < len(prior.node.items) {
-		w.rule.prior.unchanged = prior.node.items[index].matches(value.Interface())
+		w.rule.prior.unchanged = prior.node.items[index] == recordRuleEntry(value.Interface())
 	}
 	switch old := prior.value.(type) {
 	case map[string]any:
@@ -346,11 +349,10 @@ func identifiableRuleOutput(value any) any {
 }
 
 type handlerRecord struct {
-	nodes      map[ruleObjectID]*handlerNode
-	delivered  any
-	remaining  int
-	exceeded   bool
-	structured bool
+	nodes     map[ruleObjectID]*handlerNode
+	delivered any
+	remaining int
+	exceeded  bool
 }
 
 type handlerNode struct {
@@ -362,6 +364,7 @@ type handlerNode struct {
 	object    map[string]ruleEntry
 	items     []ruleEntry
 	payload   rulePayload
+	bytes     bool
 }
 
 type ruleObjectID struct {
@@ -374,59 +377,14 @@ func ruleID(key visit) ruleObjectID {
 	return ruleObjectID{uintptr(key.ptr), key.typ, key.n}
 }
 
-func boxedRuleID(value reflect.Value) (visit, bool) {
-	if value.Kind() != reflect.Interface || value.IsNil() {
-		return visit{}, false
-	}
-	elem := value.Elem()
-	target, custom := customTarget(elem)
-	if !custom {
-		return visit{}, false
-	}
-	if _, stable := serializerMemoIdentity(elem, target); stable {
-		return visit{}, false
-	}
-	address := ruleBoxAddress(value)
-	return visit{typ: elem.Type(), n: int(address)}, address != 0
-}
-
 func ruleBoxAddress(value reflect.Value) uintptr {
 	//nolint:staticcheck // Use the interface word only as a non-pinning token, never as a pointer.
 	return value.InterfaceData()[1]
 }
 
-func (w *walk) captureRuleBox(value reflect.Value, id visit) (any, bool) {
-	old, seen := w.memo[id]
-	if w.rule != nil && w.rule.prior.fromArgs {
-		if original, ok := w.rule.args[id]; ok {
-			old, seen = original, true
-		}
-	}
-	if w.rule != nil && seen {
-		if _, omitted := old.(omitRuleSeed); omitted {
-			w.omitted = true
-			return nil, false
-		}
-		return old, true
-	}
-	out, keep := w.typed(value.Elem())
-	if keep && !seen {
-		w.memo[id] = out
-	}
-	return out, keep
-}
-
 type ruleEntry struct {
 	identity ruleObjectID
 	scalar   any
-}
-
-func (entry ruleEntry) matches(value any) bool {
-	id := entry.identity
-	if id.address == 0 && (id.typ == ruleMapType || id.typ == ruleListType) {
-		return false
-	}
-	return entry == recordRuleEntry(value)
 }
 
 func recordRuleEntry(value any) ruleEntry {
@@ -444,7 +402,7 @@ func recordRuleEntry(value any) ruleEntry {
 		return ruleEntry{identity: ruleID(key)}
 	}
 	if ruleContainer(rv) {
-		return ruleEntry{identity: ruleObjectID{typ: rv.Type()}}
+		return ruleEntry{identity: ruleObjectID{typ: rv.Type()}, scalar: rv.IsNil()}
 	}
 	return ruleEntry{identity: ruleObjectID{typ: rv.Type(), address: ruleBoxAddress(reflect.ValueOf(&value).Elem())}}
 }
@@ -459,15 +417,15 @@ const (
 )
 
 func markerPayload(object map[string]any) (payload rulePayload) {
-	if mediaMap(object) {
+	kind, _ := typeText(reflect.ValueOf(object["type"]))
+	if mediaMap(object) || mediaTypes[kind] {
 		payload |= ruleMedia
 	}
-	kind, _ := object["type"].(string)
 	switch kind {
 	case "blob", "image-data", "file-data":
 		payload |= ruleBlob
 	case "uri":
-		if isDataURI(object["uri"]) {
+		if uri, _ := typeText(reflect.ValueOf(object["uri"])); isDataURI(uri) {
 			payload |= ruleBlob | ruleURI | ruleMedia
 		}
 	}
@@ -483,76 +441,53 @@ func (payload rulePayload) strip(w *walk, object map[string]any) {
 
 func recordRuleHandler(original, delivered any) *handlerRecord {
 	record := &handlerRecord{nodes: map[ruleObjectID]*handlerNode{}, delivered: delivered, remaining: maxWalkNodes}
-	if envelope := mcpResultEnvelope(original); envelope.IsValid() {
-		original = envelope.FieldByName("StructuredContent").Interface()
-		if original == nil {
-			original = envelope.FieldByName("Content").Interface()
-		}
-	} else if envelope, ok := original.(map[string]any); ok {
-		if value := envelope["structuredContent"]; value != nil {
-			original = value
-		} else if value := envelope["content"]; value != nil {
-			original = value
-		}
-	}
 	record.add(original, nil, "", -1, 0)
 	return record
 }
 
-func (record *handlerRecord) add(value any, parent *handlerNode, name string, index, depth int) {
+func (record *handlerRecord) add(value any, parent *handlerNode, name string, index, depth int) *handlerNode {
 	rv := reflect.ValueOf(value)
 	if record.exceeded || !ruleContainer(rv) {
-		return
+		return nil
 	}
 	key, stable := ruleIdentity(rv)
 	if !stable {
-		return
+		return nil
 	}
 	id := ruleID(key)
 	if previous := record.nodes[id]; previous != nil {
 		previous.shared = true
-		return
+		return previous
 	}
 	record.remaining -= rv.Len()
 	if record.remaining < 1 || depth >= maxWalkDepth {
 		record.exceeded = true
-		return
+		return nil
 	}
 	node := &handlerNode{parent: parent, key: name, index: index, underList: index >= 0 || parent != nil && parent.underList}
 	record.nodes[id] = node
 	switch value := value.(type) {
 	case map[string]any:
 		node.payload = markerPayload(value)
-		if data, ok := value["data"].([]any); ok && value["type"] == "Buffer" {
-			record.remaining -= len(data)
-			if record.remaining < 1 {
-				record.exceeded = true
-				return
-			}
-			if isBytes(value) {
-				node.payload |= ruleBuffer
-			}
-		}
+		kind, _ := typeText(reflect.ValueOf(value["type"]))
 		node.object = make(map[string]ruleEntry, len(value))
 		for name, child := range value {
 			node.object[name] = recordRuleEntry(child)
-			record.add(child, node, name, -1, depth+2)
+			entry := record.add(child, node, name, -1, depth+2)
+			if data, ok := child.([]any); name == "data" && kind == "Buffer" && ok && data != nil && (len(data) == 0 || entry != nil && entry.bytes) {
+				node.payload |= ruleBuffer
+			}
 		}
 	case []any:
+		node.bytes = true
 		node.items = make([]ruleEntry, len(value))
 		for index, child := range value {
 			node.items[index] = recordRuleEntry(child)
+			node.bytes = node.bytes && isByte(child)
 			record.add(child, node, "", index, depth+2)
 		}
 	}
-}
-
-func ruleDeliveredValue(value any, structured bool) any {
-	result, _ := value.(map[string]any)
-	if structured {
-		return result["structuredContent"]
-	}
-	return captureContent(toolResultValue(result))
+	return node
 }
 
 func (node *handlerNode) delivered(root any) any {
@@ -722,7 +657,7 @@ func (rule *ruleWalk) mergeObject(live map[string]any, delivered any, info ruleV
 		return nil, false
 	}
 	for key, child := range live {
-		if old, existed := node.object[key]; existed && old.matches(current[key]) {
+		if old, existed := node.object[key]; existed && old == recordRuleEntry(current[key]) {
 			visibleChild, present := visible[key]
 			if !present {
 				continue

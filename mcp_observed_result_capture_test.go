@@ -155,8 +155,7 @@ func (c *round2Child) MarshalJSON() ([]byte, error) {
 	return []byte(`{"v":1}`), nil
 }
 
-// Observed results reuse plain-key values without confusing keys named by MarshalText.
-func TestRound2MCPSeedMapKeys(t *testing.T) {
+func TestRound2MCPRuleSerializerRunsAgainAcrossMapKeyTypes(t *testing.T) {
 	for _, key := range []string{"text", "string"} {
 		t.Run(key, func(t *testing.T) {
 			setupAI(t)
@@ -178,12 +177,8 @@ func TestRound2MCPSeedMapKeys(t *testing.T) {
 				t.Fatal(err)
 			}
 			p := r.wait(t, "looked_up", 1)[0].Properties
-			want := 1 // the library's write
-			if key == "text" {
-				want = 2 // not seeded, so the rule property runs it once more
-			}
-			if mustJSON(p["child"]) != `{"v":1}` || calls != want {
-				t.Fatalf("child=%v calls=%d want %d", p["child"], calls, want)
+			if mustJSON(p["child"]) != `{"v":1}` || calls != 2 {
+				t.Fatalf("child=%v calls=%d want 2", p["child"], calls)
 			}
 		})
 	}

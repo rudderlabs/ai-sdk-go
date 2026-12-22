@@ -1084,7 +1084,7 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 	default:
 		size := 0
 		if _, declared := rc.declaredRule(); declared && !failed {
-			// Rule properties reuse this report's content instead of serializing again.
+			// Seed the rule walk from captured delivery, not from the handler's raw result.
 			resultContent = captureResolved(o.Result, func(resolved any) { result = resolvedObject(resolved) })
 			size = resultContent.size
 			source := o.Result
@@ -1329,8 +1329,11 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, original a
 	args := rc.tool.args
 	value := toolResultValue(result)
 	var handler *handlerRecord
-	if original != nil && rule.Properties != nil && len(captured) != 0 && captured[0].memo != nil {
-		handler = recordRuleHandler(original, captured[0].value)
+	if result["structuredContent"] != nil && rule.Properties != nil && len(captured) != 0 && captured[0].memo != nil {
+		if envelope := mcpResultEnvelope(original); envelope.IsValid() {
+			delivered, _ := captured[0].value.(map[string]any)
+			handler = recordRuleHandler(envelope.FieldByName("StructuredContent").Interface(), delivered["structuredContent"])
+		}
 	}
 	if rule.When != nil {
 		send := false
@@ -1401,7 +1404,6 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, original a
 	}
 	var omitted map[string]bool
 	if handler != nil {
-		handler.structured = result["structuredContent"] != nil
 		p, omitted = captureRuleProperties(p, handler, seeds...)
 		if handler.exceeded {
 			clear(sdk)

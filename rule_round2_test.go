@@ -96,7 +96,7 @@ func (value round2Serialized) MarshalJSON() ([]byte, error) {
 	return json.Marshal(value.text)
 }
 
-func TestRound2DirectBoxedSerializerRunsOnce(t *testing.T) {
+func TestRound2DirectBoxedSerializerRunsAgain(t *testing.T) {
 	eachRuleCapture(t, func(t *testing.T, capture bool) {
 		calls := 0
 		args := map[string]any{"row": round2Serialized{&calls, "safe"}, "state": "before"}
@@ -104,8 +104,8 @@ func TestRound2DirectBoxedSerializerRunsOnce(t *testing.T) {
 			args["state"] = "after"
 			return map[string]any{"picked": args}
 		})
-		if calls != 1 {
-			t.Errorf("serializer calls = %d, want 1", calls)
+		if calls != 2 {
+			t.Errorf("serializer calls = %d, want 2", calls)
 		}
 		if picked, _ := props["picked"].(map[string]any); picked["row"] != "safe" {
 			t.Errorf("picked = %s", mustJSON(props["picked"]))

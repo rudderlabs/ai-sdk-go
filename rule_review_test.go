@@ -34,6 +34,9 @@ func runReviewObservedRule(t *testing.T, capture bool, handler, delivered any, a
 			return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
 				result, err := next(ctx, method, request)
 				if _, ok := result.(*mcp.CallToolResult); ok {
+					if envelope, ok := delivered.(*mcp.CallToolResult); ok {
+						return envelope, err
+					}
 					return &mcp.CallToolResult{StructuredContent: delivered}, err
 				}
 				return result, err

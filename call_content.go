@@ -272,7 +272,7 @@ type walk struct {
 	propertySeedHits  int
 	propertyOmissions map[string]bool
 	rule              *ruleWalk
-	recordRuleBoxes   bool
+	recordRuleURI     bool
 
 	budget bool // the walk keeps at most maxWalkNodes values of each captured value
 	fields bool // the root map holds separate captured values, each with its own budget
@@ -833,12 +833,11 @@ func captureValueFields(v map[string]any) captureReport {
 	return captureResolvedWith(v, true, false, nil, nil)
 }
 
-func captureResolvedWith(v any, fields, ruleBoxes bool, consume func(any), seeds []captureSeed) captureReport {
+func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds []captureSeed) captureReport {
 	defer enterCapture()()
 	// Whole, as on main: sizes, status and rule seeds read all of it. The walk is memoised, so
 	// linear in distinct containers; only the content copy below is budgeted.
 	w := newCaptureWalk(seeds, false, false)
-	w.recordRuleBoxes = ruleBoxes
 	resolved, _ := w.strip(v)
 	if consume != nil {
 		consume(resolved)
@@ -884,7 +883,7 @@ func captureResolvedWith(v any, fields, ruleBoxes bool, consume func(any), seeds
 	// One pass copies each memoised container once per depth and reuses the copy where it appears,
 	// so the work is linear in distinct containers. The copies are whole: a later captured value
 	// that reuses one keeps its own budget.
-	shared := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true, layouts: w.layouts, layoutsOn: true, recordRuleBoxes: ruleBoxes || consume != nil,
+	shared := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true, layouts: w.layouts, layoutsOn: true, recordRuleURI: ruleURI || consume != nil,
 		copies: map[copyKey]copied{}}
 	memo := make(map[visit]any, len(w.memo))
 	for key, value := range w.memo {
@@ -1835,11 +1834,6 @@ func (w *walk) captureTyped(rv reflect.Value) (out any, keep bool) {
 		if rv.IsNil() {
 			return nil, true
 		}
-		if w.resolve && w.decoded == 0 && (w.rule != nil || w.recordRuleBoxes) {
-			if id, ok := boxedRuleID(rv); ok {
-				return w.captureRuleBox(rv, id)
-			}
-		}
 		return w.typed(rv.Elem())
 	case reflect.String:
 		if t == jsonNumberType {
@@ -2125,7 +2119,7 @@ func (w *walk) captureTyped(rv reflect.Value) (out any, keep bool) {
 		}
 		strippedURI := false
 		if !w.resolve && !w.legacy {
-			strippedURI = w.recordRuleBoxes && m["type"] == "uri" && isDataURI(m["uri"])
+			strippedURI = w.recordRuleURI && m["type"] == "uri" && isDataURI(m["uri"])
 			m = inlineFree(m)
 		}
 		if w.resolve {
