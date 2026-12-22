@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.0](https://github.com/rudderlabs/ai-sdk-go/compare/cmd/aicheck/v0.10.0...cmd/aicheck/v0.11.0) (2026-12-21)
+
+
+### Features
+
+* **mcp:** send the tool a run tool dispatched to [SDK-7787] ([#190](https://github.com/rudderlabs/ai-sdk-go/issues/190)) ([0f54a34](https://github.com/rudderlabs/ai-sdk-go/commit/0f54a34014b9edf1872dc5998a40fbb837eecad6))
+
 ## [0.10.0](https://github.com/rudderlabs/ai-sdk-go/compare/cmd/aicheck/v0.9.2...cmd/aicheck/v0.10.0) (2026-12-15)
 
 
