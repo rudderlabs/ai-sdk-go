@@ -183,6 +183,46 @@ func TestAgentToolRuleListSeedSizeParity(t *testing.T) {
 	}
 }
 
+func TestObservedMCPRuleListSeedSizeParity(t *testing.T) {
+	for _, spans := range []bool{false, true} {
+		t.Run(fmt.Sprintf("spans=%t", spans), func(t *testing.T) {
+			for _, tc := range []struct {
+				name, middlePadding, lastKey, lastPadding string
+			}{
+				{name: "properties", middlePadding: strings.Repeat("x", 31_000), lastKey: "last"},
+				{name: "escaped", middlePadding: strings.Repeat("<", 6_000), lastKey: "last"},
+				{name: "message", middlePadding: strings.Repeat("<", 5_000), lastKey: "output_text", lastPadding: strings.Repeat("x", 1_500)},
+				{name: "fits", lastKey: "last"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					setupAI(t, WithEmitSpans(spans))
+					first := map[string]any{"label": "first"}
+					middle := map[string]any{"padding": tc.middlePadding}
+					last := map[string]any{"label": "last", "internal": "handler-only", "padding": tc.lastPadding}
+					deliveredLast := maps.Clone(last)
+					delete(deliveredLast, "internal")
+					result := &mcp.CallToolResult{StructuredContent: []any{ruleSeedBuffer(), first, middle, last}}
+					delivered := []any{ruleSeedBuffer(), first, middle, deliveredLast}
+					event := "looked_up"
+					if tc.name == "message" {
+						event += strings.Repeat("x", 1_500)
+					}
+					rule := ToolEventRule{Event: event, Properties: func(map[string]any, any) map[string]any {
+						return map[string]any{"first": first, tc.lastKey: last}
+					}}
+					props := recordObservedRuleSeed(t, result, rule, delivered)
+					if _, kept := props["first"]; kept {
+						t.Error("marked first property was sent")
+					}
+					if got, kept := props[tc.lastKey]; kept {
+						t.Errorf("%s = %s, want detached list item omitted", tc.lastKey, mustJSON(got))
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestObservedMCPRuleFirstListSeedWins(t *testing.T) {
 	for _, spans := range []bool{false, true} {
 		t.Run(fmt.Sprintf("spans=%t", spans), func(t *testing.T) {
@@ -303,7 +343,7 @@ func TestFunctionListSeedPositions(t *testing.T) {
 	}
 }
 
-func TestObservedMCPRuleSerializesReturnedTextButOmitsDetachedListItem(t *testing.T) {
+func TestObservedMCPRuleKeepsTextAndTimeSeeds(t *testing.T) {
 	for _, spans := range []bool{false, true} {
 		t.Run(fmt.Sprintf("spans=%t", spans), func(t *testing.T) {
 			setupAI(t, WithEmitSpans(spans))
@@ -315,11 +355,11 @@ func TestObservedMCPRuleSerializesReturnedTextButOmitsDetachedListItem(t *testin
 				return map[string]any{"block": text, "timed": timed}
 			}}
 			props := recordObservedRuleSeed(t, &mcp.CallToolResult{Content: []mcp.Content{text}, StructuredContent: []any{timed}}, rule, nil)
-			if got := mustJSON(props["block"]); got != `{"text":"changed","type":"text"}` {
-				t.Errorf("block = %s, want the live text block", got)
+			if got := mustJSON(props["block"]); got != `{"text":"delivered","type":"text"}` {
+				t.Errorf("block = %s, want the delivered text block", got)
 			}
 			if value, sent := props["timed"]; sent {
-				t.Errorf("timed = %v, want the plain list item omitted", value)
+				t.Errorf("timed = %v, want the detached list item omitted", value)
 			}
 		})
 	}

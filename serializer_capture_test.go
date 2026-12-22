@@ -487,7 +487,7 @@ func fixtureWire(value any) any {
 	_ = json.Unmarshal(b, &v)
 	return v
 }
-func fixtureNever(t *testing.T, c serializerFixture, value any, exceptions ...string) {
+func fixtureNever(t *testing.T, c serializerFixture, value any) {
 	t.Helper()
 	b, err := json.Marshal(value)
 	if err != nil {
@@ -495,7 +495,7 @@ func fixtureNever(t *testing.T, c serializerFixture, value any, exceptions ...st
 	}
 	if forbidden, ok := c.Expect["never_emitted"].([]any); ok {
 		for _, word := range forbidden {
-			if !slices.Contains(exceptions, word.(string)) && strings.Contains(string(b), word.(string)) {
+			if strings.Contains(string(b), word.(string)) {
 				t.Fatalf("emitted %q: %s", word, b)
 			}
 		}
@@ -853,13 +853,8 @@ func runSerializerSite(t *testing.T, c serializerFixture, value any) {
 	fixtureNever(t, c, rec.named("ai_otel_span"))
 	fixtureNever(t, c, rec.named("looked_up"))
 	if calls, ok := c.Expect["serializer_calls"].(map[string]any); ok {
-		if want, ok := calls["value"].(float64); ok {
-			if site == "record_tool_result" || site == "record_tool_arguments" {
-				want++
-			}
-			if fixtureCalls(value) != int(want) {
-				t.Fatalf("serializer calls=%d want=%v", fixtureCalls(value), want)
-			}
+		if want, ok := calls["value"].(float64); ok && fixtureCalls(value) != int(want) {
+			t.Fatalf("serializer calls=%d want=%v", fixtureCalls(value), want)
 		}
 	}
 }
@@ -895,23 +890,16 @@ func runSerializerTool(t *testing.T, c serializerFixture, value any) {
 		t.Fatalf("size=%v want=%v", event["result_size_bytes"], want)
 	}
 	if calls, ok := c.Expect["serializer_calls"].(map[string]any); ok {
-		if want, ok := calls["value"].(float64); ok && fixtureCalls(value) != int(want)+1 {
-			t.Fatalf("calls=%d want=%v (including the live rule pass)", fixtureCalls(value), want+1)
+		if want, ok := calls["value"].(float64); ok && fixtureCalls(value) != int(want) {
+			t.Fatalf("calls=%d want=%v", fixtureCalls(value), want)
 		}
 	}
 	if c.Setup["scenario"] == "separate_tool_reports" {
-		fixtureEqual(t, event["input"].(map[string]any)["value"], map[string]any{"public": "capture-3"})
-		fixtureEqual(t, event["output"], map[string]any{"public": "capture-3"})
-		fixtureEqual(t, rec.props(t, "ai_llm_response_received")["output_tool_calls"].([]any)[0].(map[string]any)["arguments"], map[string]any{"public": "capture-4"})
-		fixtureNever(t, c, event)
-	} else {
-		got := event["output"]
-		if report == "tool_call" {
-			got = event["input"].(map[string]any)["value"]
-		}
-		fixtureEqual(t, got, map[string]any{"public": "capture-2"})
-		fixtureNever(t, c, event, "capture-2")
+		fixtureEqual(t, event["input"].(map[string]any)["value"], map[string]any{"public": "capture-1"})
+		fixtureEqual(t, event["output"], map[string]any{"public": "capture-2"})
+		fixtureEqual(t, rec.props(t, "ai_llm_response_received")["output_tool_calls"].([]any)[0].(map[string]any)["arguments"], map[string]any{"public": "capture-3"})
 	}
+	fixtureNever(t, c, event)
 	fixtureNever(t, c, snapshot)
 }
 
@@ -1243,15 +1231,15 @@ func runSerializerPause(t *testing.T, c serializerFixture, value any) {
 	if len(tools) != 1 {
 		t.Fatalf("restored tools=%d want=1", len(tools))
 	}
-	fixtureEqual(t, tools[0].Properties["custom"], map[string]any{"public": "capture-2"})
-	if fixtureCalls(pending) != 2 {
+	fixtureEqual(t, tools[0].Properties["custom"], c.Expect["decoded"].(map[string]any)["after_resume"])
+	if fixtureCalls(pending) != 1 {
 		t.Fatalf("pending serializer calls=%d", fixtureCalls(pending))
 	}
 	if fixtureCalls(value) != before {
 		t.Fatal("restore serialized app content")
 	}
 	fixtureNever(t, c, rec.named("ai_llm_response_received"))
-	fixtureNever(t, c, snapshot, "capture-2")
+	fixtureNever(t, c, snapshot)
 }
 
 func runSerializerLifecycle(t *testing.T, c serializerFixture) {

@@ -204,7 +204,7 @@ func TestR3SharedParent(t *testing.T) {
 			props := reviewObservedRule(t, capture, map[string]any{"left": left, "right": right}, nil, nil, ToolEventRule{
 				Properties: func(map[string]any, any) map[string]any { return map[string]any{"left": left, "right": right} },
 			})
-			if props["left"] != nil || props["right"] != nil {
+			if mustJSON(props["left"]) != `{}` || mustJSON(props["right"]) != `{}` {
 				t.Errorf("left=%s right=%s", mustJSON(props["left"]), mustJSON(props["right"]))
 				break
 			}
@@ -269,7 +269,7 @@ func TestRuleReviewWhenCannotRegisterDetachedHandlerReferences(t *testing.T) {
 				return map[string]any{"args_view": args, "result_view": result, "keep": true}
 			},
 		})
-		if props["args_view"] != nil || mustJSON(props["result_view"]) != `{"name":"Ada"}` || props["keep"] != true {
+		if mustJSON(props["args_view"]) != `{"query":"Ada"}` || mustJSON(props["result_view"]) != `{"name":"Ada"}` || props["keep"] != true {
 			t.Errorf("unproved references in properties: %s", mustJSON(props))
 		}
 	})

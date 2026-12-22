@@ -38,6 +38,7 @@ func TestRound4ObservedIntersection(t *testing.T) {
 					delivered["row"] = make([]any, 800)
 				case "opaque-marker":
 					handler["type"], delivered["type"] = &marker, "blob"
+					want = `{"keep":true,"type":"blob"}`
 				}
 				recorder := runReviewObservedRule(t, capture, handler, delivered, nil, ToolEventRule{
 					When: func(map[string]any, any) bool {
@@ -66,18 +67,20 @@ func TestRound4ObservedIntersection(t *testing.T) {
 				if all := mustJSON(recorder.all()); strings.Contains(all, private) {
 					t.Errorf("telemetry contains private data: %s", all)
 				}
-				for _, key := range []string{"wrapped", "appended_alias"} {
-					if _, present := props[key]; present {
-						t.Errorf("%s must be omitted", key)
-					}
+				if _, present := props["appended_alias"]; present {
+					t.Error("appended_alias must be omitted")
 				}
-				if name == "serializer" || name == "budget" {
+				if name == "serializer" {
+					if props["picked"] != "PUBLIC" || mustJSON(props["wrapped"]) != `{"Row":"PUBLIC"}` {
+						t.Errorf("want delivered serializer output, got %v", props)
+					}
+				} else if name == "budget" {
 					for _, key := range []string{"picked", "z_tail"} {
 						if _, present := props[key]; present {
 							t.Errorf("%s must be omitted", key)
 						}
 					}
-					if padding, _ := props["a_pad"].([]any); name == "budget" && len(padding) != 300 {
+					if padding, _ := props["a_pad"].([]any); len(padding) != 300 {
 						t.Errorf("a_pad had %d items, want 300", len(padding))
 					}
 				} else if got := mustJSON(props["picked"]); got != want {

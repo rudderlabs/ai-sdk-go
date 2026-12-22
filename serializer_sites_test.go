@@ -76,8 +76,8 @@ func TestFinalReviewToolEventSerializerCount(t *testing.T) {
 			event, _ := json.Marshal(r.named("looked_up")[0].Properties)
 			call, _ := json.Marshal(r.named("ai_llm_response_received")[0].Properties["output_tool_calls"])
 			t.Logf("serializer calls=%d; tool event=%s; call=%s", v.Calls, event, call)
-			if v.Calls != 4 {
-				t.Error("expected one serializer call per report and one for rule properties")
+			if v.Calls != 3 {
+				t.Error("tool event capture bypassed shared serializer result")
 			}
 		})
 	}

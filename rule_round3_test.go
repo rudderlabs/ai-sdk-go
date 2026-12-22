@@ -32,21 +32,23 @@ func (row round3Row) MarshalJSON() ([]byte, error) {
 	return json.Marshal(*row.Label)
 }
 
-func TestRound3DirectLiveSerializer(t *testing.T) {
+func TestRound3DirectSerializerReusesIdentityMemo(t *testing.T) {
 	eachRuleCapture(t, func(t *testing.T, capture bool) {
 		for _, stable := range []bool{false, true} {
 			label := "PRIVATE"
 			row := round3Row{&label}
 			var arg any = row
+			want := "PUBLIC"
 			if stable {
 				arg = &row
+				want = "PRIVATE"
 			}
 			props := round1Direct(t, capture, map[string]any{"row": arg}, func(args map[string]any, _ any) map[string]any {
 				label = "PUBLIC"
 				return map[string]any{"picked": args["row"]}
 			})
-			if got := props["picked"]; got != "PUBLIC" {
-				t.Errorf("stable=%t picked = %v, want PUBLIC", stable, got)
+			if got := props["picked"]; got != want {
+				t.Errorf("stable=%t picked = %v, want %s", stable, got, want)
 			}
 		}
 	})
@@ -85,7 +87,7 @@ func TestRound3ObservedEmptyMapEntry(t *testing.T) {
 	})
 }
 
-func TestRound3DirectOpaqueFieldSerializerRunsTwice(t *testing.T) {
+func TestRound3DirectReturnedStructWithoutIdentity(t *testing.T) {
 	eachRuleCapture(t, func(t *testing.T, capture bool) {
 		calls := 0
 		row := struct{ Value round2Serialized }{round2Serialized{&calls, "safe"}}

@@ -82,12 +82,13 @@ func TestSerializerCapture(t *testing.T) {
 			if _, err = out.Write(append(wire, '\n')); err != nil {
 				t.Fatal(err)
 			}
-			if v.calls != int(counts["after_write"].(float64))+1 {
+			if v.calls != int(counts["after_write"].(float64)) {
 				t.Fatalf("after write serializers=%d", v.calls)
 			}
+			expected, _ := json.Marshal(c.Expect["decoded"].(map[string]any)["rule_result"])
 			got, _ := json.Marshal(r.props(t, "done")["output"])
-			if string(got) != `{"public":"capture-2"}` {
-				t.Fatalf("rule=%s want live capture-2", got)
+			if string(got) != string(expected) {
+				t.Fatalf("rule=%s want=%s", got, expected)
 			}
 			if len(r.named("mcp_tool_called")) != 1 {
 				t.Fatal("tool event lost")
@@ -95,9 +96,6 @@ func TestSerializerCapture(t *testing.T) {
 			for _, name := range []string{"done", "mcp_tool_called"} {
 				events, _ := json.Marshal(r.named(name))
 				for _, forbidden := range c.Expect["never_emitted"].([]any) {
-					if name == "done" && forbidden == "capture-2" {
-						continue
-					}
 					if strings.Contains(string(events), forbidden.(string)) {
 						t.Fatalf("emitted %v", forbidden)
 					}

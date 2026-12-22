@@ -52,7 +52,7 @@ func (k deletionTextKey) MarshalText() ([]byte, error) {
 	return []byte(k.name), nil
 }
 
-func TestToolRuleReserializesLiveValueWithoutRenamingTypedMapKeys(t *testing.T) {
+func TestToolRuleReusesSerializerOutputWithoutRenamingTypedMapKeys(t *testing.T) {
 	eachSpans(t, func(t *testing.T, spans bool) {
 		keyCalls := 0
 		gone := deletionTextKey{"gone", &keyCalls}
@@ -67,11 +67,11 @@ func TestToolRuleReserializesLiveValueWithoutRenamingTypedMapKeys(t *testing.T) 
 			delete(plain, "gone")
 			return map[string]any{"sent": args}
 		})
-		if got, want := mustJSON(props["sent"]), `{"doc":{"keep":"a"},"keyed":{"gone":"b","keep":"a"},"plain":{"keep":"a"}}`; got != want {
+		if got, want := mustJSON(props["sent"]), `{"doc":{"gone":"b","keep":"a"},"keyed":{"gone":"b","keep":"a"},"plain":{"keep":"a"}}`; got != want {
 			t.Errorf("sent = %s, want %s", got, want)
 		}
-		if doc.calls != 2 || keyCalls != reported {
-			t.Errorf("MarshalJSON calls = %d, MarshalText calls = %d (report: %d); want only the live value reserialized", doc.calls, keyCalls, reported)
+		if doc.calls != 1 || keyCalls != reported {
+			t.Errorf("MarshalJSON calls = %d, MarshalText calls = %d (report: %d); want report output reused", doc.calls, keyCalls, reported)
 		}
 	})
 }

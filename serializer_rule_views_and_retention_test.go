@@ -8,7 +8,7 @@ import (
 	"weak"
 )
 
-func TestExecutingRuleSerializesReturnedSliceItemsAgain(t *testing.T) {
+func TestExecutingRuleSliceSeed(t *testing.T) {
 	for _, spans := range []bool{false, true} {
 		t.Run(fmt.Sprint(spans), func(t *testing.T) {
 			a := &fixtureSerializer{Output: "A"}
@@ -18,7 +18,7 @@ func TestExecutingRuleSerializesReturnedSliceItemsAgain(t *testing.T) {
 			i.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Result: []any{[]byte("private"), a, b}, Error: Ptr(false)})
 			i.End(EndOptions{})
 			p := r.props(t, "done")
-			if p["a"] != "A" || p["b"] != "B" || a.Calls != 2 || b.Calls != 2 {
+			if p["a"] != "A" || p["b"] != "B" || a.Calls != 1 || b.Calls != 1 {
 				t.Fatalf("props=%v counts=%d/%d", p, a.Calls, b.Calls)
 			}
 		})
