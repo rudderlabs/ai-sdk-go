@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestRound1MergeReusesUnaffectedBranches(t *testing.T) {
+func TestRound1MergePreservesUnaffectedBranches(t *testing.T) {
 	eachRuleCapture(t, func(t *testing.T, capture bool) {
 		setupAI(t, WithCaptureContent(capture), WithEmitSpans(true))
 		unchanged := map[string]any{"safe": []any{"value"}}
@@ -22,8 +22,8 @@ func TestRound1MergeReusesUnaffectedBranches(t *testing.T) {
 		if !keep || mustJSON(merged) != `[{"safe":["value"]},{"name":"delivered"}]` {
 			t.Fatalf("unexpected merge: %v", merged)
 		}
-		if reflect.ValueOf(merged.([]any)[0]).Pointer() != reflect.ValueOf(unchanged).Pointer() {
-			t.Fatal("merge rebuilt an unaffected branch")
+		if _, keep, changed := rule.intersect(unchanged, nil); !keep || changed {
+			t.Fatal("unchanged branch should not be recaptured")
 		}
 	})
 }

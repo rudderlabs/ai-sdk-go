@@ -33,12 +33,19 @@ func (value overwriteZero) IsZero() bool {
 	return true
 }
 
+type overwriteTextKey struct{ change *func() }
+
+func (key overwriteTextKey) MarshalText() ([]byte, error) {
+	(*key.change)()
+	return []byte("key"), nil
+}
+
 func TestRuleCaptureDifferential(t *testing.T) {
 	for _, capture := range []bool{false, true} {
 		t.Run(fmt.Sprintf("capture=%t", capture), func(t *testing.T) {
 			t.Run("direct", func(t *testing.T) { testRuleCaptureDirect(t, capture) })
 			for _, transport := range []string{"io", "stdio"} {
-				for _, hook := range []string{"marshal", "recast", "zero", "budget"} {
+				for _, hook := range []string{"marshal", "map-key", "recast", "zero", "budget"} {
 					t.Run(transport+"/"+hook, func(t *testing.T) { testRuleCaptureObserved(t, capture, hook, transport) })
 				}
 			}
@@ -87,6 +94,8 @@ func testRuleCaptureObserved(t *testing.T, capture bool, scenario, transport str
 	switch scenario {
 	case "marshal":
 		removed = map[string]any{"hook": overwriteMarshal{mask}}
+	case "map-key":
+		removed = map[overwriteTextKey]any{{&mask}: true}
 	case "recast":
 		removed = map[string]any{"hook": mask}
 	case "zero":
@@ -111,6 +120,9 @@ func testRuleCaptureObserved(t *testing.T, capture bool, scenario, transport str
 		properties := map[string]any{"a_handler": handler, "z_payload": payload}
 		if scenario == "recast" {
 			properties["b_recast"] = overwriteRecast(removed.(map[string]any))
+		}
+		if scenario == "map-key" {
+			properties["b_removed"] = removed
 		}
 		return properties
 	}}
@@ -147,6 +159,9 @@ func testRuleCaptureObserved(t *testing.T, capture bool, scenario, transport str
 	}
 	if _, present := props["b_recast"]; present {
 		t.Error("recast handler map was emitted")
+	}
+	if _, present := props["b_removed"]; present {
+		t.Error("removed handler map was emitted")
 	}
 	if scenario != "budget" && mustJSON(props["a_handler"]) != `{"keep":true}` {
 		t.Errorf("handler = %v, want only the delivered sibling", props["a_handler"])

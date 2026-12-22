@@ -31,6 +31,20 @@ func (value round5Box) MarshalJSON() ([]byte, error) {
 	return json.Marshal(*value.label)
 }
 
+func TestRound5DirectNewBoxSharedAcrossKeys(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		label, calls := "new", 0
+		props := round1Direct(t, capture, map[string]any{"keep": true}, func(args map[string]any, _ any) map[string]any {
+			var boxed any = round5Box{&label, &calls}
+			args["first"], args["second"] = boxed, boxed
+			return map[string]any{"picked": args}
+		})
+		if got := mustJSON(props["picked"]); got != `{"first":"new","keep":true,"second":"new"}` || calls != 1 {
+			t.Errorf("picked = %s, calls = %d; want both aliases and one call", got, calls)
+		}
+	})
+}
+
 func TestRound5DirectBoxedResultMemoWins(t *testing.T) {
 	eachRuleCapture(t, func(t *testing.T, capture bool) {
 		label, calls := "PRIVATE", 0

@@ -1,7 +1,6 @@
 package rudderstackai
 
 import (
-	"maps"
 	"reflect"
 	"unsafe"
 )
@@ -71,6 +70,11 @@ func captureRuleProperties(properties map[string]any, handler *handlerRecord, se
 type boxedID struct {
 	typ  uintptr
 	data uintptr
+}
+
+type boxedSerializer struct {
+	box  boxedID
+	text bool
 }
 
 type boxedOutput struct {
@@ -303,6 +307,14 @@ func (w *walk) omitHandlerOpaque(value reflect.Value, key visit, node *handlerNo
 			_, captured := w.memo[memoKey]
 			seededRoot := node != nil && node.parent == nil && node.object == nil && node.items == nil
 			return !captured || rule.handler.byteTransport && !seededRoot
+		}
+	}
+	if node != nil && value.Kind() == reflect.Map {
+		keyType := value.Type().Key()
+		if keyType.Kind() != reflect.String && keyType.Implements(textType) {
+			if _, present := node.delivered(rule.handler.delivered); !present {
+				return true
+			}
 		}
 	}
 	if parent := rule.prior.node; parent != nil && rule.prior.seeded && !ruleScalar(value) {
@@ -565,38 +577,29 @@ func (rule *ruleWalk) intersect(value, delivered any) (any, bool, bool) {
 	}
 	switch live := value.(type) {
 	case map[string]any:
-		var out map[string]any
+		out := make(map[string]any, len(live))
+		changed := false
 		for key, child := range live {
-			intersection, keep, changed := rule.intersect(child, delivered)
-			if !keep || changed {
-				if out == nil {
-					out = maps.Clone(live)
-				}
-				if keep {
-					out[key] = intersection
-				} else {
-					delete(out, key)
-				}
+			intersection, keep, childChanged := rule.intersect(child, delivered)
+			changed = changed || !keep || childChanged
+			if keep {
+				out[key] = intersection
 			}
 		}
-		if out != nil {
+		if changed {
 			return out, true, true
 		}
 	case []any:
-		var out []any
-		for index, child := range live {
-			intersection, keep, changed := rule.intersect(child, delivered)
-			if !keep || changed || out != nil {
-				if out == nil {
-					out = make([]any, index, len(live))
-					copy(out, live[:index])
-				}
-				if keep {
-					out = append(out, intersection)
-				}
+		out := make([]any, 0, len(live))
+		changed := false
+		for _, child := range live {
+			intersection, keep, childChanged := rule.intersect(child, delivered)
+			changed = changed || !keep || childChanged
+			if keep {
+				out = append(out, intersection)
 			}
 		}
-		if out != nil {
+		if changed {
 			return out, true, true
 		}
 	}

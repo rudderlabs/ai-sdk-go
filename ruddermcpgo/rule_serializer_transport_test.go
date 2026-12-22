@@ -24,14 +24,21 @@ func (value ruleWireSerializer) MarshalJSON() ([]byte, error) {
 	return []byte(`"wire"`), nil
 }
 
+type ruleWireTextKey struct{ calls *int }
+
+func (key ruleWireTextKey) MarshalText() ([]byte, error) {
+	*key.calls++
+	return []byte("key"), nil
+}
+
 func TestObservedRuleSerializerByteTransports(t *testing.T) {
 	for _, transport := range []string{"stdio", "http", "sse"} {
 		for _, capture := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/capture=%t", transport, capture), func(t *testing.T) {
-				wireCalls, removedCalls := 0, 0
+				wireCalls, removedCalls, keyCalls := 0, 0, 0
 				var wireValue any = ruleWireSerializer{&wireCalls}
 				removed := &ruleWireSerializer{&removedCalls}
-				handler := map[string]any{"wire": wireValue, "removed": removed, "keep": true}
+				handler := map[string]any{"wire": wireValue, "removed": removed, "removedMap": map[ruleWireTextKey]any{{&keyCalls}: true}, "keep": true}
 				s := server.NewMCPServer("rule-serializer", "1", server.WithToolCapabilities(true))
 				s.AddTool(mcp.NewTool("lookup"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 					return &mcp.CallToolResult{StructuredContent: handler}, nil
@@ -73,6 +80,9 @@ func TestObservedRuleSerializerByteTransports(t *testing.T) {
 				props := r.props(t, "done")
 				if _, sent := props["picked"]; sent || mustJSON(props["handler"]) != `{"keep":true}` || wireCalls != 1 || removedCalls != 0 {
 					t.Errorf("picked = %v, handler = %v, serializer calls = %d/%d; want only keep and 1/0", props["picked"], props["handler"], wireCalls, removedCalls)
+				}
+				if keyCalls != 0 {
+					t.Errorf("removed map key serializer ran %d times; want 0", keyCalls)
 				}
 			})
 		}

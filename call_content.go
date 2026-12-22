@@ -275,6 +275,7 @@ type walk struct {
 	recordRuleURI     bool
 	recordBoxes       bool
 	boxes             map[boxedID]boxedOutput
+	newBoxes          map[boxedSerializer]serializerOutput
 	boxedCopies       map[visit][]boxedSeed
 
 	budget bool // the walk keeps at most maxWalkNodes values of each captured value
@@ -1630,13 +1631,18 @@ func (w *walk) custom(rv reflect.Value, boxed bool) (out any, handled, keep bool
 	}
 	key, stable := serializerMemoIdentity(rv, target)
 	var box boxedID
-	if !stable && (boxed || target.Kind() == reflect.Interface) && (w.recordBoxes || w.rule != nil && (w.rule.argBoxes != nil || w.rule.resultBoxes != nil)) {
+	var serializer boxedSerializer
+	if !stable && (boxed || target.Kind() == reflect.Interface) && (w.recordBoxes || w.rule != nil) {
 		box = serializerBox(target)
 		if w.rule != nil {
 			// A stale address can only reuse output already captured for this call.
 			if output, seen := w.rule.boxedOutput(box); seen {
 				w.omitted = !output.kept
 				return output.value, true, output.kept
+			}
+			serializer = boxedSerializer{box, textByStaticType(target)}
+			if output, seen := w.newBoxes[serializer]; seen {
+				return w.finishCustom(key, false, output.decoded, output.raw), true, true
 			}
 		}
 	}
@@ -1675,6 +1681,12 @@ func (w *walk) custom(rv reflect.Value, boxed bool) (out any, handled, keep bool
 		captureActive.Unlock()
 	}()
 	decoded, raw := decodeSerializer(target)
+	if w.rule != nil && box.typ != 0 {
+		if w.newBoxes == nil {
+			w.newBoxes = map[boxedSerializer]serializerOutput{}
+		}
+		w.newBoxes[serializer] = serializerOutput{decoded, raw}
+	}
 	out = w.finishCustom(key, stable, decoded, raw)
 	if w.recordBoxes && box.typ != 0 {
 		if w.boxes == nil {
