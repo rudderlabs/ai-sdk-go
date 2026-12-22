@@ -273,6 +273,9 @@ type walk struct {
 	propertyOmissions map[string]bool
 	rule              *ruleWalk
 	recordRuleURI     bool
+	recordBoxes       bool
+	boxes             map[boxedID]boxedOutput
+	boxedCopies       map[visit][]boxedSeed
 
 	budget bool // the walk keeps at most maxWalkNodes values of each captured value
 	fields bool // the root map holds separate captured values, each with its own budget
@@ -516,7 +519,7 @@ func (w *walk) strip(v any) (out any, keep bool) {
 		return nil, false
 	}
 	// Plain containers and typed values alike go through the reflective walk; it never panics.
-	return w.typed(reflect.ValueOf(v))
+	return w.typed(reflect.ValueOf(v), true)
 }
 
 // stripMap applies the media-object rules to an already generic map.
@@ -567,6 +570,7 @@ func customTarget(rv reflect.Value) (reflect.Value, bool) {
 type captureSeed struct {
 	original, captured any
 	memo               map[visit]any
+	boxes              map[boxedID]boxedOutput
 	layouts            map[unsafe.Pointer]*layout // the layouts of the copies in memo
 	keepContainers     bool
 }
@@ -587,6 +591,7 @@ type captureReport struct {
 	size    int
 	sizes   map[string]int
 	memo    map[visit]any
+	boxes   map[boxedID]boxedOutput
 	layouts map[unsafe.Pointer]*layout // the layouts of the copies in memo and whole
 }
 
@@ -852,6 +857,7 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 	// Whole, as on main: sizes, status and rule seeds read all of it. The walk is memoised, so
 	// linear in distinct containers; only the content copy below is budgeted.
 	w := newCaptureWalk(seeds, false, false)
+	w.recordBoxes = fields && ruleURI
 	resolved, _ := w.strip(v)
 	if consume != nil {
 		consume(resolved)
@@ -899,6 +905,9 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 	// that reuses one keeps its own budget.
 	shared := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true, layouts: w.layouts, layoutsOn: true, recordRuleURI: ruleURI,
 		copies: map[copyKey]copied{}}
+	if len(w.boxes) != 0 {
+		shared.boxedCopies = map[visit][]boxedSeed{}
+	}
 	memo := make(map[visit]any, len(w.memo))
 	for key, value := range w.memo {
 		copied, _ := shared.strip(value)
@@ -908,7 +917,11 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 	if consume != nil { // only an MCP result seeds rule properties from its whole copy
 		whole, _ = shared.strip(resolved)
 	}
-	return captureReport{value: out, whole: whole, size: size, sizes: sizes, memo: memo, layouts: shared.copiedLayouts}
+	if shared.boxedCopies != nil {
+		argsKey, _ := serializerIdentity(reflect.ValueOf(v.(map[string]any)["args"]))
+		shared.fillBoxedOutputs(memo[argsKey], w.boxes)
+	}
+	return captureReport{value: out, whole: whole, size: size, sizes: sizes, memo: memo, boxes: w.boxes, layouts: shared.copiedLayouts}
 }
 
 // wholeSizes measures sizes as main did, by encoding, while the measured value's JSON holds at most
@@ -1110,6 +1123,9 @@ func (z *wholeSizes) measure(v any, original bool) (int, bool) {
 		}
 		return remember(key, shared, n)
 	case serialized:
+		if x.raw == nil {
+			return len("null"), true
+		}
 		return len(x.raw), true // encoding/json writes the compact bytes it produced, as they are
 	case rawJSON:
 		if original {
@@ -1243,6 +1259,9 @@ type decodedView struct{ value any }
 func (j jsonViews) view(v any) (any, bool) {
 	switch x := v.(type) {
 	case serialized:
+		if x.raw == nil {
+			return nil, true
+		}
 		return j.container(x.raw, func() (any, bool) { return decodeJSON(x.raw) })
 	case rawJSON:
 		return j.view(x.value)
@@ -1359,9 +1378,15 @@ func treeIdentity(v any) (visit, bool) {
 type serialized struct {
 	value any
 	raw   []byte
+	box   boxedID
 }
 
-func (s serialized) MarshalJSON() ([]byte, error) { return s.raw, nil }
+func (s serialized) MarshalJSON() ([]byte, error) {
+	if s.raw == nil {
+		return []byte("null"), nil
+	}
+	return s.raw, nil
+}
 
 var serializedType = reflect.TypeFor[serialized]()
 
@@ -1589,22 +1614,33 @@ func decodeSerializer(target reflect.Value) (decoded any, raw []byte) {
 	return decoded, raw
 }
 
-func (w *walk) custom(rv reflect.Value) (any, bool) {
+func (w *walk) custom(rv reflect.Value, boxed bool) (out any, handled, keep bool) {
 	target, ok := customTarget(rv)
 	if !ok {
-		return nil, false
+		return nil, false, false
 	}
 	w.usedSerializer = true
 	if target.Kind() == reflect.Pointer && target.IsNil() {
-		return nil, true
+		return nil, true, true
 	}
 	key, stable := serializerMemoIdentity(rv, target)
+	var box boxedID
+	if !stable && (boxed || target.Kind() == reflect.Interface) && (w.recordBoxes || w.rule != nil && len(w.rule.boxes) != 0) {
+		box = serializerBox(target)
+		if w.rule != nil {
+			// A stale address can only reuse output already captured for this call.
+			if output, seen := w.rule.boxes[box]; seen {
+				w.omitted = !output.kept
+				return output.value, true, output.kept
+			}
+		}
+	}
 	if stable {
 		if value, seen := w.lookupMemo(key); seen {
-			return value, true
+			return value, true, true
 		}
 		if d, seen := w.dumped[key]; seen {
-			return w.finishCustom(key, stable, d.decoded, d.raw), true
+			return w.finishCustom(key, stable, d.decoded, d.raw), true, true
 		}
 		w.memo[key] = nil
 	}
@@ -1621,7 +1657,7 @@ func (w *walk) custom(rv reflect.Value) (any, bool) {
 	}
 	if running[runningKey] > 0 {
 		captureActive.Unlock()
-		return nil, true
+		return nil, true, true
 	}
 	running[runningKey]++
 	captureActive.Unlock()
@@ -1634,7 +1670,17 @@ func (w *walk) custom(rv reflect.Value) (any, bool) {
 		captureActive.Unlock()
 	}()
 	decoded, raw := decodeSerializer(target)
-	return w.finishCustom(key, stable, decoded, raw), true
+	out = w.finishCustom(key, stable, decoded, raw)
+	if w.recordBoxes && box.typ != 0 {
+		if w.boxes == nil {
+			w.boxes = map[boxedID]boxedOutput{}
+		}
+		w.boxes[box] = boxedOutput{}
+		encoded, _ := out.(serialized)
+		encoded.box = box
+		return encoded, true, true
+	}
+	return out, true, true
 }
 
 // finishCustom captures a serializer's output. An output the budget cut is not memoised: another
@@ -1718,14 +1764,14 @@ func mapKey(k reflect.Value) (string, bool) {
 // complex numbers, maps with unsupported key types). A json.RawMessage that is valid JSON is
 // decoded; other containers are inspected without invoking serializers that could encode bytes.
 // A panic drops the value.
-func (w *walk) typed(rv reflect.Value) (out any, keep bool) {
+func (w *walk) typed(rv reflect.Value, boxed bool) (out any, keep bool) {
 	if w.rule != nil {
-		return w.ruleTyped(rv)
+		return w.ruleTyped(rv, boxed)
 	}
-	return w.captureTyped(rv)
+	return w.captureTyped(rv, boxed)
 }
 
-func (w *walk) captureTyped(rv reflect.Value) (out any, keep bool) {
+func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			out, keep = nil, false
@@ -1757,8 +1803,8 @@ func (w *walk) captureTyped(rv reflect.Value) (out any, keep bool) {
 	}
 	if w.serializers {
 		if t == reflect.TypeFor[time.Time]() || t == reflect.TypeFor[*time.Time]() {
-			if out, custom := w.custom(rv); custom {
-				return out, true
+			if out, custom, keep := w.custom(rv, boxed); custom {
+				return out, keep
 			}
 		}
 	}
@@ -1804,8 +1850,8 @@ func (w *walk) captureTyped(rv reflect.Value) (out any, keep bool) {
 		return rawJSON{value: out, original: rv}, keep
 	}
 	if w.serializers {
-		if out, custom := w.custom(rv); custom {
-			return out, true
+		if out, custom, keep := w.custom(rv, boxed); custom {
+			return out, keep
 		}
 	}
 	key, ok := w.enter(rv)
@@ -1848,7 +1894,7 @@ func (w *walk) captureTyped(rv reflect.Value) (out any, keep bool) {
 		if rv.IsNil() {
 			return nil, true
 		}
-		return w.typed(rv.Elem())
+		return w.typed(rv.Elem(), rv.Kind() == reflect.Interface)
 	case reflect.String:
 		if t == jsonNumberType {
 			return json.Number(rv.String()), true
@@ -1924,6 +1970,7 @@ func (w *walk) captureTyped(rv reflect.Value) (out any, keep bool) {
 			size = 1 // an empty list keyed by its own array
 		}
 		list := make([]any, 0, size)
+		var boxes []boxedSeed
 		at, carried := 0, 0
 		for n := 0; n <= rv.Len(); n++ {
 			if lay != nil && !w.takeSkips(lay, &at, n) {
@@ -1946,7 +1993,7 @@ func (w *walk) captureTyped(rv reflect.Value) (out any, keep bool) {
 				}
 				continue
 			}
-			e, ok := w.typed(rv.Index(n))
+			e, ok := w.typed(rv.Index(n), false)
 			rejected = rejected || w.rejected
 			if w.resolve && w.written != nil {
 				items = append(items, writtenItem{at: len(list), value: *w.written, placeholder: !ok && !w.omitted && !w.legacy})
@@ -1955,6 +2002,9 @@ func (w *walk) captureTyped(rv reflect.Value) (out any, keep bool) {
 				list = append(list, nil)
 			} else if ok && !w.isBytes(e) {
 				list = append(list, e)
+				if w.preserve && w.boxedCopies != nil {
+					boxes = w.addBoxedSeed(boxes, item, e)
+				}
 			} else if w.layoutsOn {
 				skips = append(skips, len(list))
 			}
@@ -1964,6 +2014,7 @@ func (w *walk) captureTyped(rv reflect.Value) (out any, keep bool) {
 		if (len(skips) > 0 || len(items) > 0 || rejected && w.resolve) && cap(list) > 0 && w.layoutsOn {
 			w.keepLayout(list, &layout{skips: skips, items: items, rejected: rejected && w.resolve})
 		}
+		w.keepBoxedSeeds(list, boxes)
 		return list, true
 	case reflect.Map:
 		rejected := false
@@ -2068,6 +2119,7 @@ func (w *walk) captureTyped(rv reflect.Value) (out any, keep bool) {
 		var refused []string
 		var written map[string]reflect.Value
 		properties := w.propertyOmissions != nil && w.depth == 1
+		boxFields := w.recordBoxes && w.depth == 1
 		// Entries whose keys are left out still count; with no place in the order they count first.
 		for ; dropped > 0; dropped-- {
 			if !w.take() {
@@ -2091,7 +2143,10 @@ func (w *walk) captureTyped(rv reflect.Value) (out any, keep bool) {
 			if properties {
 				w.propertySeedHits = 0
 			}
-			if e, ok := w.typed(entry.value); ok && !w.isBytes(e) {
+			if boxFields {
+				w.recordBoxes = entry.name == "args"
+			}
+			if e, ok := w.typed(entry.value, false); ok && !w.isBytes(e) {
 				m[entry.name] = e
 			} else {
 				omitted = true
@@ -2109,6 +2164,9 @@ func (w *walk) captureTyped(rv reflect.Value) (out any, keep bool) {
 				refused = append(refused, entry.name)
 			}
 			rejected = rejected || w.rejected
+		}
+		if boxFields {
+			w.recordBoxes = true
 		}
 		w.rejected = false
 		w.written = nil
@@ -2173,7 +2231,17 @@ func (w *walk) captureTyped(rv reflect.Value) (out any, keep bool) {
 				w.keepLayout(m, &kept)
 			}
 		}
-		return stripMap(m), true
+		stripMap(m)
+		if w.boxedCopies != nil {
+			var boxes []boxedSeed
+			for _, entry := range walked[:visited] {
+				if child, keep := m[entry.name]; keep && entry.value.IsValid() {
+					boxes = w.addBoxedSeed(boxes, entry.value, child)
+				}
+			}
+			w.keepBoxedSeeds(m, boxes)
+		}
+		return m, true
 	case reflect.Struct:
 		m := map[string]any{}
 		cuts := w.cuts
@@ -2289,7 +2357,7 @@ func (w *walk) structFields(rv reflect.Value, m map[string]any) (names []string,
 			break
 		}
 		visited = append(visited, i)
-		e, ok := w.typed(fv)
+		e, ok := w.typed(fv, false)
 		rejected = rejected || w.rejected
 		w.rejected = false
 		if w.resolve && w.written != nil {

@@ -2270,7 +2270,7 @@ func (i *Interaction) recordToolCalls(fromSpan, outputFailure bool, calls ...Too
 				tool.args = call.Args
 				tool.argsBeforeName = tool.name == ""
 				m, _ := captured[n].value.(map[string]any)
-				tool.argsContent = captureReport{value: m["args"], size: captured[n].sizes["args"], memo: captured[n].memo, layouts: captured[n].layouts}
+				tool.argsContent = captureReport{value: m["args"], size: captured[n].sizes["args"], memo: captured[n].memo, boxes: captured[n].boxes, layouts: captured[n].layouts}
 			}
 			if call.Result != nil && !tool.hasResult {
 				m, _ := captured[n].value.(map[string]any)
@@ -2457,6 +2457,7 @@ func allowToolEventProperty(key string, capture capture.Resolved) bool {
 func (t *recordedTool) releaseRuleInputs() {
 	t.args, t.result = nil, nil
 	t.argsContent.memo, t.resultContent.memo = nil, nil
+	t.argsContent.boxes = nil
 }
 
 // fireToolEvents sends the declared tool event of each settled call (any call when final), once.
@@ -2554,7 +2555,7 @@ func evaluateToolRule(rule ToolEventRule, t recordedTool, capture capture.Resolv
 		}
 	}
 	properties, omitted := captureRuleProperties(custom, nil,
-		captureSeed{memo: t.argsContent.memo, layouts: t.argsContent.layouts, keepContainers: t.argsBeforeName},
+		captureSeed{memo: t.argsContent.memo, boxes: t.argsContent.boxes, layouts: t.argsContent.layouts, keepContainers: t.argsBeforeName},
 		captureSeed{memo: t.resultContent.memo, layouts: t.resultContent.layouts})
 	resultSize := -1
 	if t.hasResult {

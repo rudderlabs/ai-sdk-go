@@ -34,21 +34,19 @@ func (row round3Row) MarshalJSON() ([]byte, error) {
 
 func TestRound3DirectSerializerReusesIdentityMemo(t *testing.T) {
 	eachRuleCapture(t, func(t *testing.T, capture bool) {
-		for _, stable := range []bool{false, true} {
-			label := "PRIVATE"
+		for _, pointer := range []bool{false, true} {
+			label := "before"
 			row := round3Row{&label}
 			var arg any = row
-			want := "PUBLIC"
-			if stable {
+			if pointer {
 				arg = &row
-				want = "PRIVATE"
 			}
 			props := round1Direct(t, capture, map[string]any{"row": arg}, func(args map[string]any, _ any) map[string]any {
-				label = "PUBLIC"
+				label = "after"
 				return map[string]any{"picked": args["row"]}
 			})
-			if got := props["picked"]; got != want {
-				t.Errorf("stable=%t picked = %v, want %s", stable, got, want)
+			if got := props["picked"]; got != "before" {
+				t.Errorf("pointer=%t picked = %v, want before", pointer, got)
 			}
 		}
 	})

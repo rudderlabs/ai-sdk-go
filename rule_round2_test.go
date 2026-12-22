@@ -96,19 +96,52 @@ func (value round2Serialized) MarshalJSON() ([]byte, error) {
 	return json.Marshal(value.text)
 }
 
-func TestRound2DirectBoxedSerializerRunsAgain(t *testing.T) {
+func TestRound2DirectBoxedSerializerReusesSnapshot(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		edit  func(map[string]any, *int)
+		calls int
+		want  string
+	}{
+		{"unchanged", func(args map[string]any, _ *int) { args["state"] = "after" }, 1, `{"row":"safe","state":"after"}`},
+		{"moved", func(args map[string]any, _ *int) {
+			args["moved"] = args["row"]
+			delete(args, "row")
+		}, 1, `{"moved":"safe","state":"before"}`},
+		{"replaced", func(args map[string]any, calls *int) {
+			args["row"] = round2Serialized{calls, "new"}
+		}, 2, `{"row":"new","state":"before"}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			eachRuleCapture(t, func(t *testing.T, capture bool) {
+				calls := 0
+				args := map[string]any{"row": round2Serialized{&calls, "safe"}, "state": "before"}
+				props := round1Direct(t, capture, args, func(args map[string]any, _ any) map[string]any {
+					test.edit(args, &calls)
+					return map[string]any{"picked": args}
+				})
+				if calls != test.calls {
+					t.Errorf("serializer calls = %d, want %d", calls, test.calls)
+				}
+				if got := mustJSON(props["picked"]); got != test.want {
+					t.Errorf("picked = %s, want %s", got, test.want)
+				}
+			})
+		})
+	}
+}
+
+func TestRound2DirectBoxedSerializerMovedOutOfList(t *testing.T) {
 	eachRuleCapture(t, func(t *testing.T, capture bool) {
 		calls := 0
-		args := map[string]any{"row": round2Serialized{&calls, "safe"}, "state": "before"}
+		args := map[string]any{"rows": []any{round2Serialized{&calls, "safe"}}}
 		props := round1Direct(t, capture, args, func(args map[string]any, _ any) map[string]any {
-			args["state"] = "after"
-			return map[string]any{"picked": args}
+			moved := args["rows"].([]any)[0]
+			delete(args, "rows")
+			return map[string]any{"moved": moved}
 		})
-		if calls != 2 {
-			t.Errorf("serializer calls = %d, want 2", calls)
-		}
-		if picked, _ := props["picked"].(map[string]any); picked["row"] != "safe" {
-			t.Errorf("picked = %s", mustJSON(props["picked"]))
+		if calls != 1 || props["moved"] != "safe" {
+			t.Errorf("serializer calls = %d, properties = %s; want 1 and moved=safe", calls, mustJSON(props))
 		}
 	})
 }

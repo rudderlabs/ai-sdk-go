@@ -3,6 +3,7 @@ package rudderstackai
 import (
 	"maps"
 	"reflect"
+	"unsafe"
 )
 
 var (
@@ -29,6 +30,7 @@ type ruleWalk struct {
 	handler   *handlerRecord
 	seeds     map[visit]any
 	args      map[visit]any
+	boxes     map[boxedID]boxedOutput
 	result    map[visit]any
 	resolved  map[visit]ruleValue
 	captured  map[visit]ruleValue
@@ -50,6 +52,7 @@ func captureRuleProperties(properties map[string]any, handler *handlerRecord, se
 	}
 	if handler == nil && len(seeds) != 0 {
 		rule.args = seeds[0].memo
+		rule.boxes = seeds[0].boxes
 		rule.keepArgs = seeds[0].keepContainers
 		if len(seeds) > 1 {
 			rule.result = seeds[1].memo
@@ -61,6 +64,74 @@ func captureRuleProperties(properties map[string]any, handler *handlerRecord, se
 		return out, nil
 	}
 	return out, omitted
+}
+
+type boxedID struct {
+	typ  uintptr
+	data uintptr
+}
+
+type boxedOutput struct {
+	value any
+	kept  bool
+}
+
+func serializerBox(value reflect.Value) boxedID {
+	if value.Kind() == reflect.Interface {
+		value = value.Elem()
+	}
+	if !value.IsValid() || value.Kind() == reflect.Pointer || value.CanAddr() || !value.CanInterface() {
+		return boxedID{}
+	}
+	boxed := value.Interface()
+	return *(*boxedID)(unsafe.Pointer(&boxed))
+}
+
+type boxedSeed struct {
+	id    boxedID
+	value any
+}
+
+func (w *walk) addBoxedSeed(seeds []boxedSeed, source reflect.Value, captured any) []boxedSeed {
+	if source.Kind() == reflect.Interface {
+		source = source.Elem()
+	}
+	if source.IsValid() && source.Type() == serializedType {
+		if box := source.Interface().(serialized).box; box.typ != 0 {
+			return append(seeds, boxedSeed{box, captured})
+		}
+	}
+	if key, ok := serializerIdentity(reflect.ValueOf(captured)); ok && len(w.boxedCopies[key]) != 0 {
+		return append(seeds, boxedSeed{value: key})
+	}
+	return seeds
+}
+
+func (w *walk) keepBoxedSeeds(captured any, seeds []boxedSeed) {
+	if len(seeds) != 0 {
+		key, _ := serializerIdentity(reflect.ValueOf(captured))
+		w.boxedCopies[key] = seeds
+	}
+}
+
+func (w *walk) fillBoxedOutputs(args any, boxes map[boxedID]boxedOutput) {
+	root, ok := serializerIdentity(reflect.ValueOf(args))
+	if !ok {
+		return
+	}
+	var collect func(visit)
+	collect = func(key visit) {
+		seeds := w.boxedCopies[key]
+		delete(w.boxedCopies, key)
+		for _, seed := range seeds {
+			if seed.id.typ == 0 {
+				collect(seed.value.(visit))
+			} else if !boxes[seed.id].kept {
+				boxes[seed.id] = boxedOutput{seed.value, true}
+			}
+		}
+	}
+	collect(root)
 }
 
 func ruleContainer(value reflect.Value) bool {
@@ -95,10 +166,10 @@ func (rule *ruleWalk) splitSeeds(memo map[visit]any) {
 	}
 }
 
-func (w *walk) ruleTyped(value reflect.Value) (any, bool) {
+func (w *walk) ruleTyped(value reflect.Value, boxed bool) (any, bool) {
 	rule := w.rule
 	if !value.IsValid() || value.Kind() == reflect.Interface {
-		return w.captureTyped(value)
+		return w.captureTyped(value, boxed)
 	}
 	container := ruleContainer(value)
 	if !w.resolve {
@@ -106,12 +177,12 @@ func (w *walk) ruleTyped(value reflect.Value) (any, bool) {
 			return w.intersectOpaque(value.Interface().(opaqueRuleValue))
 		}
 		if !container {
-			return w.captureTyped(value)
+			return w.captureTyped(value, boxed)
 		}
 		key, _ := ruleIdentity(value)
 		info, marked := rule.resolved[key]
 		if !marked {
-			return w.captureTyped(value)
+			return w.captureTyped(value, boxed)
 		}
 		return w.copyRuleValue(value, info)
 	}
@@ -135,7 +206,7 @@ func (w *walk) ruleTyped(value reflect.Value) (any, bool) {
 				return old, true
 			}
 		}
-		out, keep := w.captureTyped(value)
+		out, keep := w.captureTyped(value, boxed)
 		if keep && node != nil && rule.prior.node == nil {
 			out = opaqueRuleValue{out, node}
 		}
@@ -185,7 +256,7 @@ func (w *walk) ruleTyped(value reflect.Value) (any, bool) {
 			out = []any{}
 		}
 	} else {
-		out, keep = w.captureTyped(value)
+		out, keep = w.captureTyped(value, boxed)
 	}
 	info.cut = cuts != w.cuts+rule.depthCuts
 	if info.node != nil {
@@ -243,7 +314,7 @@ func (w *walk) copyRuleValue(value reflect.Value, info ruleValue) (any, bool) {
 		previous.nodes, previous.depth = w.nodes, w.depth
 		previous.strip(info.prior.value)
 	}
-	out, keep := w.captureTyped(value)
+	out, keep := w.captureTyped(value, false)
 	info.cut = info.cut || cuts != w.cuts+w.rule.depthCuts
 	if info.node != nil {
 		out = identifiableRuleOutput(out)

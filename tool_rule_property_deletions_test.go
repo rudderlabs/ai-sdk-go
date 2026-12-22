@@ -189,7 +189,7 @@ func (v deletionValueReceiver) MarshalJSON() ([]byte, error) {
 	return json.Marshal(fmt.Sprintf("value-%d", *v.calls))
 }
 
-func TestToolRuleCapturesByValueSerializersInLiveContainers(t *testing.T) {
+func TestToolRuleReusesByValueSerializersInLiveContainers(t *testing.T) {
 	for name, payload := range map[string]any{"plain": nil, "nan": math.NaN(), "func": func() {}} {
 		for _, shape := range []string{"map", "slice", "struct"} {
 			t.Run(name+"/"+shape, func(t *testing.T) {
@@ -198,21 +198,19 @@ func TestToolRuleCapturesByValueSerializersInLiveContainers(t *testing.T) {
 					item := deletionValueReceiver{payload: payload, calls: &calls}
 					var container any
 					var want string
-					wantCalls := 2
 					switch shape {
 					case "map":
-						container, want = map[string]any{"a": item}, `{"a":"value-2"}`
+						container, want = map[string]any{"a": item}, `{"a":"value-1"}`
 					case "slice":
-						container, want = []any{item}, `["value-2"]`
+						container, want = []any{item}, `["value-1"]`
 					case "struct":
 						container, want = &struct{ A deletionValueReceiver }{item}, `{"A":"value-1"}`
-						wantCalls = 1
 					}
 					props := ruleDeletionProperties(t, spans, map[string]any{"value": container}, func(args map[string]any, _ any) map[string]any {
 						return map[string]any{"sent": args}
 					})
-					if got := mustJSON(props["sent"]); got != `{"value":`+want+`}` || calls != wantCalls {
-						t.Errorf("sent = %s, calls = %d; want %s from %d calls", got, calls, want, wantCalls)
+					if got := mustJSON(props["sent"]); got != `{"value":`+want+`}` || calls != 1 {
+						t.Errorf("sent = %s, calls = %d; want %s from one call", got, calls, want)
 					}
 				})
 			})
@@ -231,8 +229,8 @@ func TestToolRuleKeepsFilteredSerializerOutputOut(t *testing.T) {
 		props := ruleDeletionProperties(t, spans, args, func(args map[string]any, _ any) map[string]any {
 			return map[string]any{"sent": args}
 		})
-		if got := mustJSON(props["sent"]); got != `{"null":null}` || calls != 4 {
-			t.Errorf("sent = %s, calls = %d; want the buffer left out and two calls each", got, calls)
+		if got := mustJSON(props["sent"]); got != `{"null":null}` || calls != 2 {
+			t.Errorf("sent = %s, calls = %d; want the buffer left out and one call each", got, calls)
 		}
 	})
 }
