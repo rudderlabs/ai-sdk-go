@@ -9,6 +9,69 @@ import (
 	"weak"
 )
 
+func TestDirectRuleKeepsPhotoRestrictionAfterPrefixRemoval(t *testing.T) {
+	const payload = "UFJJVkFURV9DQU5BUlk="
+	const photo = "data:image/png;base64," + payload
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			for _, shape := range []string{"map", "list", "buffer_first"} {
+				t.Run(shape, func(t *testing.T) {
+					args := map[string]any{"photo": photo}
+					want := `{"photo":"data:image/png"}`
+					items := []any{photo}
+					if shape == "buffer_first" {
+						items = append([]any{map[string]any{"type": "Buffer", "data": []any{65}}}, items...)
+					}
+					if shape != "map" {
+						args["photo"] = items
+						want = `{"photo":["data:image/png"]}`
+					}
+					rec := setupAI(t, WithCaptureContent(capture), WithEmitSpans(spans), WithEventRules(EventRules{Tools: map[string]ToolEventRule{
+						"lookup": {Event: "looked_up", Properties: func(args map[string]any, _ any) map[string]any {
+							return map[string]any{"picked": args}
+						}},
+					}}))
+					_, interaction := StartInteraction(t.Context(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+					interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: args})
+					if shape == "map" {
+						args["photo"] = payload
+					} else {
+						items[len(items)-1] = payload
+					}
+					interaction.RecordToolResult("t", ToolResult{Result: "done", Error: Ptr(false)})
+					interaction.End(EndOptions{})
+					if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != want {
+						t.Errorf("picked = %s, want %s", got, want)
+					}
+				})
+			}
+		})
+	})
+}
+
+func TestDirectRuleOmitsMovedMediaPayload(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			photo := map[string]any{"mime_type": "image/png", "data": "PRIVATE_CANARY", "label": "PUBLIC"}
+			rec := setupAI(t, WithCaptureContent(capture), WithEmitSpans(spans), WithEventRules(EventRules{Tools: map[string]ToolEventRule{
+				"lookup": {Event: "looked_up", Properties: func(_ map[string]any, result any) map[string]any {
+					live := result.(map[string]any)
+					live["moved"] = live["data"]
+					delete(live, "mime_type")
+					delete(live, "data")
+					return map[string]any{"picked": map[string]any{"moved": live["moved"], "label": live["label"]}}
+				}},
+			}}))
+			_, interaction := StartInteraction(t.Context(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+			interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Result: photo})
+			interaction.End(EndOptions{})
+			if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != `{"label":"PUBLIC"}` {
+				t.Errorf("picked = %s; want the PUBLIC label only", got)
+			}
+		})
+	})
+}
+
 func directRuleRegression(t *testing.T, capture, spans bool, args map[string]any, rule ToolEventRule) (any, *recorder) {
 	t.Helper()
 	rule.Event = "looked_up"

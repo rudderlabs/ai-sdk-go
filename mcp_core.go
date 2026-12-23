@@ -1062,6 +1062,7 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 	status := "success"
 	var result map[string]any
 	var resultContent captureReport
+	var source any
 	switch {
 	case o.Cancelled:
 		status = "error"
@@ -1087,7 +1088,7 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 			// Seed the rule walk from captured delivery, not from the handler's raw result.
 			resultContent = captureResolvedWith(o.Result, false, rule.Properties != nil, func(resolved any) { result = resolvedObject(resolved) }, nil)
 			size = resultContent.size
-			source := o.Result
+			source = o.Result
 			if original != nil {
 				source = original
 			}
@@ -1144,7 +1145,7 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 		}
 	}
 	rc.finish("mcp_tool_called", "tool_name", rc.toolName, status, extra)
-	rc.declaredEvent(result, status, original, resultContent)
+	rc.declaredEvent(result, status, original, source, resultContent)
 }
 
 func (rc *reqCtx) Finished(method, name string, size int, errorType string) {
@@ -1321,7 +1322,7 @@ func toolResultValue(result map[string]any) any {
 	return result["content"]
 }
 
-func (rc *reqCtx) declaredEvent(result map[string]any, status string, original any, captured ...captureReport) {
+func (rc *reqCtx) declaredEvent(result map[string]any, status string, original, source any, captured ...captureReport) {
 	rule, ok := rc.declaredRule()
 	if !ok {
 		return
@@ -1346,6 +1347,10 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, original a
 	}
 	p := map[string]any{}
 	if rule.Properties != nil {
+		if source != nil && len(captured) != 0 && captured[0].boxes != nil {
+			report := captured[0]
+			seedMCPResult(&walk{memo: map[visit]any{}, layouts: report.layouts, boxField: report.boxes, restrictOnly: true}, source, report.whole)
+		}
 		var out map[string]any
 		if callback("ToolEventRule.Properties", func() error { out = rule.Properties(args, value); return nil }) && (handler == nil || !handler.exceeded) {
 			// Sorted so aliases of one property resolve the same way every time.

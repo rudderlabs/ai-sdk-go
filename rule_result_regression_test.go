@@ -2,6 +2,7 @@ package rudderstackai
 
 import (
 	"maps"
+	"slices"
 	"strings"
 	"testing"
 
@@ -136,6 +137,61 @@ func TestObservedRuleHandlerResultKeepsCaptureRestrictions(t *testing.T) {
 						t.Error("an emitted event contains PRIVATE_CANARY")
 					}
 				})
+			}
+		})
+	})
+}
+
+func TestObservedRuleKeepsBufferStructRestrictionAfterMarkerRemoval(t *testing.T) {
+	type buffer struct {
+		Type string `json:"type,omitempty"`
+		Data []any  `json:"data"`
+	}
+	type ordinaryBuffer struct {
+		Type string `json:"type"`
+		Data string `json:"data"`
+	}
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			for _, transport := range []string{"io", "stdio"} {
+				t.Run(transport, func(t *testing.T) {
+					setupAI(t, WithEmitSpans(spans))
+					item := buffer{"Buffer", []any{80, 82, 73, 86, 65, 84, 69}}
+					ordinary := ordinaryBuffer{"Buffer", "PUBLIC"}
+					handler := map[string]any{"item": item, "ordinary": ordinary, "sibling": "PUBLIC"}
+					connect := connectObservedRuleStdio
+					if transport == "io" {
+						connect = func(t *testing.T, server *mcp.Server) *mcp.ClientSession {
+							return connectMaybeObserved(t, server, true)
+						}
+					}
+					rec := runReviewObservedRuleOn(t, capture, handler, nil, nil, ToolEventRule{Properties: func(map[string]any, any) map[string]any {
+						item.Type = ""
+						return map[string]any{"picked": map[string]any{"item": item, "ordinary": ordinary, "sibling": "PUBLIC"}}
+					}}, connect)
+					if got := mustJSON(rec.wait(t, "looked_up", 1)[0].Properties["picked"]); got != `{"ordinary":{"data":"PUBLIC","type":"Buffer"},"sibling":"PUBLIC"}` {
+						t.Errorf("picked = %s; want the Buffer omitted and PUBLIC kept", got)
+					}
+				})
+			}
+		})
+	})
+}
+
+func TestObservedRuleKeepsPublicFieldsInShallowListCopy(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			setupAI(t, WithEmitSpans(spans))
+			photo := map[string]any{"mime_type": "image/png", "data": "PRIVATE_CANARY", "label": "PUBLIC"}
+			list := []any{photo}
+			props := reviewObservedRule(t, capture, map[string]any{"list": list}, nil, nil, ToolEventRule{
+				Properties: func(map[string]any, any) map[string]any {
+					delete(photo, "mime_type")
+					return map[string]any{"picked": slices.Clone(list)}
+				},
+			})
+			if got := mustJSON(props["picked"]); got != `[{"label":"PUBLIC"}]` {
+				t.Errorf("picked = %s; want the PUBLIC label in the paired item", got)
 			}
 		})
 	})

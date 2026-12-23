@@ -221,17 +221,23 @@ func isBytes(v any) bool {
 		return true
 	case map[string]any:
 		if x["type"] == "Buffer" {
-			if data, ok := x["data"].([]any); ok {
-				for _, b := range data {
-					if !isByte(b) {
-						return false
-					}
-				}
-				return true
-			}
+			return isBufferData(x["data"])
 		}
 	}
 	return false
+}
+
+func isBufferData(value any) bool {
+	data, ok := value.([]any)
+	if !ok {
+		return false
+	}
+	for _, item := range data {
+		if !isByte(item) {
+			return false
+		}
+	}
+	return true
 }
 
 // maxWalkDepth is the nesting a walk follows before it drops the value: a backstop for cycles
@@ -273,6 +279,8 @@ type walk struct {
 	propertyOmissions map[string]bool
 	rule              *ruleWalk
 	recordRuleURI     bool
+	rulePayloads      *rulePayloadSnapshot
+	restrictOnly      bool
 	boxField          *boxedField
 	fieldBoxes        map[string]*boxedField
 	boxedStructs      map[unsafe.Pointer]boxedStruct
@@ -508,7 +516,12 @@ func (w *walk) strip(v any) (out any, keep bool) {
 	switch x := v.(type) {
 	case string:
 		if m := dataURIPrefix.FindStringSubmatch(x); !w.resolve && m != nil {
-			return "data:" + m[1], true
+			mime := "data:" + m[1]
+			if w.rulePayloads != nil {
+				mime = strings.Clone(mime)
+				w.rulePayloads.recordURI(x[len(m[0]):], mime)
+			}
+			return mime, true
 		}
 		return x, true
 	case nil, bool, int, int64, float64, json.Number:
@@ -770,6 +783,9 @@ func captureProperties(p map[string]any, rule *ruleWalk, seeds []captureSeed) (m
 					c.nodes = max(c.nodes, position.nodes)
 				}
 			}
+			if keep && rule != nil {
+				v, keep = rule.keepPayloadRestrictions(v)
+			}
 			if keep {
 				out[k] = v
 			}
@@ -923,6 +939,9 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 	// that reuses one keeps its own budget.
 	shared := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true, layouts: w.layouts, layoutsOn: true, recordRuleURI: ruleURI,
 		copies: map[copyKey]copied{}, boxedStructs: w.boxedStructs}
+	if ruleURI {
+		shared.rulePayloads = &rulePayloadSnapshot{}
+	}
 	hasBoxes := w.boxField != nil && len(w.boxField.outputs) != 0
 	for _, field := range w.fieldBoxes {
 		hasBoxes = hasBoxes || len(field.outputs) != 0
@@ -940,18 +959,22 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 		whole, _ = shared.strip(resolved)
 	}
 	if w.fieldBoxes != nil {
-		if hasBoxes || len(w.boxedStructs) != 0 {
+		if hasBoxes || len(w.boxedStructs) != 0 || ruleURI {
 			for name, root := range resolved.(map[string]any) {
 				shared.copyBoxedSnapshot(root, w.fieldBoxes[name])
 			}
+		}
+		for _, field := range w.fieldBoxes {
+			field.payloads = shared.rulePayloads
 		}
 		if !hasBoxes {
 			for _, field := range w.fieldBoxes {
 				field.containers = nil
 			}
 		}
-	} else if w.boxField != nil && (hasBoxes || len(w.boxedStructs) != 0) {
+	} else if w.boxField != nil {
 		shared.copyBoxedSnapshot(resolved, w.boxField)
+		w.boxField.payloads = shared.rulePayloads
 	}
 	return captureReport{value: out, whole: whole, size: size, sizes: sizes, memo: memo, boxes: w.boxField, fieldBoxes: w.fieldBoxes, layouts: shared.copiedLayouts}
 }
@@ -1509,23 +1532,31 @@ func (w *walk) seedPair(rv reflect.Value, captured any, depth int, omit bool) {
 				if name, ok := jsonKeyName(it.Key()); ok {
 					if child, present := m[name]; present {
 						w.seedPair(it.Value(), child, depth+1, omit)
+					} else if w.restrictOnly {
+						w.restrictUnpairedValue(it.Value())
 					}
 				}
 			}
 		}
 	case reflect.Struct:
-		if m, ok := captured.(map[string]any); ok {
-			if w.boxField != nil && !omit {
+		if w.boxField != nil {
+			if w.restrictOnly {
+				w.boxField.restrictStruct(rv.Type(), originalStructRedactions(rv))
+			} else if m, ok := captured.(map[string]any); ok && !omit {
 				w.boxField.restrictStruct(rv.Type(), w.objectRedactions(m, reflect.ValueOf(m).UnsafePointer()))
 			}
+		}
+		if m, ok := captured.(map[string]any); ok {
 			for _, f := range cachedJSONFields(rv.Type()) {
-				if fv, ok := jsonFieldValue(rv, f); ok {
+				if w.restrictOnly {
+					w.seedPair(fieldAt(rv, f.index), m[f.name], depth+1, omit)
+				} else if fv, ok := jsonFieldValue(rv, f); ok {
 					w.seedPair(fv, m[f.name], depth+1, omit)
 				}
 			}
 		}
 	case reflect.Slice, reflect.Array:
-		if list, ok := captured.([]any); ok {
+		if list, ok := captured.([]any); ok || w.restrictOnly {
 			paired := min(rv.Len(), len(list))
 			firstSkipped := paired
 			if lay := w.layouts[reflect.ValueOf(list).UnsafePointer()]; lay != nil && len(lay.skips) > 0 {
@@ -1534,6 +1565,38 @@ func (w *walk) seedPair(rv reflect.Value, captured any, depth int, omit bool) {
 			for index := range paired {
 				w.seedPair(rv.Index(index), list[index], depth+1, omit || index >= firstSkipped)
 			}
+			if w.restrictOnly {
+				for index := paired; index < rv.Len(); index++ {
+					w.restrictUnpairedValue(rv.Index(index))
+				}
+			}
+		}
+	}
+}
+
+func (w *walk) restrictUnpairedValue(value reflect.Value) {
+	if w.boxField == nil {
+		return
+	}
+	for range maxWalkDepth {
+		if target, custom := customTarget(value); custom {
+			if value.Kind() == reflect.Interface && !value.IsNil() {
+				value = value.Elem()
+			}
+			w.boxField.recordSerializer(serializerDispatchFor(value, target))
+			return
+		}
+		switch value.Kind() {
+		case reflect.Struct:
+			w.boxField.restrictStruct(value.Type(), originalStructRedactions(value))
+			return
+		case reflect.Pointer, reflect.Interface:
+			if value.IsNil() {
+				return
+			}
+			value = value.Elem()
+		default:
+			return
 		}
 	}
 }
@@ -2275,6 +2338,9 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 		}
 		if source, ok := w.boxedStructs[rv.UnsafePointer()]; ok {
 			source.field.restrictStruct(source.typ, ruleRedactions{drop: w.isBytes(m), payload: markerPayload(m)})
+		}
+		if w.rulePayloads != nil {
+			w.rulePayloads.recordObject(m, rv, w.legacy)
 		}
 		if !w.resolve && !w.legacy && isBytes(m) {
 			w.omitted = true
