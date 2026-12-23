@@ -267,3 +267,17 @@ func TestRound1DeletionsFreeArgumentBudget(t *testing.T) {
 		}
 	})
 }
+
+func TestRound1DroppedBufferInListIsOmitted(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		part := map[string]any{"type": "Buffer", "data": []any{173, 222}}
+		items := []any{part, "keep"}
+		props := round1Direct(t, capture, map[string]any{"items": items}, func(map[string]any, any) map[string]any {
+			delete(part, "type")
+			return map[string]any{"picked": items}
+		})
+		if got := mustJSON(props["picked"]); got != `["keep"]` {
+			t.Errorf("picked = %s, want [\"keep\"]", got)
+		}
+	})
+}

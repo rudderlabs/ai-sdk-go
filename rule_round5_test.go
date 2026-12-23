@@ -2,11 +2,147 @@ package rudderstackai
 
 import (
 	"context"
+	"encoding"
 	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
 )
+
+func TestDirectRuleSharedReportRedactions(t *testing.T) {
+	for name, payload := range map[string]map[string]any{
+		"image":  {"type": "image-data", "data": "PRIVATE", "content": "PRIVATE"},
+		"uri":    {"type": "uri", "uri": "data:image/png;base64,PRIVATE"},
+		"buffer": {"type": "Buffer", "data": []any{65}},
+	} {
+		for _, redactAt := range []string{"args", "result"} {
+			t.Run(name+"/"+redactAt, func(t *testing.T) {
+				eachRuleCapture(t, func(t *testing.T, capture bool) {
+					shared := map[string]any{"keep": true}
+					if redactAt == "args" {
+						for key, value := range payload {
+							shared[key] = value
+						}
+					}
+					rec := setupAI(t, WithEmitSpans(true), WithCaptureContent(capture), WithEventRules(EventRules{Tools: map[string]ToolEventRule{
+						"lookup": {Event: "looked_up", Properties: func(map[string]any, any) map[string]any {
+							delete(shared, "type")
+							return map[string]any{"picked": shared}
+						}},
+					}}))
+					_, interaction := StartInteraction(t.Context(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+					interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: shared})
+					if redactAt == "args" {
+						delete(shared, "type")
+					} else {
+						for key, value := range payload {
+							shared[key] = value
+						}
+					}
+					interaction.RecordToolResult("t", ToolResult{Result: shared, Error: Ptr(false)})
+					interaction.End(EndOptions{})
+					picked := rec.props(t, "looked_up")["picked"]
+					object, _ := picked.(map[string]any)
+					if name != "buffer" && object["keep"] != true {
+						t.Errorf("picked lost its non-sensitive field: %s", mustJSON(picked))
+					}
+					for key := range payload {
+						if _, present := object[key]; present {
+							t.Errorf("picked retained %q: %s", key, mustJSON(picked))
+						}
+					}
+				})
+			})
+		}
+	}
+}
+
+type ruleDispatchBox struct{ jsonCalls, textCalls *int }
+
+func (box ruleDispatchBox) MarshalJSON() ([]byte, error) {
+	*box.jsonCalls++
+	return []byte(`"json-output"`), nil
+}
+
+func (box ruleDispatchBox) MarshalText() ([]byte, error) {
+	*box.textCalls++
+	return []byte("redacted-text"), nil
+}
+
+func TestDirectRuleBoxDispatchAndInlineResult(t *testing.T) {
+	for _, tc := range []struct {
+		name, errorType, status string
+	}{
+		{name: "split", status: "success"},
+		{name: "inline", status: "success"},
+		{name: "late-inline", status: "success"},
+		{name: "inline-error", errorType: "api_error", status: "error"},
+		{name: "inline-cancelled", errorType: "cancelled", status: "error"},
+		{name: "inline-timeout", errorType: "timeout", status: "error"},
+		{name: "empty", status: "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eachRuleCapture(t, func(t *testing.T, capture bool) {
+				jsonCalls, textCalls := 0, 0
+				var boxed any = ruleDispatchBox{&jsonCalls, &textCalls}
+				args := map[string]any{"box": boxed}
+				resultLabel, resultCalls := "1", 0
+				result := map[string]any{"box": round5Box{&resultLabel, &resultCalls}}
+				if tc.name == "empty" {
+					result = nil
+				}
+				text := struct{ Box encoding.TextMarshaler }{boxed.(encoding.TextMarshaler)}
+				wantJSONCalls := 1
+				if tc.name == "inline" {
+					args["text"] = text
+					if !staticText() {
+						wantJSONCalls++
+					}
+				}
+				rec := setupAI(t, WithCaptureContent(capture), WithEventRules(EventRules{Tools: map[string]ToolEventRule{
+					"lookup": {Event: "looked_up", Properties: func(map[string]any, any) map[string]any {
+						return map[string]any{"args_box": boxed, "text": text, "picked": result}
+					}},
+				}}))
+				_, interaction := StartInteraction(t.Context(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+				switch tc.name {
+				case "split":
+					interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: args})
+					interaction.RecordToolResult("t", ToolResult{Result: result, Error: Ptr(false)})
+				case "late-inline":
+					interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: args})
+					interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Result: result, Error: Ptr(false)})
+				case "empty":
+					interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: args})
+				default:
+					interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: args, Result: result, Error: Ptr(tc.errorType != ""), ErrorType: tc.errorType})
+				}
+				interaction.End(EndOptions{})
+				props := rec.props(t, "looked_up")
+				wantResult, wantCalls := `{"box":"1"}`, 1
+				if tc.name == "empty" {
+					wantResult, wantCalls = "null", 0
+				}
+				if got := mustJSON(props["picked"]); got != wantResult || resultCalls != wantCalls {
+					t.Errorf("picked = %s; result calls = %d, want %s and %d", got, resultCalls, wantResult, wantCalls)
+				}
+				if props["tool_status"] != tc.status {
+					t.Errorf("tool_status = %v; want %s", props["tool_status"], tc.status)
+				}
+				if props["args_box"] != "json-output" || jsonCalls != wantJSONCalls {
+					t.Errorf("args_box = %v, JSON calls = %d; want json-output and %d", props["args_box"], jsonCalls, wantJSONCalls)
+				}
+				want, calls := `{"Box":"json-output"}`, 0
+				if staticText() {
+					want, calls = `{"Box":"redacted-text"}`, 1
+				}
+				if got := mustJSON(props["text"]); got != want || textCalls != calls {
+					t.Errorf("text = %s, text calls = %d; want %s and %d", got, textCalls, want, calls)
+				}
+			})
+		})
+	}
+}
 
 func TestRound5ObservedRawMessage(t *testing.T) {
 	eachRuleCapture(t, func(t *testing.T, capture bool) {

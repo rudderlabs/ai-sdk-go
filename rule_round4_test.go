@@ -155,3 +155,58 @@ func TestRound4CaptureReportMemoHasIdentity(t *testing.T) {
 		}
 	})
 }
+
+func TestObservedRuleJSONEquivalentEdits(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		setupAI(t, WithEmitSpans(true))
+		items := []any{0, 0}
+		handler := map[string]any{"label": "x", "n": 0, "different": 0, "items": items}
+		delivered := map[string]any{"label": "x", "n": 1, "different": int64(9007199254740992), "items": []any{json.Number("1.0"), json.Number("2.5")}}
+		props := reviewObservedRule(t, capture, handler, delivered, nil, ToolEventRule{
+			Properties: func(map[string]any, any) map[string]any {
+				handler["n"], handler["different"] = 1, int64(9007199254740993)
+				items[0], items[1] = uint8(1), float32(2.5)
+				return map[string]any{"picked": handler}
+			},
+		})
+		if got := mustJSON(props["picked"]); got != `{"items":[1,2.5],"label":"x","n":1}` {
+			t.Errorf("picked = %s; want JSON-equivalent edits only", got)
+		}
+		opaque := json.RawMessage(`{"n":7}`)
+		props = reviewObservedRule(t, capture, opaque, json.RawMessage(`{"n":7.0}`), nil, ToolEventRule{
+			Properties: func(map[string]any, any) map[string]any { return map[string]any{"picked": opaque} },
+		})
+		if got := mustJSON(props["picked"]); got != `{"n":7.0}` {
+			t.Errorf("opaque = %s; want the delivered opaque value", got)
+		}
+	})
+}
+
+type rejectedRuleProperty struct{ calls *int }
+
+func (value rejectedRuleProperty) MarshalJSON() ([]byte, error) {
+	*value.calls++
+	return []byte(`["unknown"]`), nil
+}
+
+func TestObservedRuleRejectedBagSkipsEncoding(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		setupAI(t, WithEmitSpans(true))
+		calls, propertiesCalls := 0, 0
+		props := reviewObservedRule(t, capture, make([]any, maxWalkNodes+1), nil, nil, ToolEventRule{
+			Properties: func(map[string]any, any) map[string]any {
+				propertiesCalls++
+				value := rejectedRuleProperty{&calls}
+				return map[string]any{"custom": value, "Argument-Keys": value, "invalid_arguments": value}
+			},
+		})
+		if calls != 0 || propertiesCalls != 1 {
+			t.Errorf("serializer calls = %d, rule calls = %d; want 0 and 1", calls, propertiesCalls)
+		}
+		for _, key := range []string{"custom", "argument_keys", "invalid_arguments"} {
+			if _, present := props[key]; present {
+				t.Errorf("rejected property %q was emitted", key)
+			}
+		}
+	})
+}

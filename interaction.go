@@ -2178,10 +2178,12 @@ func (i *Interaction) recordToolCalls(fromSpan, outputFailure bool, calls ...Too
 			return
 		}
 		captured := make([]captureReport, len(calls))
+		rules := cfg().toolRules
 		for n, call := range calls {
-			rule, declared := cfg().toolRules[names[n]]
+			rule, declared := rules[names[n]]
 			if captureOn || declared {
-				captured[n] = captureResolvedWith(map[string]any{"args": call.Args, "result": call.Result}, true, rule.Properties != nil, nil, nil)
+				recordRule := rule.Properties != nil || names[n] == "" && len(rules) != 0
+				captured[n] = captureResolvedWith(map[string]any{"args": call.Args, "result": call.Result}, true, recordRule, nil, nil)
 			}
 		}
 		var fire []*recordedTool
@@ -2269,12 +2271,10 @@ func (i *Interaction) recordToolCalls(fromSpan, outputFailure bool, calls ...Too
 			if tool.args == nil {
 				tool.args = call.Args
 				tool.argsBeforeName = tool.name == ""
-				m, _ := captured[n].value.(map[string]any)
-				tool.argsContent = captureReport{value: m["args"], size: captured[n].sizes["args"], memo: captured[n].memo, boxes: captured[n].boxes, layouts: captured[n].layouts}
+				tool.argsContent = captured[n].field("args")
 			}
 			if call.Result != nil && !tool.hasResult {
-				m, _ := captured[n].value.(map[string]any)
-				tool.resultContent = captureReport{value: m["result"], size: captured[n].sizes["result"], memo: captured[n].memo, layouts: captured[n].layouts}
+				tool.resultContent = captured[n].field("result")
 			}
 			mergeToolResult(tool, ToolResult{Error: call.Error, ErrorType: call.ErrorType, Duration: call.Duration, Result: call.Result}, call.Result != nil, outputFailure)
 			if tool.fired || tool.ruleOutcome != nil {
@@ -2335,15 +2335,18 @@ func (i *Interaction) recordToolResult(id string, result ToolResult, hasResult, 
 			f.fold(result.Error, result.ErrorType, result.Duration)
 			i.foldedByID[id] = f
 		}
-		needed, ruleURI := false, false
+		needed, recordRule := false, false
 		if tool != nil && !i.ended && !tool.capped {
-			rule, declared := cfg().toolRules[first(tool.rawName, tool.name)]
-			needed, ruleURI = i.capture.Any || declared, rule.Properties != nil
+			name := first(tool.rawName, tool.name)
+			rules := cfg().toolRules
+			rule, declared := rules[name]
+			needed = i.capture.Any || declared
+			recordRule = rule.Properties != nil || name == "" && len(rules) != 0
 		}
 		i.mu.Unlock()
 		var content captureReport
 		if needed && hasResult {
-			content = captureResolvedWith(result.Result, false, ruleURI, nil, nil)
+			content = captureResolvedWith(result.Result, false, recordRule, nil, nil)
 		}
 		i.mu.Lock()
 		if tool != nil && tool.capped {

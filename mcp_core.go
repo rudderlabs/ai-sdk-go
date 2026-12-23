@@ -1331,7 +1331,7 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, original a
 	var handler *handlerRecord
 	if rule.Properties != nil && len(captured) != 0 && captured[0].memo != nil {
 		if envelope := mcpResultEnvelope(original); envelope.IsValid() {
-			delivered, _ := captured[0].value.(map[string]any)
+			delivered, _ := captured[0].whole.(map[string]any)
 			handler = recordRuleHandler(envelope.FieldByName("StructuredContent").Interface(), delivered["structuredContent"])
 			handler.byteTransport = true
 			handler.add(result["structuredContent"], nil, "", -1, 0)
@@ -1347,7 +1347,7 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, original a
 	p := map[string]any{}
 	if rule.Properties != nil {
 		var out map[string]any
-		if callback("ToolEventRule.Properties", func() error { out = rule.Properties(args, value); return nil }) {
+		if callback("ToolEventRule.Properties", func() error { out = rule.Properties(args, value); return nil }) && (handler == nil || !handler.exceeded) {
 			// Sorted so aliases of one property resolve the same way every time.
 			keys := slices.Sorted(maps.Keys(out))
 			for _, k := range keys {
@@ -1407,9 +1407,6 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, original a
 	var omitted map[string]bool
 	if handler != nil {
 		p, omitted = captureRuleProperties(p, handler, seeds...)
-		if handler.exceeded {
-			clear(sdk)
-		}
 	} else {
 		p, omitted = capturePropertiesWithOmissions(p, seeds...)
 	}
