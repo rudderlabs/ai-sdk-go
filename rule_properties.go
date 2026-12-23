@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"unsafe"
+	"weak"
 )
 
 var (
@@ -50,6 +51,7 @@ type ruleWalk struct {
 	cutSeed               bool
 	shadow                bool
 	keepArgs              bool
+	argStruct             bool
 	depthCuts             int
 	seedDepth             bool
 }
@@ -79,8 +81,9 @@ func captureRuleProperties(properties map[string]any, handler *handlerRecord, se
 }
 
 type boxedID struct {
-	typ  uintptr
-	data uintptr
+	typ   uintptr
+	data  uintptr
+	owner weak.Pointer[byte]
 }
 
 type boxedSerializer struct {
@@ -123,7 +126,11 @@ func serializerBox(value reflect.Value) boxedID {
 		return boxedID{}
 	}
 	boxed := value.Interface()
-	return *(*boxedID)(unsafe.Pointer(&boxed))
+	words := *(*struct {
+		typ  uintptr
+		data unsafe.Pointer
+	})(unsafe.Pointer(&boxed))
+	return boxedID{words.typ, uintptr(words.data), weak.Make((*byte)(words.data))}
 }
 
 type boxedSeed struct {
@@ -320,6 +327,35 @@ func (info *ruleValue) rememberRedactions(w *walk, snapshot any) {
 	info.drop = info.drop || redactions.drop
 	info.buffer = info.buffer || redactions.buffer
 	info.payload |= redactions.payload
+}
+
+func (w *walk) ruleMapEntry(source reflect.Value, snapshot any, seeded bool) (any, bool) {
+	if !seeded {
+		return w.typed(source, false)
+	}
+	value := source
+	if value.Kind() == reflect.Interface {
+		value = value.Elem()
+	}
+	if value.Kind() != reflect.Struct || value.CanAddr() {
+		return w.typed(source, false)
+	}
+	if _, custom := customTarget(value); custom {
+		return w.typed(source, false)
+	}
+	previous := w.rule.argStruct
+	w.rule.argStruct = true
+	defer func() { w.rule.argStruct = previous }()
+	captured, keep := w.typed(source, false)
+	if object, ok := captured.(map[string]any); keep && ok {
+		redactions := w.snapshotRedactions(snapshot)
+		if redactions.drop {
+			w.omitted = true
+			return nil, false
+		}
+		redactions.payload.strip(w, object)
+	}
+	return captured, keep
 }
 
 func (w *walk) snapshotRedactions(snapshot any) ruleRedactions {

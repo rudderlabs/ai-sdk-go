@@ -1,0 +1,200 @@
+package rudderstackai
+
+import (
+	"errors"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+	"weak"
+)
+
+func directRuleRegression(t *testing.T, capture, spans bool, args map[string]any, rule ToolEventRule) (any, *recorder) {
+	t.Helper()
+	rule.Event = "looked_up"
+	rec := setupAI(t, WithCaptureContent(capture), WithEmitSpans(spans), WithEventRules(EventRules{Tools: map[string]ToolEventRule{"lookup": rule}}))
+	_, interaction := StartInteraction(t.Context(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+	interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: args})
+	initial := interaction.toolsByID["t"].argsContent.value
+	interaction.RecordToolResult("t", ToolResult{Result: "done", Error: Ptr(false)})
+	interaction.End(EndOptions{})
+	return initial, rec
+}
+
+func TestDirectRuleByValueStructKeepsMediaStrip(t *testing.T) {
+	type Meta struct {
+		MimeType string `json:"mime_type,omitempty"`
+	}
+	type photo struct {
+		*Meta
+		Data string `json:"data"`
+	}
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			meta := &Meta{MimeType: "image/png"}
+			initial, rec := directRuleRegression(t, capture, spans, map[string]any{
+				"photo": photo{Meta: meta, Data: "PRIVATE_CANARY"}, "sibling": "PRIVATE",
+			}, ToolEventRule{Properties: func(args map[string]any, _ any) map[string]any {
+				meta.MimeType = ""
+				args["sibling"] = "PUBLIC"
+				return map[string]any{"picked": args}
+			}})
+			if got := mustJSON(initial); got != `{"photo":{"mime_type":"image/png"},"sibling":"PRIVATE"}` {
+				t.Errorf("initial args = %s; want media marker without data", got)
+			}
+			if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != `{"photo":{},"sibling":"PUBLIC"}` {
+				t.Errorf("picked = %s; want media payload stripped and edits applied", got)
+			}
+			if strings.Contains(mustJSON(rec.all()), "PRIVATE_CANARY") {
+				t.Error("an emitted event contains PRIVATE_CANARY")
+			}
+		})
+	})
+}
+
+func TestDirectRuleByValueNonMediaStructKeepsOverwrite(t *testing.T) {
+	type row struct {
+		Data    string           `json:"data"`
+		Encoded round2Serialized `json:"encoded"`
+	}
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			calls := 0
+			initial, rec := directRuleRegression(t, capture, spans, map[string]any{
+				"row":  row{Data: "PRIVATE", Encoded: round2Serialized{&calls, "PUBLIC"}},
+				"edit": struct{ Data string }{"PRIVATE"},
+			}, ToolEventRule{Properties: func(args map[string]any, _ any) map[string]any {
+				args["edit"] = struct{ Data string }{"PUBLIC"}
+				return map[string]any{"picked": args}
+			}})
+			if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != `{"edit":{"Data":"PUBLIC"},"row":{"data":"PRIVATE","encoded":"PUBLIC"}}` || calls != 1 {
+				t.Errorf("initial = %s, picked = %s, serializer calls = %d; want overwrite and one call", mustJSON(initial), got, calls)
+			}
+		})
+	})
+}
+
+type failsOnceValue struct {
+	calls *int
+	panic bool
+}
+
+func (value failsOnceValue) MarshalJSON() ([]byte, error) {
+	*value.calls++
+	if *value.calls == 1 {
+		if value.panic {
+			panic("first call")
+		}
+		return nil, errors.New("first call")
+	}
+	return []byte(`"PRIVATE_CANARY"`), nil
+}
+
+func TestDirectRuleByValueSerializerFailureStaysFailed(t *testing.T) {
+	type Embedded struct{ Field failsOnceValue }
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			for _, failure := range []string{"error", "panic"} {
+				t.Run(failure, func(t *testing.T) {
+					calls := 0
+					initial, rec := directRuleRegression(t, capture, spans, map[string]any{
+						"row": struct{ Field failsOnceValue }{failsOnceValue{&calls, failure == "panic"}},
+					}, ToolEventRule{Properties: func(args map[string]any, _ any) map[string]any {
+						return map[string]any{"picked": args}
+					}})
+					const want = `{"row":{"Field":null}}`
+					if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != want || mustJSON(initial) != want || calls != 1 {
+						t.Errorf("initial = %s, picked = %s, serializer calls = %d; want %s and one call", mustJSON(initial), got, calls, want)
+					}
+				})
+			}
+			t.Run("unverified", func(t *testing.T) {
+				calls := 0
+				initial, rec := directRuleRegression(t, capture, spans, map[string]any{
+					"row": struct{ *Embedded }{&Embedded{Field: failsOnceValue{calls: &calls}}},
+				}, ToolEventRule{Properties: func(args map[string]any, _ any) map[string]any {
+					return map[string]any{"picked": args}
+				}})
+				if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != `{"row":{}}` || mustJSON(initial) != `{"row":{"Field":null}}` || calls != 1 {
+					t.Errorf("initial = %s, picked = %s, serializer calls = %d; want uncertain field omitted and one call", mustJSON(initial), got, calls)
+				}
+			})
+		})
+	})
+}
+
+func TestDirectRuleFreshBoxUsesItsOwnSerializer(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			oldCalls, freshCalls := 0, 0
+			args := map[string]any{"row": round2Serialized{&oldCalls, "PRIVATE_CANARY"}}
+			_, rec := directRuleRegression(t, capture, spans, args, ToolEventRule{Properties: func(args map[string]any, _ any) map[string]any {
+				delete(args, "row")
+				args["row"] = round2Serialized{&freshCalls, "PUBLIC"}
+				return map[string]any{"picked": args}
+			}})
+			if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != `{"row":"PUBLIC"}` || oldCalls != 1 || freshCalls != 1 {
+				t.Errorf("picked = %s, old/fresh serializer calls = %d/%d", got, oldCalls, freshCalls)
+			}
+		})
+	})
+}
+
+func TestBoxedSerializerLookupRejectsReusedAddress(t *testing.T) {
+	calls := 0
+	original := reflect.ValueOf(round2Serialized{&calls, "PRIVATE_CANARY"})
+	fresh := reflect.ValueOf(round2Serialized{&calls, "PUBLIC"})
+	staleKey := boxedSerializer{box: serializerBox(original)}
+	freshKey := boxedSerializer{box: serializerBox(fresh)}
+	staleKey.box.data = freshKey.box.data
+	rule := &ruleWalk{argBoxes: &boxedField{outputs: map[boxedSerializer]boxedOutput{
+		staleKey: {value: "PRIVATE_CANARY", kept: true},
+	}}}
+	if got, reused := rule.boxedOutput(freshKey); reused {
+		t.Errorf("fresh box received the stale output %v", got)
+	}
+	runtime.KeepAlive(original)
+	runtime.KeepAlive(fresh)
+}
+
+type boxedChild struct {
+	child *[4096]byte
+	text  string
+}
+
+func (value boxedChild) MarshalJSON() ([]byte, error) {
+	return []byte(value.text), nil
+}
+
+func TestDirectRuleRejectingWhenDoesNotPinBoxedSerializer(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			var child weak.Pointer[[4096]byte]
+			args := make(map[string]any)
+			func() {
+				value := boxedChild{new([4096]byte), `"PRIVATE"`}
+				child = weak.Make(value.child)
+				args["row"] = value
+			}()
+			ran := false
+			_, rec := directRuleRegression(t, capture, spans, args, ToolEventRule{
+				When: func(args map[string]any, _ any) bool {
+					ran = true
+					delete(args, "row")
+					runtime.GC()
+					if child.Value() != nil {
+						t.Error("rejecting When retained a removed serializer child")
+					}
+					return false
+				},
+				Properties: func(map[string]any, any) map[string]any {
+					t.Error("Properties ran after When rejected")
+					return nil
+				},
+			})
+			if !ran || len(rec.named("looked_up")) != 0 {
+				t.Error("want When to run and suppress the event")
+			}
+		})
+	})
+}

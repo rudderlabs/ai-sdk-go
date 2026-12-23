@@ -92,8 +92,8 @@ func TestRound3DirectReturnedStructWithoutIdentity(t *testing.T) {
 		props := round1Direct(t, capture, map[string]any{"row": row}, func(args map[string]any, _ any) map[string]any {
 			return map[string]any{"picked": args["row"]}
 		})
-		if got := mustJSON(props["picked"]); got != `{"Value":"safe"}` || calls != 2 {
-			t.Errorf("picked = %s, serializer calls = %d; want safe value and 2 calls", got, calls)
+		if got := mustJSON(props["picked"]); got != `{"Value":"safe"}` || calls != 1 {
+			t.Errorf("picked = %s, serializer calls = %d; want safe value and one call", got, calls)
 		}
 	})
 }

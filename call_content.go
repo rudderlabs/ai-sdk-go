@@ -1666,7 +1666,6 @@ func (w *walk) custom(rv reflect.Value, boxed bool) (out any, handled, keep bool
 	if !stable && (boxed || target.Kind() == reflect.Interface) && (w.recordBoxes || w.rule != nil) {
 		serializer = boxedSerializer{serializerBox(target), textOverridesJSON(target)}
 		if w.rule != nil && serializer.box.typ != 0 {
-			// A stale address can only reuse output already captured for this call.
 			if output, seen := w.rule.boxedOutput(serializer); seen {
 				w.omitted = !output.kept
 				return output.value, true, output.kept
@@ -1684,6 +1683,10 @@ func (w *walk) custom(rv reflect.Value, boxed bool) (out any, handled, keep bool
 			return w.finishCustom(key, stable, d.decoded, d.raw), true, true
 		}
 		w.memo[key] = nil
+	}
+	if !stable && boxed && target.Kind() != reflect.Interface && w.rule != nil && w.rule.argStruct && serializer.box.typ == 0 {
+		w.omitted = true
+		return nil, true, false
 	}
 	id := callbackCaller()
 	runningKey := key
@@ -2171,6 +2174,10 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 		visited := 0 // entries reached, a prefix of entries
 		omitted, lead := false, dropped
 		var refused []string
+		var argumentSlots map[string]any
+		if w.resolve && w.rule != nil && w.rule.handler == nil {
+			argumentSlots, _ = w.rule.args[key].(map[string]any)
+		}
 		var written map[string]reflect.Value
 		properties := w.propertyOmissions != nil && w.depth == 1
 		// Entries whose keys are left out still count; with no place in the order they count first.
@@ -2200,7 +2207,8 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 				w.boxField = &boxedField{containers: make(map[visit]bool)}
 				w.fieldBoxes[entry.name] = w.boxField
 			}
-			if e, ok := w.typed(entry.value, false); ok && !w.isBytes(e) {
+			snapshot, seeded := argumentSlots[entry.name]
+			if e, keep := w.ruleMapEntry(entry.value, snapshot, seeded); keep && !w.isBytes(e) {
 				m[entry.name] = e
 			} else {
 				omitted = true
@@ -2411,7 +2419,7 @@ func (w *walk) structFields(rv reflect.Value, m map[string]any) (names []string,
 			break
 		}
 		visited = append(visited, i)
-		e, ok := w.typed(fv, false)
+		e, ok := w.typed(fv, true)
 		rejected = rejected || w.rejected
 		w.rejected = false
 		if w.resolve && w.written != nil {
