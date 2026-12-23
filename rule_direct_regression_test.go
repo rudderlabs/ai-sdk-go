@@ -1,13 +1,107 @@
 package rudderstackai
 
 import (
+	"encoding/json"
 	"errors"
+	"maps"
 	"reflect"
 	"runtime"
 	"strings"
 	"testing"
 	"weak"
 )
+
+func TestDirectRuleOmitsUnwrappedBufferData(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			for _, route := range []string{"same_position", "sibling", "fresh", "shifted", "buffer_root"} {
+				t.Run(route, func(t *testing.T) {
+					bytes := []any{80, 82, 73, 86, 65, 84, 69}
+					photo := map[string]any{"type": "Buffer", "data": bytes}
+					args := map[string]any{"photo": photo, "label": "PUBLIC"}
+					switch route {
+					case "same_position":
+						delete(args, "label")
+					case "buffer_root":
+						photo["label"] = "PUBLIC"
+					}
+					rec := setupAI(t, WithCaptureContent(capture), WithEmitSpans(spans), WithEventRules(EventRules{Tools: map[string]ToolEventRule{
+						"lookup": {Event: "looked_up", Properties: func(args map[string]any, _ any) map[string]any {
+							if route == "buffer_root" {
+								return map[string]any{"picked": photo, "label": "PUBLIC"}
+							}
+							return map[string]any{"picked": args}
+						}},
+					}}))
+					_, interaction := StartInteraction(t.Context(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+					interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: args})
+					want := `{"label":"PUBLIC"}`
+					switch route {
+					case "same_position":
+						args["photo"] = photo["data"]
+						want = `{}`
+					case "sibling":
+						args["moved"] = photo["data"]
+						delete(args, "photo")
+					case "fresh":
+						args["photo"] = map[string]any{"moved": photo["data"], "label": "PUBLIC"}
+						want = `{"label":"PUBLIC","photo":{"label":"PUBLIC"}}`
+					case "shifted":
+						args["photo"] = bytes[1:4]
+					case "buffer_root":
+						photo["moved"] = photo["data"]
+						delete(photo, "data")
+						delete(photo, "type")
+					}
+					interaction.RecordToolResult("t", ToolResult{Result: "done", Error: Ptr(false)})
+					interaction.End(EndOptions{})
+					props := rec.props(t, "looked_up")
+					if route == "buffer_root" {
+						picked, sent := props["picked"]
+						if (spans && sent || !spans && mustJSON(picked) != `{"label":"PUBLIC"}`) || props["label"] != "PUBLIC" {
+							t.Fatalf("changed Buffer or lost public label: %s", mustJSON(props))
+						}
+					} else if got := mustJSON(props["picked"]); got != want {
+						t.Fatalf("picked = %s, want %s", got, want)
+					}
+				})
+			}
+		})
+	})
+}
+
+func TestDirectRuleOmitsNestedMediaPayloadAliases(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			bytes := []any{80, 82, 73, 86, 65, 84, 69}
+			calls := 0
+			opaque := &encodedRulePayload{calls: &calls}
+			raw := json.RawMessage(`[80,82,73,86,65,84,69]`)
+			item := map[string]any{"text": "PRIVATE_CANARY", "bytes": bytes, "opaque": opaque, "raw": raw}
+			photo := map[string]any{"mime_type": "image/png", "data": []any{item}, "label": "PUBLIC"}
+			_, rec := directRuleRegression(t, capture, spans, map[string]any{"photo": photo}, ToolEventRule{
+				Properties: func(args map[string]any, _ any) map[string]any {
+					return map[string]any{"picked": map[string]any{
+						"photo": args["photo"], "moved": item, "copy": maps.Clone(item), "text": item["text"], "bytes": bytes[:3], "opaque": opaque, "label": "PUBLIC",
+					}}
+				},
+			})
+			if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != `{"copy":{},"label":"PUBLIC","photo":{"label":"PUBLIC","mime_type":"image/png"}}` {
+				t.Fatalf("picked = %s; want only unchanged public fields and the empty copy", got)
+			}
+			if calls != 1 {
+				t.Fatalf("payload serializer called %d times, want 1", calls)
+			}
+		})
+	})
+}
+
+type encodedRulePayload struct{ calls *int }
+
+func (value *encodedRulePayload) MarshalJSON() ([]byte, error) {
+	*value.calls++
+	return []byte(`[80,82,73,86,65,84,69]`), nil
+}
 
 func TestDirectRuleKeepsPhotoRestrictionAfterPrefixRemoval(t *testing.T) {
 	const payload = "UFJJVkFURV9DQU5BUlk="

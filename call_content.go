@@ -280,6 +280,7 @@ type walk struct {
 	rule              *ruleWalk
 	recordRuleURI     bool
 	rulePayloads      *rulePayloadSnapshot
+	payloadNodes      map[visit]bool
 	restrictOnly      bool
 	boxField          *boxedField
 	fieldBoxes        map[string]*boxedField
@@ -957,6 +958,13 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 	var whole any
 	if consume != nil { // only an MCP result seeds rule properties from its whole copy
 		whole, _ = shared.strip(resolved)
+	}
+	if len(shared.payloadNodes) > 0 {
+		for key, value := range w.memo {
+			if resolvedKey, stable := ruleIdentity(reflect.ValueOf(resolvedPayload(value))); stable && shared.payloadNodes[resolvedKey] {
+				shared.rulePayloads.recordContainer(key)
+			}
+		}
 	}
 	if w.fieldBoxes != nil {
 		if hasBoxes || len(w.boxedStructs) != 0 || ruleURI {
@@ -2340,7 +2348,7 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 			source.field.restrictStruct(source.typ, ruleRedactions{drop: w.isBytes(m), payload: markerPayload(m)})
 		}
 		if w.rulePayloads != nil {
-			w.rulePayloads.recordObject(m, rv, w.legacy)
+			w.recordPayloadObject(m, rv)
 		}
 		if !w.resolve && !w.legacy && isBytes(m) {
 			w.omitted = true

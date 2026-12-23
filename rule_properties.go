@@ -26,11 +26,12 @@ type rulePrior struct {
 }
 
 type ruleValue struct {
-	prior        rulePrior
-	node         *handlerNode
-	live         any
-	cut          bool
-	parentSeeded bool
+	prior          rulePrior
+	node           *handlerNode
+	live           any
+	cut            bool
+	parentSeeded   bool
+	restrictedData bool
 	ruleRedactions
 }
 
@@ -111,8 +112,9 @@ type boxedField struct {
 }
 
 type rulePayloadSnapshot struct {
-	strings map[[sha256.Size]byte]bool
-	uris    map[*byte][sha256.Size]byte
+	strings    map[[sha256.Size]byte]bool
+	uris       map[*byte][sha256.Size]byte
+	containers map[uintptr]weak.Pointer[byte]
 }
 
 func (snapshot *rulePayloadSnapshot) record(text string) {
@@ -140,22 +142,86 @@ func (snapshot *rulePayloadSnapshot) recordURI(text, mime string) {
 	snapshot.uris[unsafe.StringData(mime)] = key
 }
 
-func (snapshot *rulePayloadSnapshot) recordObject(object map[string]any, original reflect.Value, legacy bool) {
+func (w *walk) recordPayloadObject(object map[string]any, original reflect.Value) {
 	record := func(key string) {
-		if _, present := object[key]; present {
-			text, _ := typeText(original.MapIndex(reflect.ValueOf(key)))
-			snapshot.record(text)
+		if value := original.MapIndex(reflect.ValueOf(key)); value.IsValid() {
+			w.recordPayload(value.Interface(), 0)
 		}
 	}
 	payload := markerPayload(object)
-	if mediaMap(object) || !legacy && payload&ruleURI != 0 {
+	if isBytes(object) {
+		record("data")
+	}
+	if mediaMap(object) || !w.legacy && payload&ruleURI != 0 {
 		for key := range payloadKeys {
 			record(key)
 		}
 	}
-	if !legacy && payload&ruleBlob != 0 {
+	if !w.legacy && payload&ruleBlob != 0 {
 		record("content")
 	}
+}
+
+func (w *walk) recordPayload(value any, depth int) {
+	if depth >= maxWalkDepth {
+		return
+	}
+	if raw, ok := value.(rawJSON); ok {
+		if key, stable := ruleIdentity(raw.original); stable {
+			w.rulePayloads.recordContainer(key)
+		}
+	}
+	value = resolvedPayload(value)
+	if key, stable := ruleIdentity(reflect.ValueOf(value)); stable {
+		if w.payloadNodes[key] {
+			return
+		}
+		if w.payloadNodes == nil {
+			w.payloadNodes = make(map[visit]bool)
+		}
+		w.payloadNodes[key] = true
+	}
+	switch child := value.(type) {
+	case string:
+		w.rulePayloads.record(child)
+	case map[string]any:
+		for _, entry := range child {
+			w.recordPayload(entry, depth+1)
+		}
+	case []any:
+		for _, entry := range child {
+			w.recordPayload(entry, depth+1)
+		}
+	}
+}
+
+func resolvedPayload(value any) any {
+	switch encoded := value.(type) {
+	case serialized:
+		return encoded.value
+	case rawJSON:
+		return encoded.value
+	default:
+		return value
+	}
+}
+
+func (snapshot *rulePayloadSnapshot) recordContainer(key visit) {
+	if snapshot.containers == nil {
+		snapshot.containers = make(map[uintptr]weak.Pointer[byte])
+	}
+	owner := weak.Make((*byte)(key.ptr))
+	if key.typ.Kind() == reflect.Slice && key.n > 0 {
+		stride := key.typ.Elem().Size()
+		if stride > 0 {
+			for index := range key.n {
+				ptr := unsafe.Add(key.ptr, uintptr(index)*stride)
+				snapshot.containers[uintptr(ptr)] = owner
+			}
+			return
+		}
+	}
+	snapshot.containers[uintptr(key.ptr)] = owner
 }
 
 func (rule *ruleWalk) payloadSnapshots() (snapshots [2]*rulePayloadSnapshot) {
@@ -180,6 +246,15 @@ func (rule *ruleWalk) keepPayloadRestrictions(value any) (any, bool) {
 		}
 	}
 	return value, true
+}
+
+func (rule *ruleWalk) restrictedContainer(key visit) bool {
+	for _, snapshot := range rule.payloadSnapshots() {
+		if snapshot != nil && snapshot.containers[uintptr(key.ptr)].Value() != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (rule *ruleWalk) restoreRestrictedURI(live any, mime string) (any, bool) {
@@ -560,6 +635,10 @@ func (w *walk) ruleTyped(value reflect.Value, boxed bool) (any, bool) {
 		return w.copyRuleValue(value, info)
 	}
 	key, stable := ruleIdentity(value)
+	if stable && rule.restrictedContainer(key) {
+		w.omitted, w.rejected, w.written = true, false, nil
+		return nil, false
+	}
 	var node *handlerNode
 	if stable && rule.handler != nil {
 		node = rule.handler.nodes[ruleID(key)]
@@ -625,6 +704,11 @@ func (w *walk) ruleTyped(value reflect.Value, boxed bool) (any, bool) {
 			info.rememberRedactions(w, old)
 			if atStart, present := rule.args[key]; present && fromResult {
 				info.rememberRedactions(w, atStart)
+			}
+			if info.drop && old == nil && !info.parentSeeded && value.Kind() == reflect.Map {
+				if data, stable := ruleIdentity(reflect.ValueOf(value.Interface().(map[string]any)["data"])); stable {
+					info.restrictedData = rule.restrictedContainer(data)
+				}
 			}
 		}
 		rule.prior = info.prior
@@ -791,20 +875,27 @@ func (w *walk) copyRuleValue(value reflect.Value, info ruleValue) (any, bool) {
 	}
 	if info.prior.seeded && w.rule.handler == nil {
 		if info.drop && !info.parentSeeded && info.prior.value == nil {
+			if info.restrictedData {
+				return nil, true
+			}
 			if current, ok := value.Interface().(map[string]any); ok && isBufferData(current["data"]) {
 				return nil, true
 			}
 		}
 		if object, ok := out.(map[string]any); ok {
+			previous, _ := info.prior.value.(map[string]any)
 			if info.drop {
-				if w.legacy && w.depth == 0 && info.buffer {
-					info.payload |= ruleMedia
-				} else {
+				if !w.legacy || w.depth != 0 || !info.buffer {
 					w.omitted = true
 					return nil, false
 				}
+				maps.DeleteFunc(object, func(key string, current any) bool {
+					prior, present := previous[key]
+					return !present || !ruleJSONEqual(prior, current)
+				})
+				info.payload |= ruleMedia
 			}
-			if previous, ok := info.prior.value.(map[string]any); ok && info.payload&ruleBlob != 0 {
+			if previous != nil && info.payload&ruleBlob != 0 {
 				oldType, _ := previous["type"].(string)
 				if oldType != "" && object["type"] != oldType {
 					delete(object, "type")
