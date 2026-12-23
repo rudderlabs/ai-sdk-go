@@ -1085,8 +1085,18 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 	default:
 		size := 0
 		if rule, declared := rc.declaredRule(); declared && !failed {
+			var projected boxedSerializer
+			if original == nil && rule.Properties != nil {
+				projected = mcpStructuredSerializer(o.Result)
+			}
 			// Seed the rule walk from captured delivery, not from the handler's raw result.
 			resultContent = captureResolvedWith(o.Result, false, rule.Properties != nil, func(resolved any) { result = resolvedObject(resolved) }, nil)
+			if projected.box.typ != 0 && projected == mcpStructuredSerializer(o.Result) {
+				object, _ := resultContent.whole.(map[string]any)
+				if snapshot, present := object["structuredContent"]; present {
+					resultContent.boxes.outputs = map[boxedSerializer]boxedOutput{projected: {value: snapshot, kept: true}}
+				}
+			}
 			size = resultContent.size
 			source = o.Result
 			if original != nil {
@@ -2101,6 +2111,26 @@ func seedMCPResult(w *walk, original, captured any) {
 			}
 		}
 	}
+}
+
+func mcpStructuredSerializer(original any) boxedSerializer {
+	envelope := mcpResultEnvelope(original)
+	if !envelope.IsValid() {
+		return boxedSerializer{}
+	}
+	value := envelope.FieldByName("StructuredContent").Elem()
+	if !value.IsValid() {
+		return boxedSerializer{}
+	}
+	target, custom := customTarget(value)
+	if !custom {
+		return boxedSerializer{}
+	}
+	if _, stable := serializerMemoIdentity(value, target); stable {
+		return boxedSerializer{}
+	}
+	box, _ := boxedReceiver(value, target)
+	return box
 }
 
 func mcpResultEnvelope(original any) reflect.Value {

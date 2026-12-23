@@ -35,6 +35,59 @@ func (v *pairingCounted) MarshalJSON() ([]byte, error) {
 	return json.Marshal(map[string]string{"label": fmt.Sprintf("%s-%d", v.label, v.calls)})
 }
 
+type pairingRows struct {
+	rows  any
+	calls *int
+}
+
+func (value pairingRows) MarshalJSON() ([]byte, error) {
+	*value.calls++
+	return json.Marshal(map[string]any{"rows": value.rows})
+}
+
+func TestMCPRuleBoxedStructuredSerializerUsesReportOutput(t *testing.T) {
+	type namedRows []map[string]any
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			for _, transport := range []string{"memory", "io", "stdio"} {
+				t.Run(transport, func(t *testing.T) {
+					setupAI(t, WithEmitSpans(spans))
+					calls, atWhen := 0, 0
+					var value any = pairingRows{namedRows{{"public": "PUBLIC", "type": "image", "data": "PRIVATE_CANARY"}}, &calls}
+					server := mcp.NewServer(&mcp.Implementation{Name: "rows", Version: "1"}, nil)
+					server.AddTool(&mcp.Tool{Name: "lookup", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+						return &mcp.CallToolResult{StructuredContent: value}, nil
+					})
+					rule := ToolEventRule{Event: "looked_up", When: func(map[string]any, any) bool {
+						atWhen = calls
+						return true
+					}, Properties: func(map[string]any, any) map[string]any {
+						return map[string]any{"picked": map[string]any{"item": value}}
+					}}
+					rec := wrap(t, server, Options{CaptureContent: capture, EventRules: EventRules{Tools: map[string]ToolEventRule{"lookup": rule}}})
+					connect := connectObservedRuleStdio
+					if transport != "stdio" {
+						connect = func(t *testing.T, server *mcp.Server) *mcp.ClientSession {
+							return connectMaybeObserved(t, server, transport == "io")
+						}
+					}
+					callTool(t, connect(t, server), "lookup", nil, nil)
+					props := rec.wait(t, "looked_up", 1)[0].Properties
+					want := `{}`
+					wantCalls := 1
+					if transport == "memory" {
+						want = `{"item":{"rows":[{"public":"PUBLIC","type":"image"}]}}`
+						wantCalls = 2
+					}
+					if got := mustJSON(props["picked"]); got != want || atWhen != 1 || calls != wantCalls {
+						t.Errorf("picked = %s, serializer calls before/after when = %d/%d; want %s and no repeat", got, atWhen, calls, want)
+					}
+				})
+			}
+		})
+	})
+}
+
 // Omission must not run the serializers that already ran on the write.
 func TestObservedMCPRuleTextKeyedMapRunsOnce(t *testing.T) {
 	eachSpans(t, func(t *testing.T, spans bool) {

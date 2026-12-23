@@ -1,6 +1,7 @@
 package rudderstackai
 
 import (
+	"errors"
 	"maps"
 	"slices"
 	"strings"
@@ -8,6 +9,51 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+type ruleRecoveringSerializer struct{ calls *int }
+
+func (value ruleRecoveringSerializer) MarshalJSON() ([]byte, error) {
+	*value.calls++
+	if *value.calls == 1 {
+		return nil, errors.New("call report failed")
+	}
+	return []byte(`{"ok":true}`), nil
+}
+
+func TestDirectRuleSerializerRecoversOnResultReport(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			for _, valueShape := range []string{"pointer", "boxed"} {
+				t.Run(valueShape, func(t *testing.T) {
+					calls := 0
+					encoded := ruleRecoveringSerializer{&calls}
+					var value any = &encoded
+					if valueShape == "boxed" {
+						value = encoded
+					}
+					rule := ToolEventRule{Event: "looked_up", Properties: func(args map[string]any, result any) map[string]any {
+						return map[string]any{"picked": result, "nested": map[string]any{"from_args": args["value"], "from_result": result}}
+					}}
+					rec := setupAI(t, WithEmitSpans(spans), WithCaptureContent(capture), WithEventRules(EventRules{Tools: map[string]ToolEventRule{"lookup": rule}}))
+					_, interaction := StartInteraction(t.Context(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+					interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: map[string]any{"value": value}})
+					if got := mustJSON(interaction.toolsByID["t"].argsContent.value); got != `{"value":null}` || calls != 1 {
+						t.Fatalf("call report = %s after %d serializer calls; want one failure", got, calls)
+					}
+					interaction.RecordToolResult("t", ToolResult{Result: value, Error: Ptr(false)})
+					interaction.End(EndOptions{})
+					props := rec.props(t, "looked_up")
+					if got := mustJSON(props["picked"]); got != `{"ok":true}` || calls != 2 || mustJSON(props["result_size_bytes"]) != "11" {
+						t.Errorf("picked = %s, size = %v after %d calls; want success, 11 bytes and two calls", got, props["result_size_bytes"], calls)
+					}
+					if got := mustJSON(props["nested"]); got != `{"from_args":{"ok":true},"from_result":{"ok":true}}` {
+						t.Errorf("nested = %s; want both references to use the result report", got)
+					}
+				})
+			}
+		})
+	})
+}
 
 func eachDirectResultRule(t *testing.T, run func(*testing.T, func(map[string]any, ToolEventRule) (any, *recorder))) {
 	t.Helper()
