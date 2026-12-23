@@ -532,6 +532,9 @@ func (w *walk) strip(v any) (out any, keep bool) {
 			w.visits += len(x)
 			return append([]byte(nil), x...), true
 		}
+		if w.rulePayloads != nil {
+			w.recordPayload(x, 0)
+		}
 		return nil, false
 	}
 	// Plain containers and typed values alike go through the reflective walk; it never panics.
@@ -941,7 +944,7 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 	shared := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true, layouts: w.layouts, layoutsOn: true, recordRuleURI: ruleURI,
 		copies: map[copyKey]copied{}, boxedStructs: w.boxedStructs}
 	if ruleURI {
-		shared.rulePayloads = &rulePayloadSnapshot{}
+		shared.rulePayloads = &rulePayloadSnapshot{remaining: maxWalkNodes}
 	}
 	hasBoxes := w.boxField != nil && len(w.boxField.outputs) != 0
 	for _, field := range w.fieldBoxes {
@@ -958,13 +961,6 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 	var whole any
 	if consume != nil { // only an MCP result seeds rule properties from its whole copy
 		whole, _ = shared.strip(resolved)
-	}
-	if len(shared.payloadNodes) > 0 {
-		for key, value := range w.memo {
-			if resolvedKey, stable := ruleIdentity(reflect.ValueOf(resolvedPayload(value))); stable && shared.payloadNodes[resolvedKey] {
-				shared.rulePayloads.recordContainer(key)
-			}
-		}
 	}
 	if w.fieldBoxes != nil {
 		if hasBoxes || len(w.boxedStructs) != 0 || ruleURI {
@@ -983,6 +979,19 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 	} else if w.boxField != nil {
 		shared.copyBoxedSnapshot(resolved, w.boxField)
 		w.boxField.payloads = shared.rulePayloads
+	}
+	if len(shared.payloadNodes) > 0 {
+		for key, value := range w.memo {
+			if shared.rulePayloads.exceeded {
+				break
+			}
+			if resolvedKey, stable := ruleIdentity(reflect.ValueOf(resolvedPayload(value))); stable && shared.payloadNodes[resolvedKey] {
+				shared.rulePayloads.recordContainer(key)
+			}
+		}
+	}
+	if shared.rulePayloads != nil {
+		shared.rulePayloads.finish()
 	}
 	return captureReport{value: out, whole: whole, size: size, sizes: sizes, memo: memo, boxes: w.boxField, fieldBoxes: w.fieldBoxes, layouts: shared.copiedLayouts}
 }
@@ -2102,6 +2111,9 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 					return rawJSON{value: b, original: rv}, true
 				}
 				return b, true
+			}
+			if w.rulePayloads != nil && t == reflect.TypeFor[byteArray]() {
+				w.recordPayload(rv.Interface(), 0)
 			}
 			return nil, false
 		}

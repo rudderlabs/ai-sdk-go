@@ -6,6 +6,7 @@ import (
 	"maps"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"weak"
@@ -93,6 +94,86 @@ func TestDirectRuleOmitsNestedMediaPayloadAliases(t *testing.T) {
 				t.Fatalf("payload serializer called %d times, want 1", calls)
 			}
 		})
+	})
+}
+
+func TestDirectRuleOmitsCopiedBufferData(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			for _, route := range []string{"same_position", "sibling", "append", "numeric_append", "subslice", "range_overlap", "serializer"} {
+				t.Run(route, func(t *testing.T) {
+					bytes := []any{80, 82, 73, 86, 65, 84, 69}
+					photo := map[string]any{"type": "Buffer", "data": bytes}
+					args := map[string]any{"photo": photo}
+					rec := setupAI(t, WithCaptureContent(capture), WithEmitSpans(spans), WithEventRules(EventRules{Tools: map[string]ToolEventRule{
+						"lookup": {Event: "looked_up", Properties: func(args map[string]any, _ any) map[string]any {
+							return map[string]any{"picked": args, "label": "PUBLIC"}
+						}},
+					}}))
+					_, interaction := StartInteraction(t.Context(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+					var overlap []any
+					if route == "range_overlap" {
+						overlap = append([]any{"PUBLIC"}, bytes...)
+						photo["data"] = overlap[1:]
+					}
+					interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: args})
+					var calls int
+					delete(args, "photo")
+					switch route {
+					case "same_position":
+						args["photo"] = slices.Clone(bytes)
+					case "sibling":
+						args["moved"] = slices.Clone(bytes)
+					case "append":
+						args["moved"] = append(bytes[:len(bytes):len(bytes)], "PUBLIC")
+					case "numeric_append":
+						args["moved"] = append(append([]any{42}, bytes...), 99)
+					case "subslice":
+						args["moved"] = slices.Clone(bytes[1:4])
+					case "range_overlap":
+						overlap[1] = "PUBLIC"
+						args["moved"] = overlap
+					case "serializer":
+						args["moved"] = &encodedRulePayload{calls: &calls}
+					}
+					interaction.RecordToolResult("t", ToolResult{Result: "done", Error: Ptr(false)})
+					interaction.End(EndOptions{})
+					props := rec.props(t, "looked_up")
+					if got := mustJSON(props["picked"]); got != `{}` || props["label"] != "PUBLIC" {
+						t.Fatalf("want only the public label and an empty pick, got %s", mustJSON(props))
+					}
+					if route == "serializer" && calls != 1 {
+						t.Fatalf("payload serializer called %d times, want 1", calls)
+					}
+				})
+			}
+		})
+	})
+}
+
+func TestRejectedRuleKeepsNativePayloadSnapshotBounded(t *testing.T) {
+	eachSpans(t, func(t *testing.T, spans bool) {
+		setupAI(t, WithCaptureContent(false), WithEmitSpans(spans), WithEventRules(EventRules{Tools: map[string]ToolEventRule{
+			"lookup": {Event: "looked_up", When: func(map[string]any, any) bool { return false }, Properties: func(map[string]any, any) map[string]any {
+				t.Fatal("rejecting rule evaluated its properties")
+				return nil
+			}},
+		}}))
+		_, interaction := StartInteraction(t.Context(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+		args := map[string]any{"photo": map[string]any{"type": "image", "data": []byte(strings.Repeat("A", 1<<20))}}
+		interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: args})
+		boxes := interaction.toolsByID["t"].argsContent.boxes
+		if boxes == nil || boxes.payloads == nil {
+			t.Fatal("missing payload restrictions before the result")
+		}
+		if indexed := len(boxes.payloads.containers); indexed > 16 {
+			t.Errorf("recording a 1 MiB image indexed %d addresses before the result", indexed)
+		}
+		interaction.RecordToolResult("t", ToolResult{Result: "done", Error: Ptr(false)})
+		if interaction.toolsByID["t"].argsContent.boxes != nil {
+			t.Error("snapshot retained after the rule settled")
+		}
+		interaction.End(EndOptions{})
 	})
 }
 
