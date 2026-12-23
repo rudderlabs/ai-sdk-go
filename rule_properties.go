@@ -3,8 +3,10 @@ package rudderstackai
 import (
 	"encoding/json"
 	"maps"
+	"math"
 	"math/big"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"unsafe"
@@ -53,6 +55,7 @@ type ruleWalk struct {
 	keepArgs              bool
 	depthCuts             int
 	seedDepth             bool
+	blocked               map[string]bool
 }
 
 func captureRuleProperties(properties map[string]any, handler *handlerRecord, seeds ...captureSeed) (map[string]any, map[string]bool) {
@@ -63,20 +66,20 @@ func captureRuleProperties(properties map[string]any, handler *handlerRecord, se
 	if handler != nil {
 		rule.captured = map[visit]ruleValue{}
 	}
-	if handler == nil && len(seeds) != 0 {
-		rule.args = seeds[0].memo
-		rule.argBoxes = seeds[0].boxes
-		rule.keepArgs = seeds[0].keepContainers
-		if len(seeds) > 1 {
-			rule.result = seeds[1].memo
-			rule.resultBoxes = seeds[1].boxes
+	if len(seeds) != 0 {
+		if handler != nil {
+			rule.resultBoxes = seeds[0].boxes
+		} else {
+			rule.args = seeds[0].memo
+			rule.argBoxes = seeds[0].boxes
+			rule.keepArgs = seeds[0].keepContainers
+			if len(seeds) > 1 {
+				rule.result = seeds[1].memo
+				rule.resultBoxes = seeds[1].boxes
+			}
 		}
 	}
-	out, omitted := captureProperties(properties, rule, seeds)
-	if handler != nil && len(out) != 0 {
-		rule.guardStrings(out)
-	}
-	return out, omitted
+	return captureProperties(properties, rule, seeds)
 }
 
 type boxedID struct {
@@ -91,20 +94,58 @@ type boxedSerializer struct {
 }
 
 type boxedOutput struct {
-	value any
-	kept  bool
+	value  any
+	kept   bool
+	failed bool
 }
 
 type boxedField struct {
 	outputs     map[boxedSerializer]boxedOutput
-	containers  map[visit]bool
+	inputs      map[boxedSerializer][]boxedInputPart
+	containers  map[ruleObjectID]bool
 	structs     map[reflect.Type]ruleRedactions
 	serializers map[serializerDispatch]bool
+}
+
+type boxedStruct struct {
+	typ   reflect.Type
+	field *boxedField
 }
 
 type serializerDispatch struct {
 	typ  reflect.Type
 	text bool
+}
+
+func serializerDispatchFor(value, target reflect.Value) serializerDispatch {
+	typ := value.Type()
+	if typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+	return serializerDispatch{typ, textOverridesJSON(target)}
+}
+
+func (field *boxedField) recordSerializer(dispatch serializerDispatch) {
+	if field.serializers == nil {
+		field.serializers = make(map[serializerDispatch]bool)
+	}
+	field.serializers[dispatch] = true
+}
+
+func (rule *ruleWalk) restrictSerializer(dispatch serializerDispatch) bool {
+	return rule.argBoxes != nil && rule.argBoxes.serializers[dispatch] ||
+		rule.resultBoxes != nil && rule.resultBoxes.serializers[dispatch]
+}
+
+func (rule *ruleWalk) structRedactions(typ reflect.Type) (redactions ruleRedactions) {
+	for _, field := range [...]*boxedField{rule.argBoxes, rule.resultBoxes} {
+		if field != nil {
+			prior := field.structs[typ]
+			redactions.drop = redactions.drop || prior.drop
+			redactions.payload |= prior.payload
+		}
+	}
+	return redactions
 }
 
 func (field *boxedField) restrictStruct(typ reflect.Type, redactions ruleRedactions) {
@@ -120,21 +161,88 @@ func (field *boxedField) restrictStruct(typ reflect.Type, redactions ruleRedacti
 	field.structs[typ] = prior
 }
 
-func (rule *ruleWalk) boxedOutput(id boxedSerializer) (boxedOutput, bool) {
+func (rule *ruleWalk) boxedOutput(id boxedSerializer, input []boxedInputPart) (boxedOutput, bool) {
 	first, second := rule.resultBoxes, rule.argBoxes
 	if rule.prior.fromArgs {
 		first, second = second, first
 	}
-	if first != nil {
-		if output, seen := first.outputs[id]; seen {
-			return output, true
+	for _, field := range [...]*boxedField{first, second} {
+		if field != nil {
+			if output, seen := field.outputs[id]; seen {
+				if !slices.Equal(input, field.inputs[id]) || output.failed && len(input) != 0 && !rule.prior.seeded {
+					return boxedOutput{}, true
+				}
+				return output, true
+			}
 		}
 	}
-	if second != nil {
-		output, seen := second.outputs[id]
-		return output, seen
-	}
 	return boxedOutput{}, false
+}
+
+type boxedInputPart struct {
+	bits uint64
+	text string
+	ref  weak.Pointer[byte]
+}
+
+func boxedInput(parts []boxedInputPart, value reflect.Value) ([]boxedInputPart, bool) {
+	if len(parts) >= 16 {
+		return nil, false
+	}
+	var part boxedInputPart
+	switch value.Kind() {
+	case reflect.Struct, reflect.Array:
+		parts = append(parts, part)
+		size := value.Type().NumField
+		child := value.Field
+		if value.Kind() == reflect.Array {
+			size = value.Len
+			child = value.Index
+		}
+		for index := 0; index < size(); index++ {
+			var ok bool
+			if parts, ok = boxedInput(parts, child(index)); !ok {
+				return nil, false
+			}
+		}
+		return parts, true
+	case reflect.Bool:
+		if value.Bool() {
+			part.bits = 1
+		}
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		part.bits = uint64(value.Int())
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		part.bits = value.Uint()
+	case reflect.Float64:
+		part.bits = math.Float64bits(value.Float())
+	case reflect.String:
+		if len(value.String()) > 256 {
+			return nil, false
+		}
+		part.text = strings.Clone(value.String())
+	case reflect.Pointer:
+		part.ref = weak.Make((*byte)(value.UnsafePointer()))
+	default:
+		return nil, false
+	}
+	return append(parts, part), true
+}
+
+func boxedReceiver(value, target reflect.Value) (boxedSerializer, []boxedInputPart) {
+	text := textOverridesJSON(target)
+	if box := serializerBox(target); box.typ != 0 {
+		return boxedSerializer{box, text}, nil
+	}
+	if !value.CanAddr() || value.Kind() == reflect.Pointer || value.Type().Size() == 0 {
+		return boxedSerializer{}, nil
+	}
+	input, ok := boxedInput(nil, value)
+	if !ok {
+		return boxedSerializer{}, nil
+	}
+	address := value.Addr().UnsafePointer()
+	return boxedSerializer{boxedID{uintptr(reflect.ValueOf(value.Type()).UnsafePointer()), uintptr(address), weak.Make((*byte)(address))}, text}, input
 }
 
 func serializerBox(value reflect.Value) boxedID {
@@ -191,11 +299,20 @@ func (w *walk) fillBoxedOutputs(source, copied any, boxes map[boxedSerializer]bo
 					collect(w.boxedCopies[key])
 				}
 			} else if !boxes[seed.id].kept {
-				boxes[seed.id] = boxedOutput{seed.value, true}
+				boxes[seed.id] = boxedOutput{value: seed.value, kept: true, failed: boxes[seed.id].failed}
 			}
 		}
 	}
 	collect(w.addBoxedSeed(nil, reflect.ValueOf(source), copied))
+}
+
+func (w *walk) copyBoxedSnapshot(root any, field *boxedField) {
+	if copied, keep := w.entry(root); keep && w.boxedCopies != nil {
+		if field.outputs == nil {
+			field.outputs = make(map[boxedSerializer]boxedOutput)
+		}
+		w.fillBoxedOutputs(root, copied, field.outputs)
+	}
 }
 
 func ruleContainer(value reflect.Value) bool {
@@ -295,7 +412,8 @@ func (w *walk) ruleTyped(value reflect.Value, boxed bool) (any, bool) {
 		_, fromResult := rule.result[key]
 		preferArgs := fromArgs && !fromResult
 		if args, result := rule.argBoxes, rule.resultBoxes; args != nil && result != nil && args.containers != nil && result.containers != nil {
-			preferArgs = args.containers[key] && !result.containers[key]
+			id := ruleID(key)
+			preferArgs = args.containers[id] && !result.containers[id]
 		}
 		info.prior = rulePrior{value: old, seeded: true, fromArgs: preferArgs}
 		if rule.handler == nil {
@@ -357,16 +475,21 @@ func (w *walk) snapshotRedactions(snapshot any) ruleRedactions {
 	if redactions, seen := w.rule.redactions[key]; seen {
 		return redactions
 	}
+	redactions := w.objectRedactions(object, key)
+	if w.rule.redactions == nil {
+		w.rule.redactions = make(map[unsafe.Pointer]ruleRedactions)
+	}
+	w.rule.redactions[key] = redactions
+	return redactions
+}
+
+func (w *walk) objectRedactions(object map[string]any, key unsafe.Pointer) ruleRedactions {
 	redactions := ruleRedactions{
 		drop: (&walk{legacy: w.legacy}).isBytes(object), buffer: object["type"] == "Buffer", payload: markerPayload(object),
 	}
 	if lay := w.layouts[key]; lay != nil && lay.strippedURI {
 		redactions.payload |= ruleURI
 	}
-	if w.rule.redactions == nil {
-		w.rule.redactions = make(map[unsafe.Pointer]ruleRedactions)
-	}
-	w.rule.redactions[key] = redactions
 	return redactions
 }
 
@@ -668,6 +791,8 @@ func (rule *ruleWalk) intersect(value, delivered any) (any, bool, bool) {
 		return out, keep, true
 	}
 	switch live := value.(type) {
+	case string:
+		return live, !rule.blocked[live], false
 	case map[string]any:
 		out := make(map[string]any, len(live))
 		changed := false
@@ -711,7 +836,7 @@ func (rule *ruleWalk) intersectNode(live, delivered any, info ruleValue) (any, b
 		}
 		out := make(map[string]any, len(live))
 		current := info.live.(map[string]any)
-		matched := false
+		matched := len(node.object) == 0 && len(visible) == 0
 		for key, value := range visible {
 			old, existed := node.object[key]
 			if !existed {
@@ -724,7 +849,9 @@ func (rule *ruleWalk) intersectNode(live, delivered any, info ruleValue) (any, b
 					out[key] = child
 				}
 			} else if !existed && !present && !info.cut {
-				out[key] = value
+				if guarded, keep, _ := guardRuleStrings(value, rule.blocked); keep {
+					out[key] = guarded
+				}
 			}
 		}
 		return out, matched
@@ -762,32 +889,23 @@ func (rule *ruleWalk) intersectEntry(live, delivered, raw, old any, parent *hand
 		}
 	}
 	if _, opaque := old.(struct{}); !opaque && reflect.DeepEqual(raw, old) && reflect.DeepEqual(live, old) {
-		return delivered, true
+		if _, text := old.(string); text && old == delivered {
+			return delivered, true
+		}
+		guarded, keep, _ := guardRuleStrings(delivered, rule.blocked)
+		return guarded, keep
 	}
-	return live, ruleJSONEqual(live, delivered)
+	if !ruleJSONEqual(live, delivered) {
+		return nil, false
+	}
+	guarded, keep, _ := guardRuleStrings(live, rule.blocked)
+	return guarded, keep
 }
 
 type handlerSlot struct {
 	parent *handlerNode
 	key    string
 	index  int
-}
-
-// guardStrings leaves out each output string equal to a recorded handler string the client
-// received nowhere, or to one the rule deleted or changed in a handler container its walk
-// reached: pairing by key and list position alone lets those through a moved or copied value.
-func (rule *ruleWalk) guardStrings(out map[string]any) {
-	blocked := rule.blockedStrings()
-	if len(blocked) == 0 {
-		return
-	}
-	for key, value := range out {
-		if guarded, keep, changed := guardRuleStrings(value, blocked); !keep {
-			delete(out, key)
-		} else if changed {
-			out[key] = guarded
-		}
-	}
 }
 
 func (rule *ruleWalk) blockedStrings() map[string]bool {
@@ -889,6 +1007,9 @@ func addRuleString(set map[string]bool, value any) {
 
 // guardRuleStrings copies only the containers it changes: output nodes can be shared.
 func guardRuleStrings(value any, blocked map[string]bool) (any, bool, bool) {
+	if len(blocked) == 0 {
+		return value, true, false
+	}
 	switch value := value.(type) {
 	case string:
 		return value, !blocked[value], false

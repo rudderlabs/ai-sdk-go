@@ -1083,15 +1083,15 @@ func (rc *reqCtx) toolDoneSeed(o mcpbridge.Outcome, original any, failed bool) {
 		extra["error_type"] = "api_error"
 	default:
 		size := 0
-		if _, declared := rc.declaredRule(); declared && !failed {
+		if rule, declared := rc.declaredRule(); declared && !failed {
 			// Seed the rule walk from captured delivery, not from the handler's raw result.
-			resultContent = captureResolved(o.Result, func(resolved any) { result = resolvedObject(resolved) })
+			resultContent = captureResolvedWith(o.Result, false, rule.Properties != nil, func(resolved any) { result = resolvedObject(resolved) }, nil)
 			size = resultContent.size
 			source := o.Result
 			if original != nil {
 				source = original
 			}
-			seedMCPResult(&walk{memo: resultContent.memo, layouts: resultContent.layouts}, source, resultContent.whole)
+			seedMCPResult(&walk{memo: resultContent.memo, layouts: resultContent.layouts, boxField: resultContent.boxes, legacy: !cfg().emitSpans}, source, resultContent.whole)
 		} else {
 			// Nothing is stored: the base encoding gives the classification inputs and size.
 			b, _ := captureEncoded(o.Result)
@@ -1395,7 +1395,7 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, original a
 	}
 	var seeds []captureSeed
 	if len(captured) > 0 {
-		seeds = append(seeds, captureSeed{memo: captured[0].memo, layouts: captured[0].layouts})
+		seeds = append(seeds, captureSeed{memo: captured[0].memo, layouts: captured[0].layouts, boxes: captured[0].boxes, keepContainers: handler == nil})
 	}
 	sdk := map[string]any{}
 	for _, key := range []string{"argument_keys", "invalid_arguments", "request_id", "tool_name", "client_title"} {
@@ -1405,7 +1405,7 @@ func (rc *reqCtx) declaredEvent(result map[string]any, status string, original a
 		}
 	}
 	var omitted map[string]bool
-	if handler != nil {
+	if handler != nil || len(seeds) != 0 && seeds[0].boxes != nil {
 		p, omitted = captureRuleProperties(p, handler, seeds...)
 	} else {
 		p, omitted = capturePropertiesWithOmissions(p, seeds...)

@@ -108,15 +108,15 @@ func TestDirectRuleByValueSerializerFailureStaysFailed(t *testing.T) {
 					}
 				})
 			}
-			t.Run("unverified", func(t *testing.T) {
+			t.Run("embedded", func(t *testing.T) {
 				calls := 0
 				initial, rec := directRuleRegression(t, capture, spans, map[string]any{
 					"row": struct{ *Embedded }{&Embedded{Field: failsOnceValue{calls: &calls}}},
 				}, ToolEventRule{Properties: func(args map[string]any, _ any) map[string]any {
 					return map[string]any{"picked": args}
 				}})
-				if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != `{"row":{}}` || mustJSON(initial) != `{"row":{"Field":null}}` || calls != 1 {
-					t.Errorf("initial = %s, picked = %s, serializer calls = %d; want uncertain field omitted and one call", mustJSON(initial), got, calls)
+				if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != `{"row":{"Field":null}}` || mustJSON(initial) != `{"row":{"Field":null}}` || calls != 1 {
+					t.Errorf("initial = %s, picked = %s, serializer calls = %d; want failed field null and one call", mustJSON(initial), got, calls)
 				}
 			})
 		})
@@ -140,6 +140,54 @@ func TestDirectRuleUnpairedBoxIsOmitted(t *testing.T) {
 	})
 }
 
+func TestDirectRuleNestedSerializerRejectsChangedReceiver(t *testing.T) {
+	type Embedded struct{ Field round2Serialized }
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			oldCalls, freshCalls := 0, 0
+			row := &Embedded{round2Serialized{&oldCalls, "PRIVATE"}}
+			args := map[string]any{"row": struct{ *Embedded }{row}, "sibling": "PRIVATE"}
+			_, rec := directRuleRegression(t, capture, spans, args, ToolEventRule{Properties: func(args map[string]any, _ any) map[string]any {
+				row.Field = round2Serialized{&freshCalls, "PRIVATE_CANARY"}
+				args["sibling"] = "PUBLIC"
+				return map[string]any{"picked": args}
+			}})
+			if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != `{"row":{},"sibling":"PUBLIC"}` || oldCalls != 1 || freshCalls != 0 {
+				t.Errorf("picked = %s, calls = %d/%d; want only the verified sibling and no serializer retry", got, oldCalls, freshCalls)
+			}
+		})
+	})
+}
+
+func TestDirectRuleNestedSerializerKeepsDetachedRouteParity(t *testing.T) {
+	type Embedded struct{ Field round5Box }
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			calls := 0
+			label := "PRIVATE"
+			row := struct{ *Embedded }{&Embedded{round5Box{&label, &calls}}}
+			initial, rec := directRuleRegression(t, capture, spans, map[string]any{"row": row}, ToolEventRule{
+				When: func(map[string]any, any) bool {
+					if calls != 1 {
+						t.Errorf("serializer calls before When = %d; want one", calls)
+					}
+					return true
+				},
+				Properties: func(args map[string]any, _ any) map[string]any {
+					label = "PUBLIC"
+					return map[string]any{"picked": []any{args["row"], args["row"]}}
+				},
+			})
+			if got := mustJSON(initial); got != `{"row":{"Field":"PRIVATE"}}` {
+				t.Errorf("initial = %s; want the report-time value", got)
+			}
+			if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != `[{"Field":"PUBLIC"},{"Field":"PUBLIC"}]` || calls != 2 {
+				t.Errorf("picked = %s, calls = %d; want the current value and one call per report", got, calls)
+			}
+		})
+	})
+}
+
 func TestBoxedSerializerLookupRejectsReusedAddress(t *testing.T) {
 	calls := 0
 	original := reflect.ValueOf(round2Serialized{&calls, "PRIVATE_CANARY"})
@@ -150,7 +198,7 @@ func TestBoxedSerializerLookupRejectsReusedAddress(t *testing.T) {
 	rule := &ruleWalk{argBoxes: &boxedField{outputs: map[boxedSerializer]boxedOutput{
 		staleKey: {value: "PRIVATE_CANARY", kept: true},
 	}}}
-	if got, reused := rule.boxedOutput(freshKey); reused {
+	if got, reused := rule.boxedOutput(freshKey, nil); reused {
 		t.Errorf("fresh box received the stale output %v", got)
 	}
 	runtime.KeepAlive(original)
@@ -167,6 +215,21 @@ func (value boxedChild) MarshalJSON() ([]byte, error) {
 }
 
 func TestDirectRuleRejectingWhenDoesNotPinBoxedSerializer(t *testing.T) {
+	type Embedded struct{ Field boxedChild }
+	for _, route := range []string{"boxed", "embedded"} {
+		t.Run(route, func(t *testing.T) {
+			checkRejectingWhenDoesNotPinBoxedSerializer(t, func(value boxedChild) any {
+				if route == "embedded" {
+					return struct{ *Embedded }{&Embedded{value}}
+				}
+				return value
+			})
+		})
+	}
+}
+
+func checkRejectingWhenDoesNotPinBoxedSerializer(t *testing.T, wrapValue func(boxedChild) any) {
+	t.Helper()
 	eachRuleCapture(t, func(t *testing.T, capture bool) {
 		eachSpans(t, func(t *testing.T, spans bool) {
 			var child weak.Pointer[[4096]byte]
@@ -174,7 +237,7 @@ func TestDirectRuleRejectingWhenDoesNotPinBoxedSerializer(t *testing.T) {
 			func() {
 				value := boxedChild{new([4096]byte), `"PRIVATE"`}
 				child = weak.Make(value.child)
-				args["row"] = value
+				args["row"] = wrapValue(value)
 			}()
 			ran := false
 			_, rec := directRuleRegression(t, capture, spans, args, ToolEventRule{

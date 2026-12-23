@@ -3,6 +3,7 @@ package rudderstackai
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -60,7 +61,7 @@ func checkRuleArgumentMatrix[T any](t *testing.T, makeValue func() (T, func(), f
 								t.Errorf("initial = %s; want %s", got, wantInitial)
 							}
 							want := strings.ReplaceAll(shape.json, "@", after)
-							if shape.seeded && route != "reboxed_value" {
+							if shape.seeded && route != "reboxed_value" || serializerCalls != nil && (route == "args" || shape.name == "any_slice" && route != "reboxed_value") {
 								want = strings.ReplaceAll(shape.json, "@", before)
 							}
 							switch route {
@@ -84,6 +85,22 @@ func checkRuleArgumentMatrix[T any](t *testing.T, makeValue func() (T, func(), f
 			})
 		})
 	}
+}
+
+func TestDirectRuleNestedSerializerMatrix(t *testing.T) {
+	type Embedded struct{ Field round2Serialized }
+	checkRuleArgumentMatrix(t, func() (struct{ *Embedded }, func(), func() int) {
+		calls := 0
+		return struct{ *Embedded }{&Embedded{round2Serialized{&calls, "PUBLIC"}}}, func() {}, nil
+	}, `{"Field":"PUBLIC"}`, `{"Field":"PUBLIC"}`)
+}
+
+func TestDirectRuleNestedTimeKeepsSnapshot(t *testing.T) {
+	type Embedded struct{ Field time.Time }
+	stamp := time.Date(2026, time.December, 23, 1, 2, 3, 0, time.FixedZone("", 19800))
+	checkRuleArgumentMatrix(t, func() (struct{ *Embedded }, func(), func() int) {
+		return struct{ *Embedded }{&Embedded{stamp}}, func() {}, nil
+	}, `{"Field":"2026-12-23T01:02:03+05:30"}`, `{"Field":"2026-12-23T01:02:03+05:30"}`)
 }
 
 func TestDirectRuleArgumentMediaMatrix(t *testing.T) {

@@ -273,12 +273,9 @@ type walk struct {
 	propertyOmissions map[string]bool
 	rule              *ruleWalk
 	recordRuleURI     bool
-	recordBoxes       bool
-	boxes             map[boxedSerializer]boxedOutput
 	boxField          *boxedField
 	fieldBoxes        map[string]*boxedField
-	argumentStructs   map[unsafe.Pointer]reflect.Type
-	argumentBoxes     *boxedField
+	boxedStructs      map[unsafe.Pointer]boxedStruct
 	newBoxes          map[boxedSerializer]serializerOutput
 	boxedCopies       map[visit][]boxedSeed
 
@@ -743,6 +740,9 @@ func captureProperties(p map[string]any, rule *ruleWalk, seeds []captureSeed) (m
 	} else {
 		c = (&walk{}).contentWalk()
 	}
+	if rule != nil && rule.handler != nil {
+		rule.blocked = rule.blockedStrings()
+	}
 	out := make(map[string]any, len(p))
 	for _, k := range slices.Sorted(maps.Keys(p)) {
 		if !c.take() {
@@ -760,7 +760,7 @@ func captureProperties(p map[string]any, rule *ruleWalk, seeds []captureSeed) (m
 		}
 		start := c.nodes
 		if v, keep := c.strip(value); keep && (rule == nil || !rule.cutSeed) {
-			if rule != nil && rule.handler != nil && len(rule.captured) != 0 {
+			if rule != nil && rule.handler != nil && (len(rule.captured) != 0 || len(rule.blocked) != 0) {
 				var changed bool
 				v, keep, changed = rule.intersect(v, rule.handler.delivered)
 				if keep && changed {
@@ -869,10 +869,12 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 	// Whole, as on main: sizes, status and rule seeds read all of it. The walk is memoised, so
 	// linear in distinct containers; only the content copy below is budgeted.
 	w := newCaptureWalk(seeds, false, false)
-	w.recordBoxes = ruleURI
-	if fields && ruleURI {
-		w.fieldBoxes = make(map[string]*boxedField, 2)
-		w.argumentBoxes = &boxedField{containers: make(map[visit]bool)}
+	if ruleURI {
+		if fields {
+			w.fieldBoxes = make(map[string]*boxedField, 2)
+		} else {
+			w.boxField = &boxedField{}
+		}
 	}
 	resolved, _ := w.strip(v)
 	if consume != nil {
@@ -920,8 +922,8 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 	// so the work is linear in distinct containers. The copies are whole: a later captured value
 	// that reuses one keeps its own budget.
 	shared := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true, layouts: w.layouts, layoutsOn: true, recordRuleURI: ruleURI,
-		copies: map[copyKey]copied{}, argumentStructs: w.argumentStructs, argumentBoxes: w.argumentBoxes}
-	hasBoxes := len(w.boxes) != 0
+		copies: map[copyKey]copied{}, boxedStructs: w.boxedStructs}
+	hasBoxes := w.boxField != nil && len(w.boxField.outputs) != 0
 	for _, field := range w.fieldBoxes {
 		hasBoxes = hasBoxes || len(field.outputs) != 0
 	}
@@ -937,32 +939,21 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 	if consume != nil { // only an MCP result seeds rule properties from its whole copy
 		whole, _ = shared.strip(resolved)
 	}
-	if shared.boxedCopies != nil {
-		if fields {
-			for field, root := range resolved.(map[string]any) {
-				if copied, keep := shared.entry(root); keep {
-					seed := w.fieldBoxes[field]
-					if seed.outputs == nil {
-						seed.outputs = make(map[boxedSerializer]boxedOutput)
-					}
-					shared.fillBoxedOutputs(root, copied, seed.outputs)
-				}
+	if w.fieldBoxes != nil {
+		if hasBoxes || len(w.boxedStructs) != 0 {
+			for name, root := range resolved.(map[string]any) {
+				shared.copyBoxedSnapshot(root, w.fieldBoxes[name])
 			}
-		} else if copied, keep := shared.entry(resolved); keep {
-			shared.fillBoxedOutputs(resolved, copied, w.boxes)
 		}
-	} else {
-		w.fieldBoxes = nil
-		if args := w.argumentBoxes; args != nil && (len(args.structs) != 0 || len(args.serializers) != 0) {
-			args.containers = nil
-			w.fieldBoxes = map[string]*boxedField{"args": args}
+		if !hasBoxes {
+			for _, field := range w.fieldBoxes {
+				field.containers = nil
+			}
 		}
+	} else if w.boxField != nil && (hasBoxes || len(w.boxedStructs) != 0) {
+		shared.copyBoxedSnapshot(resolved, w.boxField)
 	}
-	report := captureReport{value: out, whole: whole, size: size, sizes: sizes, memo: memo, fieldBoxes: w.fieldBoxes, layouts: shared.copiedLayouts}
-	if len(w.boxes) != 0 {
-		report.boxes = &boxedField{outputs: w.boxes}
-	}
-	return report
+	return captureReport{value: out, whole: whole, size: size, sizes: sizes, memo: memo, boxes: w.boxField, fieldBoxes: w.fieldBoxes, layouts: shared.copiedLayouts}
 }
 
 // wholeSizes measures sizes as main did, by encoding, while the measured value's JSON holds at most
@@ -1480,6 +1471,13 @@ func (w *walk) seedPair(rv reflect.Value, captured any, depth int, omit bool) {
 	}
 	if target, custom := customTarget(rv); custom {
 		w.usedSerializer = true
+		if w.boxField != nil {
+			value := rv
+			if value.Kind() == reflect.Interface && !value.IsNil() {
+				value = value.Elem()
+			}
+			w.boxField.recordSerializer(serializerDispatchFor(value, target))
+		}
 		if key, stable := serializerMemoIdentity(rv, target); stable {
 			if _, seen := w.memo[key]; !seen {
 				w.memo[key] = seedValue(captured, omit)
@@ -1517,6 +1515,9 @@ func (w *walk) seedPair(rv reflect.Value, captured any, depth int, omit bool) {
 		}
 	case reflect.Struct:
 		if m, ok := captured.(map[string]any); ok {
+			if w.boxField != nil && !omit {
+				w.boxField.restrictStruct(rv.Type(), w.objectRedactions(m, reflect.ValueOf(m).UnsafePointer()))
+			}
 			for _, f := range cachedJSONFields(rv.Type()) {
 				if fv, ok := jsonFieldValue(rv, f); ok {
 					w.seedPair(fv, m[f.name], depth+1, omit)
@@ -1669,13 +1670,22 @@ func (w *walk) custom(rv reflect.Value, boxed bool) (out any, handled, keep bool
 		return nil, true, true
 	}
 	key, stable := serializerMemoIdentity(rv, target)
+	value := rv
+	if value.Kind() == reflect.Interface && !value.IsNil() {
+		value = value.Elem()
+	}
 	var serializer boxedSerializer
-	if !stable && (boxed || target.Kind() == reflect.Interface) && (w.recordBoxes || w.rule != nil) {
-		serializer = boxedSerializer{serializerBox(target), textOverridesJSON(target)}
+	var input []boxedInputPart
+	var verified bool
+	if !stable && (boxed || target.Kind() == reflect.Interface) && (w.boxField != nil || w.rule != nil) {
+		serializer, input = boxedReceiver(value, target)
 		if w.rule != nil && serializer.box.typ != 0 {
-			if output, seen := w.rule.boxedOutput(serializer); seen {
-				w.omitted = !output.kept
-				return output.value, true, output.kept
+			if output, seen := w.rule.boxedOutput(serializer, input); seen {
+				if !output.kept || len(input) == 0 || w.rule.prior.seeded || w.rule.handler != nil {
+					w.omitted = !output.kept
+					return output.value, true, output.kept
+				}
+				verified = true
 			}
 		}
 	}
@@ -1687,16 +1697,9 @@ func (w *walk) custom(rv reflect.Value, boxed bool) (out any, handled, keep bool
 			return w.finishCustom(key, stable, d.decoded, d.raw), true, true
 		}
 	}
-	value := rv
-	if value.Kind() == reflect.Interface && !value.IsNil() {
-		value = value.Elem()
-	}
-	valueType := value.Type()
-	if valueType.Kind() == reflect.Pointer {
-		valueType = valueType.Elem()
-	}
-	dispatch := serializerDispatch{valueType, textOverridesJSON(target)}
-	if w.rule != nil && w.rule.argBoxes != nil && w.rule.argBoxes.serializers[dispatch] &&
+	dispatch := serializerDispatchFor(value, target)
+	valueType := dispatch.typ
+	if w.rule != nil && !verified && w.rule.restrictSerializer(dispatch) &&
 		(!stable || value.Kind() != reflect.Pointer || valueType.Implements(marshalerType) || valueType.Implements(textType)) {
 		w.omitted = true
 		return nil, true, false
@@ -1733,11 +1736,8 @@ func (w *walk) custom(rv reflect.Value, boxed bool) (out any, handled, keep bool
 		captureActive.Unlock()
 	}()
 	decoded, raw := decodeSerializer(target)
-	if w.boxField != nil && w.boxField == w.argumentBoxes {
-		if w.boxField.serializers == nil {
-			w.boxField.serializers = make(map[serializerDispatch]bool)
-		}
-		w.boxField.serializers[dispatch] = true
+	if w.boxField != nil {
+		w.boxField.recordSerializer(dispatch)
 	}
 	if w.rule != nil && serializer.box.typ != 0 {
 		if w.newBoxes == nil {
@@ -1746,11 +1746,17 @@ func (w *walk) custom(rv reflect.Value, boxed bool) (out any, handled, keep bool
 		w.newBoxes[serializer] = serializerOutput{decoded, raw}
 	}
 	out = w.finishCustom(key, stable, decoded, raw)
-	if w.recordBoxes && serializer.box.typ != 0 {
-		if w.boxes == nil {
-			w.boxes = map[boxedSerializer]boxedOutput{}
+	if w.boxField != nil && serializer.box.typ != 0 {
+		if w.boxField.outputs == nil {
+			w.boxField.outputs = map[boxedSerializer]boxedOutput{}
 		}
-		w.boxes[serializer] = boxedOutput{}
+		w.boxField.outputs[serializer] = boxedOutput{failed: raw == nil}
+		if len(input) != 0 {
+			if w.boxField.inputs == nil {
+				w.boxField.inputs = make(map[boxedSerializer][]boxedInputPart)
+			}
+			w.boxField.inputs[serializer] = input
+		}
 		encoded, _ := out.(serialized)
 		encoded.box = serializer
 		return encoded, true, true
@@ -1864,8 +1870,8 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 			key, stable = ruleIdentity(rv)
 		}
 		if stable {
-			if w.boxField != nil && ruleContainer(rv) {
-				w.boxField.containers[key] = true
+			if w.boxField != nil && w.boxField.containers != nil && ruleContainer(rv) {
+				w.boxField.containers[ruleID(key)] = true
 			}
 			if value, seen := w.lookupMemo(key); seen {
 				return value, true
@@ -2225,11 +2231,7 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 				w.propertySeedHits = 0
 			}
 			if w.fieldBoxes != nil && w.depth == 1 {
-				if entry.name == "args" {
-					w.boxField = w.argumentBoxes
-				} else {
-					w.boxField = &boxedField{containers: make(map[visit]bool)}
-				}
+				w.boxField = &boxedField{containers: make(map[ruleObjectID]bool)}
 				w.fieldBoxes[entry.name] = w.boxField
 			}
 			if e, keep := w.typed(entry.value, false); keep && !w.isBytes(e) {
@@ -2237,8 +2239,8 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 			} else {
 				omitted = true
 			}
-			if w.boxField != nil && w.depth == 1 {
-				w.boxField.outputs, w.boxField, w.boxes = w.boxes, nil, nil
+			if w.fieldBoxes != nil && w.depth == 1 {
+				w.boxField = nil
 			}
 			if properties && w.propertySeedHits > 0 {
 				w.propertyOmissions[entry.name] = true
@@ -2271,10 +2273,8 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 			}
 			w.cutPayload(m, media, blob)
 		}
-		if w.argumentStructs != nil {
-			if source := w.argumentStructs[rv.UnsafePointer()]; source != nil {
-				w.argumentBoxes.restrictStruct(source, ruleRedactions{drop: w.isBytes(m), payload: markerPayload(m)})
-			}
+		if source, ok := w.boxedStructs[rv.UnsafePointer()]; ok {
+			source.field.restrictStruct(source.typ, ruleRedactions{drop: w.isBytes(m), payload: markerPayload(m)})
 		}
 		if !w.resolve && !w.legacy && isBytes(m) {
 			w.omitted = true
@@ -2354,14 +2354,14 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 			m = inlineFree(m)
 		}
 		if w.resolve {
-			if w.boxField != nil && w.boxField == w.argumentBoxes {
-				if w.argumentStructs == nil {
-					w.argumentStructs = make(map[unsafe.Pointer]reflect.Type)
+			if w.boxField != nil {
+				if w.boxedStructs == nil {
+					w.boxedStructs = make(map[unsafe.Pointer]boxedStruct)
 				}
-				w.argumentStructs[reflect.ValueOf(m).UnsafePointer()] = t
+				w.boxedStructs[reflect.ValueOf(m).UnsafePointer()] = boxedStruct{t, w.boxField}
 			}
-			if w.rule != nil && w.rule.argBoxes != nil {
-				redactions := w.rule.argBoxes.structs[t]
+			if w.rule != nil {
+				redactions := w.rule.structRedactions(t)
 				if redactions.drop {
 					w.omitted = true
 					return nil, false
