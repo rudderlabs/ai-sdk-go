@@ -1,6 +1,7 @@
 package rudderstackai
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -180,4 +181,38 @@ func TestDirectRuleRepeatedSnapshotClassification(t *testing.T) {
 	if repeated > 8*control+100*time.Millisecond {
 		t.Errorf("classifying %d aliases took %s vs %s for one alias", width, repeated, control)
 	}
+}
+
+func TestObservedRuleSubsliceViewIsOmitted(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		setupAI(t)
+		items := []any{"public", "PRIVATE_CANARY"}
+		handler := map[string]any{"items": items}
+		delivered := map[string]any{"items": []any{"public", "***"}}
+		props := reviewObservedRule(t, capture, handler, delivered, nil, ToolEventRule{
+			Properties: func(map[string]any, any) map[string]any { return map[string]any{"rest": items[1:]} },
+		})
+		if got := mustJSON(props); strings.Contains(got, "PRIVATE_CANARY") {
+			t.Errorf("a view into a handler list sent the masked value: %s", got)
+		}
+	})
+}
+
+type namedRuleList []any
+
+func (list namedRuleList) MarshalJSON() ([]byte, error) { return json.Marshal([]any(list)) }
+
+func TestObservedRuleNamedPrefixViewIsOmitted(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		setupAI(t)
+		items := []any{"PRIVATE_CANARY", "public"}
+		handler := map[string]any{"items": items}
+		delivered := map[string]any{"items": []any{"***", "public"}}
+		props := reviewObservedRule(t, capture, handler, delivered, nil, ToolEventRule{
+			Properties: func(map[string]any, any) map[string]any { return map[string]any{"head": namedRuleList(items[:1])} },
+		})
+		if got := mustJSON(props); strings.Contains(got, "PRIVATE_CANARY") {
+			t.Errorf("a named view into a handler list sent the masked value: %s", got)
+		}
+	})
 }

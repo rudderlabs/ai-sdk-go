@@ -2,6 +2,7 @@ package rudderstackai
 
 import (
 	"encoding/json"
+	"maps"
 	"math/big"
 	"reflect"
 	"strconv"
@@ -70,7 +71,11 @@ func captureRuleProperties(properties map[string]any, handler *handlerRecord, se
 			rule.resultBoxes = seeds[1].boxes
 		}
 	}
-	return captureProperties(properties, rule, seeds)
+	out, omitted := captureProperties(properties, rule, seeds)
+	if handler != nil && len(out) != 0 {
+		rule.guardStrings(out)
+	}
+	return out, omitted
 }
 
 type boxedID struct {
@@ -734,6 +739,167 @@ func (rule *ruleWalk) intersectEntry(live, delivered, raw, old any, parent *hand
 		return delivered, true
 	}
 	return live, ruleJSONEqual(live, delivered)
+}
+
+type handlerSlot struct {
+	parent *handlerNode
+	key    string
+	index  int
+}
+
+// guardStrings leaves out each output string equal to a recorded handler string the client
+// received nowhere, or to one the rule deleted or changed in a handler container its walk
+// reached: pairing by key and list position alone lets those through a moved or copied value.
+func (rule *ruleWalk) guardStrings(out map[string]any) {
+	blocked := rule.blockedStrings()
+	if len(blocked) == 0 {
+		return
+	}
+	for key, value := range out {
+		if guarded, keep, changed := guardRuleStrings(value, blocked); !keep {
+			delete(out, key)
+		} else if changed {
+			out[key] = guarded
+		}
+	}
+}
+
+func (rule *ruleWalk) blockedStrings() map[string]bool {
+	record := rule.handler
+	blocked := map[string]bool{}
+	children := make(map[handlerSlot]*handlerNode, len(record.nodes))
+	for _, node := range record.nodes {
+		if node.parent != nil {
+			children[handlerSlot{node.parent, node.key, node.index}] = node
+		}
+		for _, value := range node.object {
+			addRuleString(blocked, value)
+		}
+		for _, value := range node.items {
+			addRuleString(blocked, value)
+		}
+	}
+	// A string delivered anywhere is allowed; past the record budget the rest stay blocked.
+	remaining := maxWalkNodes
+	var allow func(any, int)
+	allow = func(value any, depth int) {
+		remaining--
+		if len(blocked) == 0 || remaining < 0 || depth >= maxWalkDepth {
+			return
+		}
+		switch value := value.(type) {
+		case string:
+			delete(blocked, value)
+		case map[string]any:
+			for _, child := range value {
+				allow(child, depth+1)
+			}
+		case []any:
+			for _, child := range value {
+				allow(child, depth+1)
+			}
+		}
+	}
+	allow(record.delivered, 0)
+	collected := map[*handlerNode]bool{}
+	var beneath func(*handlerNode)
+	beneath = func(node *handlerNode) {
+		if node == nil || collected[node] {
+			return
+		}
+		collected[node] = true
+		for key, value := range node.object {
+			addRuleString(blocked, value)
+			beneath(children[handlerSlot{node, key, -1}])
+		}
+		for index, value := range node.items {
+			addRuleString(blocked, value)
+			beneath(children[handlerSlot{node, "", index}])
+		}
+	}
+	changed := func(old, current any, present bool, slot handlerSlot) {
+		if text, ok := old.(string); ok {
+			if now, same := current.(string); !present || !same || now != text {
+				blocked[text] = true
+			}
+		} else if child := children[slot]; child != nil {
+			if key, ok := ruleIdentity(reflect.ValueOf(current)); !present || !ok || record.nodes[ruleID(key)] != child {
+				beneath(child)
+			}
+		}
+	}
+	compared := map[*handlerNode]bool{}
+	for _, info := range rule.resolved {
+		node := info.node
+		if node == nil || compared[node] {
+			continue
+		}
+		compared[node] = true
+		switch live := info.live.(type) {
+		case map[string]any:
+			for key, old := range node.object {
+				current, present := live[key]
+				changed(old, current, present, handlerSlot{node, key, -1})
+			}
+		case []any:
+			for index, old := range node.items {
+				var current any
+				present := index < len(live)
+				if present {
+					current = live[index]
+				}
+				changed(old, current, present, handlerSlot{node, "", index})
+			}
+		}
+	}
+	return blocked
+}
+
+func addRuleString(set map[string]bool, value any) {
+	if text, ok := value.(string); ok {
+		set[text] = true
+	}
+}
+
+// guardRuleStrings copies only the containers it changes: output nodes can be shared.
+func guardRuleStrings(value any, blocked map[string]bool) (any, bool, bool) {
+	switch value := value.(type) {
+	case string:
+		return value, !blocked[value], false
+	case map[string]any:
+		var out map[string]any
+		for key, child := range value {
+			guarded, keep, changed := guardRuleStrings(child, blocked)
+			if !keep || changed {
+				if out == nil {
+					out = maps.Clone(value)
+				}
+				if keep {
+					out[key] = guarded
+				} else {
+					delete(out, key)
+				}
+			}
+		}
+		if out != nil {
+			return out, true, true
+		}
+	case []any:
+		var out []any
+		for index, child := range value {
+			guarded, keep, changed := guardRuleStrings(child, blocked)
+			if out == nil && (!keep || changed) {
+				out = append(make([]any, 0, len(value)), value[:index]...)
+			}
+			if out != nil && keep {
+				out = append(out, guarded)
+			}
+		}
+		if out != nil {
+			return out, true, true
+		}
+	}
+	return value, true, false
 }
 
 func ruleJSONEqual(live, delivered any) bool {
