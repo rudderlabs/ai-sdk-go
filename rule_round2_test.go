@@ -110,7 +110,7 @@ func TestRound2DirectBoxedSerializerReusesSnapshot(t *testing.T) {
 		}, 1, `{"moved":"safe","state":"before"}`},
 		{"replaced", func(args map[string]any, calls *int) {
 			args["row"] = round2Serialized{calls, "new"}
-		}, 2, `{"row":"new","state":"before"}`},
+		}, 1, `{"state":"before"}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			eachRuleCapture(t, func(t *testing.T, capture bool) {

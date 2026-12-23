@@ -277,6 +277,8 @@ type walk struct {
 	boxes             map[boxedSerializer]boxedOutput
 	boxField          *boxedField
 	fieldBoxes        map[string]*boxedField
+	argumentStructs   map[unsafe.Pointer]reflect.Type
+	argumentBoxes     *boxedField
 	newBoxes          map[boxedSerializer]serializerOutput
 	boxedCopies       map[visit][]boxedSeed
 
@@ -870,6 +872,7 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 	w.recordBoxes = ruleURI
 	if fields && ruleURI {
 		w.fieldBoxes = make(map[string]*boxedField, 2)
+		w.argumentBoxes = &boxedField{containers: make(map[visit]bool)}
 	}
 	resolved, _ := w.strip(v)
 	if consume != nil {
@@ -917,7 +920,7 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 	// so the work is linear in distinct containers. The copies are whole: a later captured value
 	// that reuses one keeps its own budget.
 	shared := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, preserve: true, layouts: w.layouts, layoutsOn: true, recordRuleURI: ruleURI,
-		copies: map[copyKey]copied{}}
+		copies: map[copyKey]copied{}, argumentStructs: w.argumentStructs, argumentBoxes: w.argumentBoxes}
 	hasBoxes := len(w.boxes) != 0
 	for _, field := range w.fieldBoxes {
 		hasBoxes = hasBoxes || len(field.outputs) != 0
@@ -950,6 +953,10 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 		}
 	} else {
 		w.fieldBoxes = nil
+		if args := w.argumentBoxes; args != nil && (len(args.structs) != 0 || len(args.serializers) != 0) {
+			args.containers = nil
+			w.fieldBoxes = map[string]*boxedField{"args": args}
+		}
 	}
 	report := captureReport{value: out, whole: whole, size: size, sizes: sizes, memo: memo, fieldBoxes: w.fieldBoxes, layouts: shared.copiedLayouts}
 	if len(w.boxes) != 0 {
@@ -1670,9 +1677,6 @@ func (w *walk) custom(rv reflect.Value, boxed bool) (out any, handled, keep bool
 				w.omitted = !output.kept
 				return output.value, true, output.kept
 			}
-			if output, seen := w.newBoxes[serializer]; seen {
-				return w.finishCustom(key, false, output.decoded, output.raw), true, true
-			}
 		}
 	}
 	if stable {
@@ -1682,11 +1686,26 @@ func (w *walk) custom(rv reflect.Value, boxed bool) (out any, handled, keep bool
 		if d, seen := w.dumped[key]; seen {
 			return w.finishCustom(key, stable, d.decoded, d.raw), true, true
 		}
-		w.memo[key] = nil
 	}
-	if !stable && boxed && target.Kind() != reflect.Interface && w.rule != nil && w.rule.argStruct && serializer.box.typ == 0 {
+	value := rv
+	if value.Kind() == reflect.Interface && !value.IsNil() {
+		value = value.Elem()
+	}
+	valueType := value.Type()
+	if valueType.Kind() == reflect.Pointer {
+		valueType = valueType.Elem()
+	}
+	dispatch := serializerDispatch{valueType, textOverridesJSON(target)}
+	if w.rule != nil && w.rule.argBoxes != nil && w.rule.argBoxes.serializers[dispatch] &&
+		(!stable || value.Kind() != reflect.Pointer || valueType.Implements(marshalerType) || valueType.Implements(textType)) {
 		w.omitted = true
 		return nil, true, false
+	}
+	if output, seen := w.newBoxes[serializer]; seen {
+		return w.finishCustom(key, false, output.decoded, output.raw), true, true
+	}
+	if stable {
+		w.memo[key] = nil
 	}
 	id := callbackCaller()
 	runningKey := key
@@ -1714,6 +1733,12 @@ func (w *walk) custom(rv reflect.Value, boxed bool) (out any, handled, keep bool
 		captureActive.Unlock()
 	}()
 	decoded, raw := decodeSerializer(target)
+	if w.boxField != nil && w.boxField == w.argumentBoxes {
+		if w.boxField.serializers == nil {
+			w.boxField.serializers = make(map[serializerDispatch]bool)
+		}
+		w.boxField.serializers[dispatch] = true
+	}
 	if w.rule != nil && serializer.box.typ != 0 {
 		if w.newBoxes == nil {
 			w.newBoxes = map[boxedSerializer]serializerOutput{}
@@ -2174,10 +2199,6 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 		visited := 0 // entries reached, a prefix of entries
 		omitted, lead := false, dropped
 		var refused []string
-		var argumentSlots map[string]any
-		if w.resolve && w.rule != nil && w.rule.handler == nil {
-			argumentSlots, _ = w.rule.args[key].(map[string]any)
-		}
 		var written map[string]reflect.Value
 		properties := w.propertyOmissions != nil && w.depth == 1
 		// Entries whose keys are left out still count; with no place in the order they count first.
@@ -2204,11 +2225,14 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 				w.propertySeedHits = 0
 			}
 			if w.fieldBoxes != nil && w.depth == 1 {
-				w.boxField = &boxedField{containers: make(map[visit]bool)}
+				if entry.name == "args" {
+					w.boxField = w.argumentBoxes
+				} else {
+					w.boxField = &boxedField{containers: make(map[visit]bool)}
+				}
 				w.fieldBoxes[entry.name] = w.boxField
 			}
-			snapshot, seeded := argumentSlots[entry.name]
-			if e, keep := w.ruleMapEntry(entry.value, snapshot, seeded); keep && !w.isBytes(e) {
+			if e, keep := w.typed(entry.value, false); keep && !w.isBytes(e) {
 				m[entry.name] = e
 			} else {
 				omitted = true
@@ -2246,6 +2270,11 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 				media, blob = media || m, blob || b
 			}
 			w.cutPayload(m, media, blob)
+		}
+		if w.argumentStructs != nil {
+			if source := w.argumentStructs[rv.UnsafePointer()]; source != nil {
+				w.argumentBoxes.restrictStruct(source, ruleRedactions{drop: w.isBytes(m), payload: markerPayload(m)})
+			}
 		}
 		if !w.resolve && !w.legacy && isBytes(m) {
 			w.omitted = true
@@ -2325,6 +2354,20 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 			m = inlineFree(m)
 		}
 		if w.resolve {
+			if w.boxField != nil && w.boxField == w.argumentBoxes {
+				if w.argumentStructs == nil {
+					w.argumentStructs = make(map[unsafe.Pointer]reflect.Type)
+				}
+				w.argumentStructs[reflect.ValueOf(m).UnsafePointer()] = t
+			}
+			if w.rule != nil && w.rule.argBoxes != nil {
+				redactions := w.rule.argBoxes.structs[t]
+				if redactions.drop {
+					w.omitted = true
+					return nil, false
+				}
+				redactions.payload.strip(w, m)
+			}
 			return m, true
 		}
 		return stripMap(m), true

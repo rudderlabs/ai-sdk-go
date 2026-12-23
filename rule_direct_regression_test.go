@@ -123,7 +123,7 @@ func TestDirectRuleByValueSerializerFailureStaysFailed(t *testing.T) {
 	})
 }
 
-func TestDirectRuleFreshBoxUsesItsOwnSerializer(t *testing.T) {
+func TestDirectRuleUnpairedBoxIsOmitted(t *testing.T) {
 	eachRuleCapture(t, func(t *testing.T, capture bool) {
 		eachSpans(t, func(t *testing.T, spans bool) {
 			oldCalls, freshCalls := 0, 0
@@ -133,8 +133,8 @@ func TestDirectRuleFreshBoxUsesItsOwnSerializer(t *testing.T) {
 				args["row"] = round2Serialized{&freshCalls, "PUBLIC"}
 				return map[string]any{"picked": args}
 			}})
-			if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != `{"row":"PUBLIC"}` || oldCalls != 1 || freshCalls != 1 {
-				t.Errorf("picked = %s, old/fresh serializer calls = %d/%d", got, oldCalls, freshCalls)
+			if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != `{}` || oldCalls != 1 || freshCalls != 0 {
+				t.Errorf("picked = %s, old/fresh serializer calls = %d/%d; want the unpaired value omitted", got, oldCalls, freshCalls)
 			}
 		})
 	})

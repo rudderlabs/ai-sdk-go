@@ -51,7 +51,6 @@ type ruleWalk struct {
 	cutSeed               bool
 	shadow                bool
 	keepArgs              bool
-	argStruct             bool
 	depthCuts             int
 	seedDepth             bool
 }
@@ -97,8 +96,28 @@ type boxedOutput struct {
 }
 
 type boxedField struct {
-	outputs    map[boxedSerializer]boxedOutput
-	containers map[visit]bool
+	outputs     map[boxedSerializer]boxedOutput
+	containers  map[visit]bool
+	structs     map[reflect.Type]ruleRedactions
+	serializers map[serializerDispatch]bool
+}
+
+type serializerDispatch struct {
+	typ  reflect.Type
+	text bool
+}
+
+func (field *boxedField) restrictStruct(typ reflect.Type, redactions ruleRedactions) {
+	if !redactions.drop && redactions.payload == 0 {
+		return
+	}
+	if field.structs == nil {
+		field.structs = make(map[reflect.Type]ruleRedactions)
+	}
+	prior := field.structs[typ]
+	prior.drop = prior.drop || redactions.drop
+	prior.payload |= redactions.payload
+	field.structs[typ] = prior
 }
 
 func (rule *ruleWalk) boxedOutput(id boxedSerializer) (boxedOutput, bool) {
@@ -327,35 +346,6 @@ func (info *ruleValue) rememberRedactions(w *walk, snapshot any) {
 	info.drop = info.drop || redactions.drop
 	info.buffer = info.buffer || redactions.buffer
 	info.payload |= redactions.payload
-}
-
-func (w *walk) ruleMapEntry(source reflect.Value, snapshot any, seeded bool) (any, bool) {
-	if !seeded {
-		return w.typed(source, false)
-	}
-	value := source
-	if value.Kind() == reflect.Interface {
-		value = value.Elem()
-	}
-	if value.Kind() != reflect.Struct || value.CanAddr() {
-		return w.typed(source, false)
-	}
-	if _, custom := customTarget(value); custom {
-		return w.typed(source, false)
-	}
-	previous := w.rule.argStruct
-	w.rule.argStruct = true
-	defer func() { w.rule.argStruct = previous }()
-	captured, keep := w.typed(source, false)
-	if object, ok := captured.(map[string]any); keep && ok {
-		redactions := w.snapshotRedactions(snapshot)
-		if redactions.drop {
-			w.omitted = true
-			return nil, false
-		}
-		redactions.payload.strip(w, object)
-	}
-	return captured, keep
 }
 
 func (w *walk) snapshotRedactions(snapshot any) ruleRedactions {

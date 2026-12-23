@@ -78,7 +78,8 @@ func testRuleCaptureDirect(t *testing.T, capture bool) {
 	interaction.End(EndOptions{})
 	properties := recorder.props(t, event)
 	picked := properties["picked"].(map[string]any)
-	if callsAtReport != 1 || extra != 1 || calls != 1 || picked["new"] != "encoded" || picked["serializer"] != "encoded" || picked["native"] != nil || picked["buffer"] != nil || strings.Contains(mustJSON(picked), "PRIVATE_CANARY") {
+	_, unpaired := picked["new"]
+	if callsAtReport != 1 || extra != 0 || calls != 1 || unpaired || picked["serializer"] != "encoded" || picked["native"] != nil || picked["buffer"] != nil || strings.Contains(mustJSON(picked), "PRIVATE_CANARY") {
 		t.Fatalf("serializer calls report=%d total=%d added=%d or unexpected captured values: %v", callsAtReport, calls, extra, picked)
 	}
 	delete(properties, "picked")
