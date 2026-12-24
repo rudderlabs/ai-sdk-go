@@ -1,9 +1,6 @@
 package rudderstackai
 
-import (
-	"slices"
-	"time"
-)
+import "slices"
 
 // InteractionUsage is a snapshot of model usage and cost for one interaction segment.
 // Optional numbers are nil and optional strings are empty when unknown or not reported.
@@ -72,7 +69,7 @@ func (i *Interaction) Usage() InteractionUsage {
 				}
 			}
 			completeSpanAncestry(calls, i.spanParents)
-			skipped := skippedSpanCalls(calls, float64(time.Now().UnixMilli()))
+			skipped := i.skippedSpanCallsLocked(calls)
 			calls = slices.DeleteFunc(calls, func(call *recordedCall) bool { return skipped[call] })
 		}
 	}

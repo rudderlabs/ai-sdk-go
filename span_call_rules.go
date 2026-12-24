@@ -229,14 +229,18 @@ func skippedSpanCalls(calls []*recordedCall, endedAt float64) map[*recordedCall]
 	return skipped
 }
 
-// The existing interaction lock protects the entire pass; no callbacks or recording occur here.
-func (i *Interaction) filterSpanCallsLocked() {
-	i.completeSpanAncestryLocked()
+func (i *Interaction) skippedSpanCallsLocked(calls []*recordedCall) map[*recordedCall]bool {
 	now := time.Now()
 	if i.eventClock != nil {
 		now = i.eventClock()
 	}
-	skipped := skippedSpanCalls(i.calls, float64(now.UnixMilli()))
+	return skippedSpanCalls(calls, float64(now.UnixMilli()))
+}
+
+// The existing interaction lock protects the entire pass; no callbacks or recording occur here.
+func (i *Interaction) filterSpanCallsLocked() {
+	i.completeSpanAncestryLocked()
+	skipped := i.skippedSpanCallsLocked(i.calls)
 	before := slices.Clone(i.calls)
 	if len(skipped) == 0 {
 		return
