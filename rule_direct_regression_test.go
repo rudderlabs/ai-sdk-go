@@ -46,7 +46,6 @@ func TestDirectRuleOmitsUnwrappedBufferData(t *testing.T) {
 						delete(args, "photo")
 					case "fresh":
 						args["photo"] = map[string]any{"moved": photo["data"], "label": "PUBLIC"}
-						want = `{"label":"PUBLIC","photo":{"label":"PUBLIC"}}`
 					case "shifted":
 						args["photo"] = bytes[1:4]
 					case "buffer_root":

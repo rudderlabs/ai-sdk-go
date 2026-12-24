@@ -4,11 +4,9 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"encoding/json"
-	"hash/maphash"
 	"maps"
 	"math"
 	"math/big"
-	"math/bits"
 	"reflect"
 	"slices"
 	"strconv"
@@ -62,7 +60,6 @@ type ruleWalk struct {
 	depthCuts             int
 	seedDepth             bool
 	blocked               map[string]bool
-	payloadChecks         int
 	payloadPriors         map[visit]any
 }
 
@@ -70,7 +67,7 @@ func captureRuleProperties(properties map[string]any, handler *handlerRecord, se
 	if len(properties) == 0 || handler != nil && handler.exceeded {
 		return map[string]any{}, nil
 	}
-	rule := &ruleWalk{handler: handler, resolved: map[visit]ruleValue{}, payloadChecks: maxWalkNodes}
+	rule := &ruleWalk{handler: handler, resolved: map[visit]ruleValue{}}
 	if handler != nil {
 		rule.captured = map[visit]ruleValue{}
 	}
@@ -121,7 +118,7 @@ type rulePayloadSnapshot struct {
 	uris       map[*byte][sha256.Size]byte
 	containers map[uintptr]weak.Pointer[byte]
 	ranges     []rulePayloadRange
-	bytes      ruleByteIndex
+	hasPayload bool
 	remaining  int
 	exceeded   bool
 }
@@ -129,103 +126,6 @@ type rulePayloadSnapshot struct {
 type rulePayloadRange struct {
 	start, end uintptr
 	owner      weak.Pointer[byte]
-}
-
-const (
-	ruleByteExactLimit = 64
-	ruleByteWindow     = 4
-	ruleByteIndexLimit = 8192
-)
-
-var ruleByteSeed = maphash.MakeSeed()
-
-type ruleByteIndex struct {
-	runs  map[uint64]bool
-	whole uint64
-	large bool
-	cut   bool
-}
-
-func (index *ruleByteIndex) contains(run []byte) bool {
-	_, found := index.runs[maphash.Bytes(ruleByteSeed, run)]
-	return found
-}
-
-func (index *ruleByteIndex) matches(candidate []byte, paired bool, budget *int) bool {
-	if index.cut || index.contains(candidate) {
-		return true
-	}
-	for start := 0; start < len(candidate); {
-		if !index.contains(candidate[start : start+1]) {
-			start++
-			continue
-		}
-		if paired {
-			return true
-		}
-		end := start + 1
-		for end < len(candidate) && index.contains(candidate[end:end+1]) {
-			end++
-		}
-		if (start != 0 || end != len(candidate)) && index.contains(candidate[start:end]) {
-			return true
-		}
-		for lengths := index.whole; lengths != 0; lengths &= lengths - 1 {
-			width := bits.TrailingZeros64(lengths) + 1
-			windows := end - start - width + 1
-			if windows <= 0 {
-				break
-			}
-			*budget -= windows
-			if *budget < 0 {
-				return true
-			}
-			for offset := start; offset+width <= end; offset++ {
-				if index.runs[maphash.Bytes(ruleByteSeed, candidate[offset:offset+width])] {
-					return true
-				}
-			}
-		}
-		if index.large && end-start > ruleByteWindow {
-			matched := true
-			for offset := start; offset+ruleByteWindow <= end; offset++ {
-				if !index.contains(candidate[offset : offset+ruleByteWindow]) {
-					matched = false
-					break
-				}
-			}
-			if matched {
-				return true
-			}
-		}
-		start = end
-	}
-	return false
-}
-
-func ruleByte(value any) (byte, bool) {
-	value = resolvedPayload(value)
-	rv := reflect.ValueOf(value)
-	var number float64
-	switch rv.Kind() {
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		number = float64(rv.Int())
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		number = float64(rv.Uint())
-	case reflect.Float32, reflect.Float64:
-		number = rv.Float()
-	default:
-		decimal, ok := value.(json.Number)
-		if !ok {
-			return 0, false
-		}
-		var err error
-		number, err = decimal.Float64()
-		if err != nil {
-			return 0, false
-		}
-	}
-	return byte(number), number >= 0 && number <= 255 && number == math.Trunc(number)
 }
 
 func (snapshot *rulePayloadSnapshot) record(text string) {
@@ -236,6 +136,7 @@ func (snapshot *rulePayloadSnapshot) record(text string) {
 }
 
 func (snapshot *rulePayloadSnapshot) recordHash(key [sha256.Size]byte) {
+	snapshot.hasPayload = true
 	if snapshot.strings == nil {
 		snapshot.strings = make(map[[sha256.Size]byte]bool)
 	}
@@ -297,73 +198,25 @@ func (w *walk) recordPayload(value any, depth int) {
 		snapshot.exceeded = true
 		return
 	}
+	snapshot.hasPayload = true
 	snapshot.remaining--
 	switch child := value.(type) {
 	case string:
 		snapshot.record(child)
-	case []byte:
-		snapshot.recordBytes(child)
-	case byteArray:
-		snapshot.recordBytes(child)
 	case map[string]any:
 		for _, entry := range child {
 			w.recordPayload(entry, depth+1)
 		}
 	case []any:
+		if isBufferData(child) {
+			return
+		}
 		if len(child) > snapshot.remaining {
 			snapshot.exceeded = true
 			return
 		}
-		var run []byte
 		for _, entry := range child {
-			if snapshot.exceeded || snapshot.remaining == 0 {
-				snapshot.exceeded = true
-				return
-			}
-			current, ok := ruleByte(entry)
-			if ok {
-				snapshot.remaining--
-				run = append(run, current)
-				continue
-			}
-			snapshot.recordBytes(run)
-			run = run[:0]
 			w.recordPayload(entry, depth+1)
-		}
-		snapshot.recordBytes(run)
-	}
-}
-
-func (snapshot *rulePayloadSnapshot) recordBytes(data []byte) {
-	index := &snapshot.bytes
-	if len(data) == 0 || index.cut {
-		return
-	}
-	if index.runs == nil {
-		index.runs = make(map[uint64]bool)
-	}
-	limit := len(data)
-	if limit > ruleByteExactLimit {
-		limit, index.large = ruleByteWindow, true
-	} else {
-		index.whole |= 1 << (limit - 1)
-	}
-	for width := 1; width <= limit; width++ {
-		for start := 0; start+width <= len(data); start++ {
-			key := maphash.Bytes(ruleByteSeed, data[start:start+width])
-			whole := width == len(data)
-			if wasWhole, found := index.runs[key]; found {
-				if whole && !wasWhole {
-					index.runs[key] = true
-				}
-				continue
-			}
-			if len(index.runs) >= ruleByteIndexLimit || snapshot.remaining == 0 {
-				index.cut = true
-				return
-			}
-			snapshot.remaining--
-			index.runs[key] = whole
 		}
 	}
 }
@@ -431,20 +284,26 @@ func (rule *ruleWalk) payloadSnapshots() (snapshots [2]*rulePayloadSnapshot) {
 
 func (rule *ruleWalk) keepPayloadRestrictions(value any) (any, bool) {
 	snapshots := rule.payloadSnapshots()
-	var hasStrings, hasBytes bool
+	var hasStrings bool
 	for _, snapshot := range snapshots {
 		if snapshot != nil {
 			if snapshot.exceeded {
 				return nil, false
 			}
 			hasStrings = hasStrings || len(snapshot.strings) != 0
-			hasBytes = hasBytes || snapshot.bytes.runs != nil
 		}
 	}
-	if !hasBytes && !hasStrings {
+	if len(rule.payloadPriors) == 0 && !hasStrings {
 		return value, true
 	}
-	out, keep, _ := guardRuleValues(value, nil, rule.payloadPriors, func(value, prior any) (any, bool, bool) {
+	remaining := maxWalkNodes
+	out, keep, _ := guardRuleValues(value, nil, rule.payloadPriors, &remaining, func(value, prior any) (any, bool, bool) {
+		if _, missing := prior.(missingRulePrior); missing {
+			return nil, false, false
+		}
+		if _, wasNull := prior.(nullRulePrior); wasNull {
+			return nil, true, value != nil
+		}
 		switch child := value.(type) {
 		case string:
 			if hasStrings {
@@ -454,90 +313,48 @@ func (rule *ruleWalk) keepPayloadRestrictions(value any) (any, bool) {
 				}
 			}
 		case []any:
-			previous, paired := prior.([]any)
-			if hasBytes && rule.restrictedBytes(child, snapshots, prior != nil) {
-				if !paired {
-					return nil, false, false
-				}
-				prefix := 0
-				for prefix < min(len(child), len(previous)) && ruleJSONEqual(child[prefix], previous[prefix]) {
-					prefix++
-				}
-				kept := child[:prefix:prefix]
-				for _, current := range child[prefix:] {
-					if prefix == len(previous) {
-						break
-					}
-					if text, ok := current.(string); ok && previous[prefix] == text {
-						kept = append(kept, current)
-						prefix++
-					}
-				}
-				return kept, true, len(kept) != len(child)
+			if prior != nil {
+				_, paired := prior.([]any)
+				return child, paired, false
+			}
+		case map[string]any:
+			if prior != nil {
+				_, paired := prior.(map[string]any)
+				return child, paired, false
 			}
 		}
 		return value, true, false
 	})
-	return out, keep && rule.payloadChecks >= 0
-}
-
-func (rule *ruleWalk) restrictedBytes(list []any, snapshots [2]*rulePayloadSnapshot, paired bool) bool {
-	rule.payloadChecks -= len(list)
-	if rule.payloadChecks < 0 {
-		return true
-	}
-	check := func(candidate []byte) bool {
-		if len(candidate) == 0 {
-			return false
-		}
-		for _, snapshot := range snapshots {
-			if snapshot == nil || snapshot.bytes.runs == nil {
-				continue
-			}
-			rule.payloadChecks -= len(candidate)
-			if rule.payloadChecks < 0 || snapshot.bytes.matches(candidate, paired, &rule.payloadChecks) {
-				return true
-			}
-		}
-		return false
-	}
-	var candidate []byte
-	for _, entry := range list {
-		if current, ok := ruleByte(entry); ok {
-			candidate = append(candidate, current)
-			continue
-		}
-		if check(candidate) {
-			return true
-		}
-		candidate = candidate[:0]
-	}
-	return check(candidate)
+	return out, keep
 }
 
 func (rule *ruleWalk) restrictedContainer(key visit) bool {
-	start, end := ruleSliceRange(key)
-	end = max(end, start+1)
 	for _, snapshot := range rule.payloadSnapshots() {
-		if snapshot == nil {
-			continue
-		}
-		if snapshot.containers[start].Value() != nil {
+		if snapshot != nil && snapshot.restrictedContainer(key) {
 			return true
 		}
-		index, _ := slices.BinarySearchFunc(snapshot.ranges, start, func(current rulePayloadRange, start uintptr) int {
-			if current.end <= start {
-				return -1
-			}
-			return 0
-		})
-		for _, current := range snapshot.ranges[index:] {
-			if current.start >= end {
-				break
-			}
-			if current.owner.Value() != nil {
-				return true
-			}
+	}
+	return false
+}
+
+func (snapshot *rulePayloadSnapshot) restrictedContainer(key visit) bool {
+	start, end := ruleSliceRange(key)
+	end = max(end, start+1)
+	if snapshot.containers[start].Value() != nil {
+		return true
+	}
+	index, _ := slices.BinarySearchFunc(snapshot.ranges, start, func(current rulePayloadRange, start uintptr) int {
+		if current.end <= start {
+			return -1
+		}
+		return 0
+	})
+	for _, current := range snapshot.ranges[index:] {
+		if current.start >= end {
+			break
+		}
+		if current.owner.Value() != nil {
+			return true
 		}
 	}
 	return false
@@ -1195,7 +1012,7 @@ func (w *walk) copyRuleValue(value reflect.Value, info ruleValue) (any, bool) {
 	}
 	if keep && info.prior.seeded {
 		for _, snapshot := range w.rule.payloadSnapshots() {
-			if snapshot != nil && snapshot.bytes.runs != nil {
+			if snapshot != nil && snapshot.hasPayload {
 				if key, stable := ruleIdentity(reflect.ValueOf(out)); stable {
 					if w.rule.payloadPriors == nil {
 						w.rule.payloadPriors = make(map[visit]any)
@@ -1674,24 +1491,30 @@ func addRuleString(set map[string]bool, value any) {
 }
 
 func guardRuleStrings(value any, blocked func(string) bool) (any, bool, bool) {
-	return guardRuleValues(value, nil, nil, func(value, _ any) (any, bool, bool) {
+	return guardRuleValues(value, nil, nil, nil, func(value, _ any) (any, bool, bool) {
 		text, ok := value.(string)
 		return value, !ok || !blocked(text), false
 	})
 }
 
 type missingRulePrior struct{}
+type nullRulePrior struct{}
 
 func ruleChildPrior(prior, child any, found bool) any {
-	if prior != nil && (!found || child == nil) {
-		return missingRulePrior{}
+	if prior != nil {
+		if !found {
+			return missingRulePrior{}
+		}
+		if child == nil {
+			return nullRulePrior{}
+		}
 	}
 	return child
 }
 
 // guardRuleValues copies only the containers it changes: output nodes can be shared.
-func guardRuleValues(value, prior any, priors map[visit]any, guard func(any, any) (any, bool, bool)) (any, bool, bool) {
-	if len(priors) != 0 {
+func guardRuleValues(value, prior any, priors map[visit]any, remaining *int, guard func(any, any) (any, bool, bool)) (any, bool, bool) {
+	if prior == nil && len(priors) != 0 {
 		if key, stable := ruleIdentity(reflect.ValueOf(value)); stable {
 			if known, found := priors[key]; found {
 				prior = known
@@ -1708,7 +1531,7 @@ func guardRuleValues(value, prior any, priors map[visit]any, guard func(any, any
 		var out map[string]any
 		for key, child := range value {
 			old, found := previous[key]
-			guarded, keep, changed := guardRuleValues(child, ruleChildPrior(prior, old, found), priors, guard)
+			guarded, keep, changed := guardRuleValues(child, ruleChildPrior(prior, old, found), priors, remaining, guard)
 			if !keep || changed {
 				if out == nil {
 					out = maps.Clone(value)
@@ -1724,14 +1547,24 @@ func guardRuleValues(value, prior any, priors map[visit]any, guard func(any, any
 			return out, true, true
 		}
 	case []any:
-		previous, _ := prior.([]any)
+		previous, seeded := prior.([]any)
 		var out []any
+		next := 0
 		for index, child := range value {
 			var old any
-			if index < len(previous) {
-				old = previous[index]
+			paired := !seeded
+			for seeded && next < len(previous) && *remaining > 0 {
+				*remaining--
+				old = previous[next]
+				paired = len(value) == len(previous) && ruleJSONNumber(resolvedPayload(child)) == "" || ruleListEntryMatches(child, old)
+				if paired || len(value) <= len(previous) {
+					next++
+				}
+				if paired || len(value) >= len(previous) {
+					break
+				}
 			}
-			guarded, keep, changed := guardRuleValues(child, ruleChildPrior(prior, old, index < len(previous)), priors, guard)
+			guarded, keep, changed := guardRuleValues(child, ruleChildPrior(prior, old, paired), priors, remaining, guard)
 			if out == nil && (!keep || changed) {
 				out = append(make([]any, 0, len(value)), value[:index]...)
 			}
@@ -1744,6 +1577,19 @@ func guardRuleValues(value, prior any, priors map[visit]any, guard func(any, any
 		}
 	}
 	return value, true, changed
+}
+
+func ruleListEntryMatches(live, prior any) bool {
+	switch live.(type) {
+	case map[string]any:
+		_, ok := prior.(map[string]any)
+		return ok
+	case []any:
+		_, ok := prior.([]any)
+		return ok
+	default:
+		return ruleJSONEqual(resolvedPayload(live), resolvedPayload(prior))
+	}
 }
 
 func ruleJSONEqual(live, delivered any) bool {

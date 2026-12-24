@@ -2,8 +2,59 @@ package rudderstackai
 
 import (
 	"encoding/json"
+	"math/rand"
 	"testing"
 )
+
+func TestDirectRuleKeepsOrdinaryListsBesideLargeImage(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			for _, change := range []string{"unchanged", "app_append", "rule_attach"} {
+				t.Run(change, func(t *testing.T) {
+					data := make([]byte, 20_000)
+					_, _ = rand.New(rand.NewSource(1)).Read(data)
+					args := map[string]any{
+						"bbox": []int{10, 20, 90, 120}, "list": []any{"PUBLIC"},
+						"media": map[string]any{"type": "image", "data": data}, "empty": nil,
+					}
+					got := byteRunRule(t, capture, spans, args, func(args map[string]any, _ any) map[string]any {
+						if change == "rule_attach" {
+							args["added"] = []int{int(data[0]), int(data[1]), int(data[2])}
+							args["empty"] = args["added"]
+						}
+						return map[string]any{"bbox": args["bbox"], "rgb": []int{255, 255, 255}, "picked": args}
+					}, func() {
+						if change != "app_append" {
+							return
+						}
+						list := args["list"].([]any)
+						for _, value := range data[:7] {
+							list = append(list, int(value))
+						}
+						args["list"] = list
+						delete(args, "media")
+					})
+					picked, _ := got["picked"].(map[string]any)
+					if added, ok := picked["added"]; ok {
+						t.Errorf("picked contains unsnapshotted list %v", added)
+					}
+					if value, ok := picked["empty"]; !ok || value != nil {
+						t.Errorf("picked.empty = %v (present: %t), want null", value, ok)
+					}
+					for key, want := range map[string]string{"bbox": `[10,20,90,120]`, "rgb": `[255,255,255]`, "list": `["PUBLIC"]`} {
+						value := got[key]
+						if key == "list" {
+							value = picked[key]
+						}
+						if actual := mustJSON(value); actual != want {
+							t.Errorf("%s = %s, want %s", key, actual, want)
+						}
+					}
+				})
+			}
+		})
+	})
+}
 
 func TestDirectRuleKeepsBoundingBoxBesideImage(t *testing.T) {
 	eachRuleCapture(t, func(t *testing.T, capture bool) {
@@ -34,6 +85,30 @@ func TestDirectRuleWithholdsBytesAppendedAfterPublicLabel(t *testing.T) {
 			})
 			if got := mustJSON(got["picked"]); got != `{"list":["PUBLIC"]}` {
 				t.Errorf("picked = %s", got)
+			}
+		})
+	})
+}
+
+func TestDirectRuleKeepsLiveNumericSelectionOutsideSnapshot(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			data := []byte("PRIVATE")
+			args := map[string]any{"list": []int{10, 20, 90, 120}, "media": map[string]any{"type": "image", "data": data}}
+			got := byteRunRule(t, capture, spans, args, func(args map[string]any, _ any) map[string]any {
+				selected := args["added"]
+				args["list"] = args["list"].([]int)[1:]
+				return map[string]any{"picked": args, "fresh": map[string]any{"selected": selected}, "selected": selected}
+			}, func() {
+				args["added"] = []int{int(data[1]), int(data[2]), int(data[3])}
+			})
+			for key, want := range map[string]string{
+				"picked": `{"list":[20,90,120],"media":{"type":"image"}}`,
+				"fresh":  `{"selected":[82,73,86]}`, "selected": `[82,73,86]`,
+			} {
+				if actual := mustJSON(got[key]); actual != want {
+					t.Errorf("%s = %s, want %s", key, actual, want)
+				}
 			}
 		})
 	})

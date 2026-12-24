@@ -84,7 +84,7 @@ func TestToolRuleByteMarkerReplacedByString(t *testing.T) {
 			part["mime_type"], part["data"] = "image/png", "PRIVATE_CANARY"
 			return map[string]any{"part": part}
 		})
-		if got, want := mustJSON(props["part"]), `{"mime_type":"image/png"}`; got != want {
+		if got, want := mustJSON(props["part"]), `{}`; got != want {
 			t.Errorf("part = %s, want %s", got, want)
 		}
 	})
