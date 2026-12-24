@@ -4,7 +4,7 @@ go 1.26.12
 
 require (
 	github.com/anthropics/anthropic-sdk-go/v2 v2.0.0
-	github.com/rudderlabs/ai-sdk-go v0.22.0 // x-release-please-version
+	github.com/rudderlabs/ai-sdk-go v0.22.1 // x-release-please-version
 	github.com/rudderlabs/analytics-go/v4 v4.5.1
 )
 
