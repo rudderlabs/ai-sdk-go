@@ -54,11 +54,6 @@ func (i *Interaction) Usage() InteractionUsage {
 	defer i.mu.Unlock()
 	calls := append(slices.Clone(i.calls), i.overflow...)
 	if !i.ended {
-		for index, call := range calls[:len(i.calls)] {
-			if call.pricingOriginal != nil {
-				calls[index] = call.pricingOriginal
-			}
-		}
 		if slices.ContainsFunc(calls, isSkippableSpanCall) {
 			for index, call := range calls {
 				if call.spanSource != nil {
