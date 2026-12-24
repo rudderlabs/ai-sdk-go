@@ -43,14 +43,19 @@ func TestRuleSnapshotIntersection(t *testing.T) {
 					var want, second string
 					got := byteRunRule(t, capture, spans, args, func(args map[string]any, _ any) map[string]any {
 						selected := rows[1]
-						second = mustJSON(selected)
 						args["rows"] = scenario.edit(rows)
 						expected := args["rows"].([]any)
 						if scenario.want != nil {
 							expected = scenario.want(expected)
 						}
 						want = mustJSON(expected)
-						if scenario.name != "typed-changes" {
+						// A row returned on its own is intersected too: edited values are omitted.
+						switch scenario.name {
+						case "typed-changes":
+							second = mustJSON(map[string]any{"id": "b", "bbox": []int{20, 120}})
+						case "swap-mask":
+							second = mustJSON(map[string]any{"bbox": []int{10, 20, 90, 120}})
+						default:
 							second = mustJSON(selected)
 						}
 						return map[string]any{"picked": args, "second": selected}

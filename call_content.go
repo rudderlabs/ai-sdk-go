@@ -524,8 +524,7 @@ func (w *walk) strip(v any) (out any, keep bool) {
 			mime := "data:" + m[1]
 			if w.rulePayloads != nil {
 				w.payloadHits++
-				mime = strings.Clone(mime)
-				w.rulePayloads.recordURI(x[len(m[0]):], mime)
+				w.rulePayloads.recordText(x[len(m[0]):])
 			}
 			return mime, true
 		}
@@ -990,7 +989,11 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 				w.fieldBoxes[name].intersect = shared.payloadCopies[ruleContainerID(root)]
 			}
 		}
-		if !hasBoxes {
+		intersect := false
+		for _, field := range w.fieldBoxes {
+			intersect = intersect || field.intersect
+		}
+		if !hasBoxes && !intersect {
 			for _, field := range w.fieldBoxes {
 				field.containers = nil
 			}
@@ -1012,7 +1015,7 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 	}
 	if shared.rulePayloads != nil {
 		if len(shared.payloadCopies) != 0 {
-			shared.rulePayloads.recordOrigins(w.memo, shared.copies, shared.payloadCopies)
+			shared.rulePayloads.recordOrigins(w.memo, shared.copies)
 		}
 		shared.rulePayloads.finish()
 	}
@@ -2006,11 +2009,15 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 			key, stable = ruleIdentity(rv)
 		}
 		if stable {
-			if w.boxField != nil && w.boxField.containers != nil && ruleContainer(rv) {
-				w.boxField.containers[ruleID(key)] = true
-			}
+			mark := w.boxField != nil && w.boxField.containers != nil && ruleContainer(rv)
 			if value, seen := w.lookupMemoIn(memo, key); seen {
+				if mark {
+					w.boxField.reach(rv.Interface())
+				}
 				return value, true
+			}
+			if mark {
+				w.boxField.containers[ruleID(key)] = true
 			}
 		}
 	}

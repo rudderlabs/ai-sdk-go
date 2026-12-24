@@ -64,7 +64,7 @@ type ruleWalk struct {
 	blocked               map[string]bool
 	roots                 map[visit]any
 	liveContainers        map[visit]any
-	payloadPriors         map[visit]ruleProjectionPrior
+	payloadPriors         map[visit]any
 	origins               map[ruleObjectID]ruleObjectID
 }
 
@@ -88,23 +88,64 @@ func captureRuleProperties(properties map[string]any, handler *handlerRecord, se
 				rule.resultBoxes = seeds[1].boxes
 			}
 			for _, seed := range seeds {
-				if seed.boxes != nil && seed.boxes.intersect {
-					root := reflect.ValueOf(seed.ruleRoot)
-					key, stable := ruleIdentity(root)
-					if prior, present := seed.memo[key]; stable && present && liveRuleContainer(root) {
-						if rule.roots == nil {
-							rule.roots = make(map[visit]any)
-							rule.liveContainers = make(map[visit]any)
-						}
-						if _, exists := rule.roots[key]; !exists {
-							rule.roots[key] = prior
-						}
-					}
-				}
+				rule.intersectCaptured(seed)
 			}
 		}
 	}
 	return captureProperties(properties, rule, seeds)
+}
+
+// intersectCaptured marks every plain container of a snapshot that held a stripped payload, and
+// its root, for intersection wherever the rule returns it. The argument snapshot wins.
+func (rule *ruleWalk) intersectCaptured(seed captureSeed) {
+	if seed.boxes == nil || !seed.boxes.intersect {
+		return
+	}
+	add := func(key visit) {
+		if _, exists := rule.roots[key]; exists {
+			return
+		}
+		prior, present := rule.args[key]
+		if !present {
+			prior = seed.memo[key]
+		}
+		if rule.roots == nil {
+			rule.roots = make(map[visit]any)
+			rule.liveContainers = make(map[visit]any)
+		}
+		rule.roots[key] = prior
+	}
+	for key := range seed.memo {
+		// A combined report's memo holds both fields; containers says which this one reached.
+		if (key.typ == ruleMapType || key.typ == ruleListType) && (seed.boxes.containers == nil || seed.boxes.containers[ruleID(key)]) {
+			add(key)
+		}
+	}
+	root := reflect.ValueOf(seed.ruleRoot)
+	if key, stable := ruleIdentity(root); stable && liveRuleContainer(root) {
+		if _, present := seed.memo[key]; present {
+			add(key)
+		}
+	}
+}
+
+// reach records the plain containers under one that another field already resolved.
+func (field *boxedField) reach(value any) {
+	id := ruleContainerID(value)
+	if id.address == 0 || field.containers[id] {
+		return
+	}
+	field.containers[id] = true
+	switch value := value.(type) {
+	case map[string]any:
+		for _, child := range value {
+			field.reach(child)
+		}
+	case []any:
+		for _, child := range value {
+			field.reach(child)
+		}
+	}
 }
 
 type boxedID struct {
@@ -135,13 +176,10 @@ type boxedField struct {
 }
 
 type rulePayloadSnapshot struct {
-	uris       map[*byte]ruleTextID
-	shortURIs  map[ruleTextID]string
 	text       map[ruleTextID]bool
 	containers map[uintptr]weak.Pointer[byte]
 	ranges     []rulePayloadRange
 	origins    map[ruleObjectID]ruleObjectID
-	stripped   map[ruleObjectID]bool
 	remaining  int
 	exceeded   bool
 }
@@ -158,21 +196,6 @@ func ruleText(text string) ruleTextID {
 type rulePayloadRange struct {
 	start, end uintptr
 	owner      weak.Pointer[byte]
-}
-
-func (snapshot *rulePayloadSnapshot) recordURI(text, mime string) {
-	if snapshot.uris == nil {
-		snapshot.uris = make(map[*byte]ruleTextID)
-	}
-	id := ruleText(text)
-	snapshot.uris[unsafe.StringData(mime)] = id
-	if len(text) != 0 && len(text) <= 32 && snapshot.shortURIs[id] == "" {
-		if snapshot.shortURIs == nil {
-			snapshot.shortURIs = make(map[ruleTextID]string)
-		}
-		snapshot.shortURIs[id] = strings.Clone(text)
-	}
-	snapshot.recordText(text)
 }
 
 func (snapshot *rulePayloadSnapshot) recordText(text string) {
@@ -278,7 +301,7 @@ func (snapshot *rulePayloadSnapshot) recordContainer(key visit) {
 	snapshot.containers[uintptr(key.ptr)] = weak.Make((*byte)(key.ptr))
 }
 
-func (snapshot *rulePayloadSnapshot) recordOrigins(memo map[visit]any, copies map[copyKey]copied, payloads map[ruleObjectID]bool) {
+func (snapshot *rulePayloadSnapshot) recordOrigins(memo map[visit]any, copies map[copyKey]copied) {
 	sources := make(map[ruleObjectID]ruleObjectID)
 	for source, value := range memo {
 		if id := ruleContainerID(value); id.address != 0 && (source.typ.Kind() == reflect.Map || source.typ.Kind() == reflect.Slice) {
@@ -286,17 +309,10 @@ func (snapshot *rulePayloadSnapshot) recordOrigins(memo map[visit]any, copies ma
 		}
 	}
 	snapshot.origins = make(map[ruleObjectID]ruleObjectID)
-	snapshot.stripped = make(map[ruleObjectID]bool)
 	for key, value := range copies {
 		id := ruleContainerID(value.out)
-		if id.address != 0 {
-			input := ruleID(key.visit)
-			if source := sources[input]; source.address != 0 {
-				snapshot.origins[id] = source
-			}
-			if payloads[input] {
-				snapshot.stripped[id] = true
-			}
+		if source := sources[ruleID(key.visit)]; id.address != 0 && source.address != 0 {
+			snapshot.origins[id] = source
 		}
 	}
 }
@@ -345,8 +361,7 @@ func (rule *ruleWalk) keepPayloadRestrictions(value any) (any, bool) {
 	out, keep, _ := transformRuleValues(value, func(value any) (any, bool, bool, bool) {
 		key, _ := ruleIdentity(reflect.ValueOf(value))
 		if prior, present := rule.payloadPriors[key]; present {
-			projection.selection = prior.selection
-			out, keep := projection.intersect(value, prior.value)
+			out, keep := projection.intersect(value, prior)
 			return out, keep, true, false
 		}
 		if text, ok := value.(string); ok {
@@ -388,40 +403,6 @@ func (snapshot *rulePayloadSnapshot) restrictedContainer(key visit) bool {
 			break
 		}
 		if current.owner.Value() != nil {
-			return true
-		}
-	}
-	return false
-}
-
-func (rule *ruleWalk) restoreRestrictedURI(live any, mime string) (any, bool) {
-	for _, snapshot := range rule.payloadSnapshots() {
-		if snapshot != nil {
-			if original, found := snapshot.uris[unsafe.StringData(mime)]; found {
-				text, ok := live.(string)
-				if ok && (text == mime || ruleText(text) == original || text != "" && text == snapshot.shortURIs[original]) {
-					return mime, true
-				}
-				return nil, false
-			}
-		}
-	}
-	return live, true
-}
-
-func (rule *ruleWalk) strippedSelection(value any) bool {
-	id := ruleContainerID(value)
-	for _, snapshot := range rule.payloadSnapshots() {
-		if snapshot != nil && snapshot.stripped[id] {
-			return true
-		}
-	}
-	return false
-}
-
-func (rule *ruleWalk) hasRestrictedURI() bool {
-	for _, snapshot := range rule.payloadSnapshots() {
-		if snapshot != nil && len(snapshot.uris) != 0 {
 			return true
 		}
 	}
@@ -1089,50 +1070,19 @@ func (w *walk) copyRuleValue(value reflect.Value, info ruleValue) (any, bool) {
 			info.payload.strip(w, object)
 		}
 	}
-	if keep && info.prior.seeded && !projecting && !info.project && w.rule.hasRestrictedURI() {
-		out, keep = w.rule.restoreRuleURIs(out, info.prior.value)
-	}
-	if keep && (info.project || info.prior.seeded && !projecting && w.rule.strippedSelection(prior)) {
+	if keep && info.project {
 		out = identifiableRuleOutput(out)
 		if key, stable := ruleIdentity(reflect.ValueOf(out)); stable {
 			if w.rule.payloadPriors == nil {
-				w.rule.payloadPriors = make(map[visit]ruleProjectionPrior)
+				w.rule.payloadPriors = make(map[visit]any)
 			}
-			w.rule.payloadPriors[key] = ruleProjectionPrior{prior, !info.project}
+			w.rule.payloadPriors[key] = prior
 		}
 	}
 	if key, ok := ruleIdentity(reflect.ValueOf(out)); keep && ok && info.node != nil {
 		w.rule.captured[key] = info
 	}
 	return out, keep
-}
-
-func (rule *ruleWalk) restoreRuleURIs(live, prior any) (any, bool) {
-	switch previous := prior.(type) {
-	case map[string]any:
-		if current, ok := live.(map[string]any); ok {
-			for key, child := range current {
-				if restored, keep := rule.restoreRuleURIs(child, previous[key]); keep {
-					current[key] = restored
-				} else {
-					delete(current, key)
-				}
-			}
-		}
-	case []any:
-		if current, ok := live.([]any); ok && len(current) == len(previous) {
-			for index, child := range current {
-				restored, keep := rule.restoreRuleURIs(child, previous[index])
-				if !keep {
-					return nil, false
-				}
-				current[index] = restored
-			}
-		}
-	case string:
-		return rule.restoreRestrictedURI(live, previous)
-	}
-	return live, true
 }
 
 func identifiableRuleOutput(value any) any {
@@ -1632,12 +1582,6 @@ type ruleProjection struct {
 	remaining int
 	seed      maphash.Seed
 	hashes    map[ruleObjectID]uint64
-	selection bool
-}
-
-type ruleProjectionPrior struct {
-	value     any
-	selection bool
 }
 
 func (projection *ruleProjection) intersect(live, prior any) (any, bool) {
@@ -1667,9 +1611,6 @@ func (projection *ruleProjection) intersect(live, prior any) (any, bool) {
 		}
 		return projection.list(live, previous), true
 	default:
-		if projection.selection {
-			return live, true
-		}
 		switch live.(type) {
 		case nil, bool, string:
 			return live, live == prior
