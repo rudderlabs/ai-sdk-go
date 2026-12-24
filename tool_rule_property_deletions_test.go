@@ -327,6 +327,7 @@ func TestToolRulePropertyDoesNotCopyReportedBytes(t *testing.T) {
 
 // E1: a deletion at the root of a graph that shares one child per level costs linear work.
 func TestToolRuleDeletionInSharedGraphIsLinear(t *testing.T) {
+	smallBudget(t)
 	const levels = 20
 	eachSpans(t, func(t *testing.T, spans bool) {
 		setupAI(t, WithEmitSpans(spans))

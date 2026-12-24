@@ -190,6 +190,7 @@ func (value rejectedRuleProperty) MarshalJSON() ([]byte, error) {
 }
 
 func TestObservedRuleRejectedBagSkipsEncoding(t *testing.T) {
+	smallBudget(t)
 	eachRuleCapture(t, func(t *testing.T, capture bool) {
 		setupAI(t, WithEmitSpans(true))
 		calls, propertiesCalls := 0, 0
