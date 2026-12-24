@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -150,36 +149,25 @@ func TestObservedRuleSliceViews(t *testing.T) {
 }
 
 func TestDirectRuleRepeatedSnapshotClassification(t *testing.T) {
-	setupAI(t, WithEmitSpans(true), WithCaptureContent(true), WithEventRules(EventRules{Tools: map[string]ToolEventRule{
-		"lookup": {Event: "looked_up", Properties: func(args map[string]any, _ any) map[string]any {
-			return map[string]any{"picked": args["items"]}
-		}},
-	}}))
-	const width = 6000
-	shared := make(map[string]any, width)
-	for index := range width {
-		shared[fmt.Sprint(index)] = strings.Repeat("x", 8)
+	w := &walk{rule: &ruleWalk{}}
+	shared := map[string]any{"type": "image"}
+	var first ruleValue
+	first.rememberRedactions(w, shared)
+	if first.payload&ruleMedia == 0 {
+		t.Fatal("initial classification did not identify an image")
 	}
-	measure := func(aliases int) time.Duration {
-		items := make([]any, width)
-		for index := range aliases {
-			items[index] = shared
+	delete(shared, "type")
+	for index := range 6000 {
+		var alias ruleValue
+		alias.rememberRedactions(w, shared)
+		if alias.ruleRedactions != first.ruleRedactions {
+			t.Fatalf("alias %d recomputed the classification: %+v", index, alias.ruleRedactions)
 		}
-		_, interaction := StartInteraction(t.Context(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
-		interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: map[string]any{"items": items}})
-		start := time.Now()
-		interaction.RecordToolResult("t", ToolResult{Error: Ptr(false), Result: true})
-		elapsed := time.Since(start)
-		interaction.End(EndOptions{})
-		return elapsed
 	}
-	control, repeated := measure(1), measure(width)
-	for range 2 {
-		control = min(control, measure(1))
-		repeated = min(repeated, measure(width))
-	}
-	if repeated > 8*control+100*time.Millisecond {
-		t.Errorf("classifying %d aliases took %s vs %s for one alias", width, repeated, control)
+	var distinct ruleValue
+	distinct.rememberRedactions(w, map[string]any{})
+	if distinct.payload != 0 || len(w.rule.redactions) != 2 {
+		t.Errorf("wanted a separate classification for the distinct object, got %+v with %d cache entries", distinct.ruleRedactions, len(w.rule.redactions))
 	}
 }
 
