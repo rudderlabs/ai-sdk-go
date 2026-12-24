@@ -2155,6 +2155,9 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 				item = item.Elem()
 			}
 			if !w.resolve && binaryItem(item) {
+				if w.rulePayloads != nil {
+					w.recordPayload(item.Interface(), 0)
+				}
 				if w.layoutsOn {
 					skips = append(skips, len(list))
 				}
