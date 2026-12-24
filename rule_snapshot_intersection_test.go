@@ -155,16 +155,26 @@ func TestRuleSnapshotIntersection(t *testing.T) {
 				}
 			})
 			t.Run("H", func(t *testing.T) {
+				// 1,024 references to one data URI: the snapshot kept for the rejected rule must not grow with them.
+				payload := "data:image/png;base64," + strings.Repeat("A", 1<<10)
 				photos := make([]any, 1024)
-				payload := "data:image/png;base64," + strings.Repeat("A", 1<<20)
 				for index := range photos {
 					photos[index] = payload
 				}
 				calls := 0
-				rec := combinedSnapshotRule(t, capture, spans, map[string]any{"photos": photos}, ToolEventRule{
+				rec := setupAI(t, WithCaptureContent(capture), WithEmitSpans(spans), WithEventRules(EventRules{Tools: map[string]ToolEventRule{"lookup": {
+					Event:      "looked_up",
 					When:       func(map[string]any, any) bool { calls++; return false },
 					Properties: func(map[string]any, any) map[string]any { t.Error("Properties ran after rejection"); return nil },
-				})
+				}}}))
+				_, interaction := StartInteraction(t.Context(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+				interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: map[string]any{"photos": photos}})
+				kept := interaction.toolsByID["t"].argsContent.boxes.payloads
+				if len(kept.text) != 1 || len(kept.containers)+len(kept.ranges) > 16 {
+					t.Errorf("snapshot keeps %d texts, %d containers", len(kept.text), len(kept.containers)+len(kept.ranges))
+				}
+				interaction.RecordToolResult("t", ToolResult{Result: "done", Error: Ptr(false)})
+				interaction.End(EndOptions{})
 				if calls != 1 || len(rec.named("looked_up")) != 0 {
 					t.Errorf("When calls = %d; want one call and no event", calls)
 				}
