@@ -281,6 +281,10 @@ type walk struct {
 	recordRuleURI     bool
 	rulePayloads      *rulePayloadSnapshot
 	payloadNodes      map[visit]bool
+	payloadHits       int
+	payloadCopies     map[ruleObjectID]bool
+	originSources     map[ruleObjectID]ruleObjectID
+	origins           map[ruleObjectID]ruleObjectID
 	restrictOnly      bool
 	boxField          *boxedField
 	fieldBoxes        map[string]*boxedField
@@ -519,6 +523,7 @@ func (w *walk) strip(v any) (out any, keep bool) {
 		if m := dataURIPrefix.FindStringSubmatch(x); !w.resolve && m != nil {
 			mime := "data:" + m[1]
 			if w.rulePayloads != nil {
+				w.payloadHits++
 				mime = strings.Clone(mime)
 				w.rulePayloads.recordURI(x[len(m[0]):], mime)
 			}
@@ -588,6 +593,7 @@ func customTarget(rv reflect.Value) (reflect.Value, bool) {
 // hold the app objects they were captured from.
 type captureSeed struct {
 	original, captured any
+	ruleRoot           any
 	memo               map[visit]any
 	boxes              *boxedField
 	layouts            map[unsafe.Pointer]*layout // the layouts of the copies in memo
@@ -745,6 +751,10 @@ func captureProperties(p map[string]any, rule *ruleWalk, seeds []captureSeed) (m
 		w.rule = rule
 		if rule != nil {
 			rule.splitSeeds(w.memo)
+			if len(rule.roots) != 0 {
+				w.origins = make(map[ruleObjectID]ruleObjectID)
+				rule.origins = make(map[ruleObjectID]ruleObjectID)
+			}
 		}
 		if len(seeds) > 0 {
 			w.propertyOmissions = make(map[string]bool)
@@ -754,6 +764,10 @@ func captureProperties(p map[string]any, rule *ruleWalk, seeds []captureSeed) (m
 		omitted = w.propertyOmissions
 		c = w.contentWalk()
 		c.rule = rule
+		c.originSources = w.origins
+		if rule != nil {
+			c.origins = rule.origins
+		}
 	} else {
 		c = (&walk{}).contentWalk()
 	}
@@ -971,6 +985,11 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 		for _, field := range w.fieldBoxes {
 			field.payloads = shared.rulePayloads
 		}
+		if ruleURI {
+			for name, root := range resolved.(map[string]any) {
+				w.fieldBoxes[name].intersect = shared.payloadCopies[ruleContainerID(root)]
+			}
+		}
 		if !hasBoxes {
 			for _, field := range w.fieldBoxes {
 				field.containers = nil
@@ -979,6 +998,7 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 	} else if w.boxField != nil {
 		shared.copyBoxedSnapshot(resolved, w.boxField)
 		w.boxField.payloads = shared.rulePayloads
+		w.boxField.intersect = shared.payloadCopies[ruleContainerID(resolved)]
 	}
 	if len(shared.payloadNodes) > 0 {
 		for key, value := range w.memo {
@@ -991,6 +1011,9 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 		}
 	}
 	if shared.rulePayloads != nil {
+		if len(shared.payloadCopies) != 0 {
+			shared.rulePayloads.recordOrigins(w.memo, shared.copies, shared.payloadCopies)
+		}
 		shared.rulePayloads.finish()
 	}
 	return captureReport{value: out, whole: whole, size: size, sizes: sizes, memo: memo, boxes: w.boxField, fieldBoxes: w.fieldBoxes, layouts: shared.copiedLayouts}
@@ -1634,7 +1657,11 @@ func serializerIdentity(rv reflect.Value) (visit, bool) {
 }
 
 func (w *walk) lookupMemo(key visit) (any, bool) {
-	value, seen := w.memo[key]
+	return w.lookupMemoIn(w.memo, key)
+}
+
+func (w *walk) lookupMemoIn(memo map[visit]any, key visit) (any, bool) {
+	value, seen := memo[key]
 	if seen {
 		w.memoHits++
 		if seed, omit := value.(omitRuleSeed); omit {
@@ -1926,6 +1953,29 @@ func mapKey(k reflect.Value) (string, bool) {
 // decoded; other containers are inspected without invoking serializers that could encode bytes.
 // A panic drops the value.
 func (w *walk) typed(rv reflect.Value, boxed bool) (out any, keep bool) {
+	if (w.origins != nil || w.rulePayloads != nil) && (rv.Kind() == reflect.Map || rv.Kind() == reflect.Slice) {
+		if key, stable := ruleIdentity(rv); stable {
+			id, hits := ruleID(key), w.payloadHits
+			defer func() {
+				if w.rulePayloads != nil {
+					if w.payloadHits == hits {
+						return
+					}
+					if w.payloadCopies == nil {
+						w.payloadCopies = make(map[ruleObjectID]bool)
+					}
+					w.payloadCopies[id] = true
+					return
+				}
+				if w.originSources != nil {
+					id = w.originSources[id]
+				}
+				if copied := ruleContainerID(out); keep && id.address != 0 && copied.address != 0 {
+					w.origins[copied] = id
+				}
+			}()
+		}
+	}
 	if w.rule != nil {
 		return w.ruleTyped(rv, boxed)
 	}
@@ -1944,6 +1994,12 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 	w.omitted = false
 	w.rejected = false
 	w.written = nil
+	memo := w.memo
+	if w.resolve && w.rule != nil && w.rule.projecting {
+		if key, stable := ruleIdentity(rv); stable && w.rule.liveContainer(rv, key) {
+			memo = w.rule.liveContainers
+		}
+	}
 	if w.serializers && w.decoded == 0 {
 		key, stable := serializerIdentity(rv)
 		if w.rule != nil && ruleContainer(rv) {
@@ -1953,7 +2009,7 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 			if w.boxField != nil && w.boxField.containers != nil && ruleContainer(rv) {
 				w.boxField.containers[ruleID(key)] = true
 			}
-			if value, seen := w.lookupMemo(key); seen {
+			if value, seen := w.lookupMemoIn(memo, key); seen {
 				return value, true
 			}
 		}
@@ -2036,6 +2092,9 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 		// A copy depends only on the depth left, so each container is copied once per depth.
 		at := copyKey{cacheKey, w.depth}
 		if c, ok := w.copies[at]; ok {
+			if w.payloadCopies[ruleID(cacheKey)] {
+				w.payloadHits++
+			}
 			w.omitted = c.omitted
 			return c.out, c.keep
 		}
@@ -2049,7 +2108,7 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 				if w.propertySeedHits != hits {
 					value = omitRuleSeed{out}
 				}
-				w.memo[key] = value
+				memo[key] = value
 			}
 		}()
 	}
@@ -2112,8 +2171,12 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 				}
 				return b, true
 			}
-			if w.rulePayloads != nil && t == reflect.TypeFor[byteArray]() {
-				w.recordPayload(rv.Interface(), 0)
+			if w.rulePayloads != nil {
+				if t == reflect.TypeFor[byteArray]() {
+					w.recordPayload(rv.Interface(), 0)
+				} else {
+					w.payloadHits++
+				}
 			}
 			return nil, false
 		}
@@ -2362,7 +2425,18 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 		if source, ok := w.boxedStructs[rv.UnsafePointer()]; ok {
 			source.field.restrictStruct(source.typ, ruleRedactions{drop: w.isBytes(m), payload: markerPayload(m)})
 		}
+		if w.rule != nil && w.rule.handler == nil && !w.resolve && lay != nil {
+			for _, name := range lay.names {
+				if mediaKeys[name] {
+					w.cutPayload(m, true, false)
+					break
+				}
+			}
+		}
 		if w.rulePayloads != nil {
+			if w.isBytes(m) {
+				w.payloadHits++
+			}
 			w.recordPayloadObject(m, rv)
 		}
 		if !w.resolve && !w.legacy && isBytes(m) {

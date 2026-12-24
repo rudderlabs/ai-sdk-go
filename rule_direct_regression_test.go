@@ -191,14 +191,14 @@ func TestDirectRuleKeepsPhotoRestrictionAfterPrefixRemoval(t *testing.T) {
 			for _, shape := range []string{"map", "list", "buffer_first"} {
 				t.Run(shape, func(t *testing.T) {
 					args := map[string]any{"photo": photo}
-					want := `{"photo":"data:image/png"}`
+					want := `{}`
 					items := []any{photo}
 					if shape == "buffer_first" {
 						items = append([]any{map[string]any{"type": "Buffer", "data": []any{65}}}, items...)
 					}
 					if shape != "map" {
 						args["photo"] = items
-						want = `{"photo":["data:image/png"]}`
+						want = `{"photo":[]}`
 					}
 					rec := setupAI(t, WithCaptureContent(capture), WithEmitSpans(spans), WithEventRules(EventRules{Tools: map[string]ToolEventRule{
 						"lookup": {Event: "looked_up", Properties: func(args map[string]any, _ any) map[string]any {
@@ -279,7 +279,7 @@ func TestDirectRuleByValueStructKeepsMediaStrip(t *testing.T) {
 			if got := mustJSON(initial); got != `{"photo":{"mime_type":"image/png"},"sibling":"PRIVATE"}` {
 				t.Errorf("initial args = %s; want media marker without data", got)
 			}
-			if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != `{"photo":{},"sibling":"PUBLIC"}` {
+			if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != `{"photo":{}}` {
 				t.Errorf("picked = %s; want media payload stripped and edits applied", got)
 			}
 			if strings.Contains(mustJSON(rec.all()), "PRIVATE_CANARY") {

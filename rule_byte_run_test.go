@@ -38,8 +38,8 @@ func TestDirectRuleKeepsOrdinaryListsBesideLargeImage(t *testing.T) {
 					if added, ok := picked["added"]; ok {
 						t.Errorf("picked contains unsnapshotted list %v", added)
 					}
-					if value, ok := picked["empty"]; !ok || value != nil {
-						t.Errorf("picked.empty = %v (present: %t), want null", value, ok)
+					if value, present := picked["empty"]; present != (change != "rule_attach") || value != nil {
+						t.Errorf("picked.empty = %v (present: %t), want null only when unchanged", value, present)
 					}
 					for key, want := range map[string]string{"bbox": `[10,20,90,120]`, "rgb": `[255,255,255]`, "list": `["PUBLIC"]`} {
 						value := got[key]

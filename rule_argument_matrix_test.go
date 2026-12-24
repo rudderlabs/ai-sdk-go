@@ -32,7 +32,7 @@ func ruleArgumentShapes[T any]() []ruleArgumentShape[T] {
 	}
 }
 
-func checkRuleArgumentMatrix[T any](t *testing.T, makeValue func() (T, func(), func() int), before, after string) {
+func checkRuleArgumentMatrix[T any](t *testing.T, makeValue func() (T, func(), func() int), before, after string, payload ...bool) {
 	t.Helper()
 	for _, shape := range ruleArgumentShapes[T]() {
 		t.Run(shape.name, func(t *testing.T) {
@@ -66,7 +66,11 @@ func checkRuleArgumentMatrix[T any](t *testing.T, makeValue func() (T, func(), f
 							}
 							switch route {
 							case "args":
-								want = `{"item":` + want + `,"sibling":"PUBLIC"}`
+								if len(payload) != 0 && payload[0] {
+									want = `{"item":` + want + `}`
+								} else {
+									want = `{"item":` + want + `,"sibling":"PUBLIC"}`
+								}
 							case "fresh_container":
 								want = `[{"item":` + want + `,"sibling":"PUBLIC"}]`
 							}
@@ -114,7 +118,7 @@ func TestDirectRuleArgumentMediaMatrix(t *testing.T) {
 	checkRuleArgumentMatrix(t, func() (photo, func(), func() int) {
 		meta := &Meta{MimeType: "image/png"}
 		return photo{Meta: meta, Data: "PRIVATE_CANARY"}, func() { meta.MimeType = "" }, nil
-	}, `{"mime_type":"image/png"}`, `{}`)
+	}, `{"mime_type":"image/png"}`, `{}`, true)
 }
 
 func TestDirectRuleArgumentSerializerMatrix(t *testing.T) {

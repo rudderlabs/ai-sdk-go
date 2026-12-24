@@ -2558,8 +2558,8 @@ func evaluateToolRule(rule ToolEventRule, t recordedTool, capture capture.Resolv
 		}
 	}
 	properties, omitted := captureRuleProperties(custom, nil,
-		captureSeed{memo: t.argsContent.memo, boxes: t.argsContent.boxes, layouts: t.argsContent.layouts, keepContainers: t.argsBeforeName},
-		captureSeed{memo: t.resultContent.memo, boxes: t.resultContent.boxes, layouts: t.resultContent.layouts})
+		captureSeed{memo: t.argsContent.memo, boxes: t.argsContent.boxes, layouts: t.argsContent.layouts, keepContainers: t.argsBeforeName, ruleRoot: args},
+		captureSeed{memo: t.resultContent.memo, boxes: t.resultContent.boxes, layouts: t.resultContent.layouts, ruleRoot: t.result})
 	resultSize := -1
 	if t.hasResult {
 		resultSize = t.resultContent.size
