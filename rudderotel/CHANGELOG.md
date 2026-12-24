@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.9](https://github.com/rudderlabs/ai-sdk-go/compare/rudderotel/v0.6.8...rudderotel/v0.6.9) (2026-12-24)
+
+
+### Miscellaneous
+
+* release main ([#192](https://github.com/rudderlabs/ai-sdk-go/issues/192)) ([e1e61a4](https://github.com/rudderlabs/ai-sdk-go/commit/e1e61a4fe91d54f1df9995b052fe4ef7e0016923))
+
 ## [0.6.8](https://github.com/rudderlabs/ai-sdk-go/compare/rudderotel/v0.6.7...rudderotel/v0.6.8) (2026-12-21)
 
 

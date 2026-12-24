@@ -1,11 +1,11 @@
 {
   ".": "0.22.0",
-  "rudderopenai": "0.7.2",
-  "rudderanthropic": "0.8.2",
-  "ruddergenai": "0.7.9",
-  "rudderbedrock": "0.7.9",
-  "rudderotel": "0.6.8",
+  "rudderopenai": "0.7.3",
+  "rudderanthropic": "0.8.3",
+  "ruddergenai": "0.7.10",
+  "rudderbedrock": "0.7.10",
+  "rudderotel": "0.6.9",
   "cmd/aicheck": "0.11.0",
-  "rudderopenaiv4": "0.1.2",
-  "rudderanthropicv2": "0.1.2"
+  "rudderopenaiv4": "0.1.3",
+  "rudderanthropicv2": "0.1.3"
 }

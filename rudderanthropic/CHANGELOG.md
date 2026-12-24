@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.3](https://github.com/rudderlabs/ai-sdk-go/compare/rudderanthropic/v0.8.2...rudderanthropic/v0.8.3) (2026-12-24)
+
+
+### Miscellaneous
+
+* release main ([#192](https://github.com/rudderlabs/ai-sdk-go/issues/192)) ([e1e61a4](https://github.com/rudderlabs/ai-sdk-go/commit/e1e61a4fe91d54f1df9995b052fe4ef7e0016923))
+
 ## [0.8.2](https://github.com/rudderlabs/ai-sdk-go/compare/rudderanthropic/v0.8.1...rudderanthropic/v0.8.2) (2026-12-21)
 
 
