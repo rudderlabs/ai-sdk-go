@@ -166,6 +166,7 @@ type rulePayloadSnapshot struct {
 	origins    map[ruleObjectID]ruleObjectID
 	remaining  int
 	exceeded   bool
+	cut        bool // the capture left a container out at the depth cap
 }
 
 type ruleTextID struct {
@@ -285,38 +286,6 @@ func (snapshot *rulePayloadSnapshot) recordContainer(key visit) {
 	snapshot.containers[uintptr(key.ptr)] = weak.Make((*byte)(key.ptr))
 }
 
-// restrictCut omits the containers at and below a depth cut: they have no snapshot to verify.
-func (snapshot *rulePayloadSnapshot) restrictCut(value reflect.Value, memo map[visit]any, seen map[visit]bool) {
-	if snapshot.remaining == 0 {
-		return
-	}
-	switch value.Kind() {
-	case reflect.Map, reflect.Slice, reflect.Pointer:
-		key, stable := ruleIdentity(value)
-		if !stable || value.IsNil() || seen[key] {
-			return
-		}
-		seen[key] = true
-		if _, captured := memo[key]; !captured && value.Kind() != reflect.Pointer {
-			snapshot.recordContainer(key)
-		}
-	}
-	switch value.Kind() {
-	case reflect.Interface, reflect.Pointer:
-		snapshot.restrictCut(value.Elem(), memo, seen)
-	case reflect.Map:
-		for entries := value.MapRange(); entries.Next(); {
-			snapshot.restrictCut(entries.Value(), memo, seen)
-		}
-	case reflect.Slice, reflect.Array:
-		if kind := value.Type().Elem().Kind(); kind == reflect.Interface || kind == reflect.Map || kind == reflect.Slice || kind == reflect.Pointer {
-			for index := range value.Len() {
-				snapshot.restrictCut(value.Index(index), memo, seen)
-			}
-		}
-	}
-}
-
 func (snapshot *rulePayloadSnapshot) recordOrigins(memo map[visit]any, copies map[copyKey]copied) {
 	sources := make(map[ruleObjectID]ruleObjectID)
 	for source, value := range memo {
@@ -369,14 +338,22 @@ func (rule *ruleWalk) payloadSnapshots() (snapshots [2]*rulePayloadSnapshot) {
 
 func (rule *ruleWalk) keepPayloadRestrictions(value any) (any, bool) {
 	snapshots := rule.payloadSnapshots()
-	if len(rule.payloadPriors) == 0 && (snapshots[0] == nil || len(snapshots[0].text) == 0) &&
+	var cut, exceeded bool
+	for _, snapshot := range snapshots {
+		if snapshot != nil {
+			cut = cut || snapshot.cut || snapshot.exceeded
+			exceeded = exceeded || snapshot.exceeded
+		}
+	}
+	if !cut && len(rule.payloadPriors) == 0 && (snapshots[0] == nil || len(snapshots[0].text) == 0) &&
 		(snapshots[1] == nil || len(snapshots[1].text) == 0) {
 		return value, true
 	}
 	projection := ruleProjection{rule: rule, remaining: maxWalkNodes, seed: maphash.MakeSeed()}
 	out, keep, _ := transformRuleValues(value, func(value any) (any, bool, bool, bool) {
 		key, _ := ruleIdentity(reflect.ValueOf(value))
-		if prior, present := rule.payloadPriors[key]; present {
+		// Past the payload budget a snapshot may itself be a payload, so it verifies nothing.
+		if prior, present := rule.payloadPriors[key]; present && !exceeded {
 			out, keep := projection.intersect(value, prior)
 			return out, keep, true, false
 		}
@@ -388,9 +365,26 @@ func (rule *ruleWalk) keepPayloadRestrictions(value any) (any, bool) {
 				}
 			}
 		}
+		// A container that cannot be verified keeps only the containers inside it.
+		if cut && ruleContainer(reflect.ValueOf(value)) {
+			return containersOnly(value), true, true, true
+		}
 		return value, true, false, true
 	})
 	return out, keep
+}
+
+func containersOnly(value any) any {
+	scalar := func(child any) bool { return !ruleContainer(reflect.ValueOf(child)) }
+	switch value := value.(type) {
+	case map[string]any:
+		out := maps.Clone(value)
+		maps.DeleteFunc(out, func(_ string, child any) bool { return scalar(child) })
+		return out
+	case []any:
+		return slices.DeleteFunc(slices.Clone(value), scalar)
+	}
+	return value
 }
 
 func (rule *ruleWalk) restrictedContainer(key visit) bool {

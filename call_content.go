@@ -286,7 +286,7 @@ type walk struct {
 	originSources     map[ruleObjectID]ruleObjectID
 	origins           map[ruleObjectID]ruleObjectID
 	restrictOnly      bool
-	depthCut          []reflect.Value // containers a rule's capture left out at the depth cap
+	depthCut          bool // the walk left something out at the depth cap
 	boxField          *boxedField
 	fieldBoxes        map[string]*boxedField
 	boxedStructs      map[unsafe.Pointer]boxedStruct
@@ -1022,12 +1022,7 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 		for _, field := range w.fieldBoxes {
 			intersect = intersect || field.intersect
 		}
-		if intersect {
-			seen := make(map[visit]bool)
-			for _, value := range w.depthCut {
-				shared.rulePayloads.restrictCut(value, w.memo, seen)
-			}
-		}
+		shared.rulePayloads.cut = intersect && w.depthCut
 		shared.rulePayloads.finish()
 	}
 	return captureReport{value: out, whole: whole, size: size, sizes: sizes, memo: memo, boxes: w.boxField, fieldBoxes: w.fieldBoxes, layouts: shared.copiedLayouts}
@@ -2100,9 +2095,7 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 		if w.rule != nil && w.rule.handler != nil {
 			w.rule.depthCuts++
 		}
-		if w.depth >= maxWalkDepth && w.resolve && w.boxField != nil {
-			w.depthCut = append(w.depthCut, rv)
-		}
+		w.depthCut = w.depthCut || w.depth >= maxWalkDepth // not a cycle
 		w.omitted = true
 		w.incomplete = true
 		return nil, false

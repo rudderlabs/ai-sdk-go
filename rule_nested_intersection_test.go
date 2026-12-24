@@ -208,3 +208,86 @@ func TestRuleOmitsContainersCutFromTheSnapshot(t *testing.T) {
 		})
 	})
 }
+
+func TestRuleOmitsUnverifiableContainersInACutSnapshot(t *testing.T) {
+	type wrapper struct{ Inner map[string]any }
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			for _, holder := range []string{"struct", "pointer", "structs", "array", "shallow_hit", "payload_budget"} {
+				t.Run(holder, func(t *testing.T) {
+					inner := map[string]any{"label": "public"}
+					var held any = map[string]any{"holder": map[string]any{
+						"struct": wrapper{inner}, "pointer": &wrapper{inner},
+						"structs": []wrapper{{inner}}, "array": [1]map[string]any{inner},
+					}[holder]}
+					for range maxWalkDepth {
+						held = map[string]any{"in": held}
+					}
+					photo := map[string]any{"type": "image", "data": []byte("PRIVATE")}
+					args := map[string]any{"photo": photo, "deep": held}
+					pick := func() any { return inner }
+					switch holder {
+					case "shallow_hit":
+						var deep any = inner
+						for range maxWalkDepth - 2 {
+							deep = map[string]any{"in": deep}
+						}
+						// "a" is walked first and cuts what "b" then reuses from the memo.
+						child := map[string]any{"leaf": map[string]any{"label": "public"}}
+						inner["child"] = child
+						args = map[string]any{"photo": photo, "a": deep, "b": inner}
+						inner = child["leaf"].(map[string]any)
+						pick = func() any { return inner }
+					case "payload_budget":
+						items := make([]any, maxWalkNodes+1)
+						for index := range items {
+							items[index] = "public"
+						}
+						photo["data"] = items
+						args = map[string]any{"photo": photo}
+						inner = map[string]any{"label": "public"}
+						pick = func() any { return items[:1:1] }
+					}
+					top := map[string]any{"keep": "k"}
+					args["top"] = top
+					got := combinedSnapshotRule(t, capture, spans, args, ToolEventRule{Properties: func(map[string]any, any) map[string]any {
+						inner["label"] = "PRIVATE"
+						return map[string]any{"picked": pick(), "scalar": "kept", "built": map[string]any{"in": top, "note": "x"}}
+					}}).props(t, "looked_up")
+					// A rule-built object keeps only what can still be verified inside it.
+					built := `{"in":{"keep":"k"}}`
+					if holder == "payload_budget" {
+						built = `{"in":{}}`
+					}
+					if actual := mustJSON(got["built"]); actual != built {
+						t.Errorf("built = %s, want %s", actual, built)
+					}
+					if picked := mustJSON(got["picked"]); strings.Contains(picked, "public") || strings.Contains(picked, "PRIVATE") || got["scalar"] != "kept" {
+						t.Errorf("output = %.200s; want nothing unverified", mustJSON(got))
+					}
+				})
+			}
+		})
+	})
+}
+
+func TestRuleReturnsEditedTypedValuesAsBefore(t *testing.T) {
+	type wrapper struct{ Label string }
+	type named map[string]any
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			pointer, typed := &wrapper{"public"}, named{"label": "public"}
+			list := []map[string]any{{"label": "public"}}
+			args := map[string]any{"photo": map[string]any{"type": "image", "data": []byte("PRIVATE")}, "s": wrapper{"public"}, "p": pointer, "m": typed, "l": list}
+			got := combinedSnapshotRule(t, capture, spans, args, ToolEventRule{Properties: func(live map[string]any, _ any) map[string]any {
+				live["s"] = wrapper{strings.Clone("PRIVATE")}
+				pointer.Label, typed["label"], list[0]["label"] = "PRIVATE", "PRIVATE", "PRIVATE"
+				return map[string]any{"s": live["s"], "p": pointer, "m": typed, "l": list}
+			}}).props(t, "looked_up")
+			want := `[{"Label":"PRIVATE"},{"Label":"public"},{"label":"public"},[{"label":"public"}]]`
+			if actual := mustJSON([]any{got["s"], got["p"], got["m"], got["l"]}); actual != want {
+				t.Errorf("output = %s, want %s", actual, want)
+			}
+		})
+	})
+}
