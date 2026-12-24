@@ -106,14 +106,18 @@ func (i *Interaction) recordSpanAncestry(traceID, spanID, parentID string) {
 }
 
 func (i *Interaction) completeSpanAncestryLocked() {
-	parents := make(map[string]string, len(i.spanParents)+len(i.calls))
-	maps.Copy(parents, i.spanParents)
-	for _, c := range i.calls {
+	completeSpanAncestry(i.calls, i.spanParents)
+}
+
+func completeSpanAncestry(calls []*recordedCall, spanParents map[string]string) {
+	parents := make(map[string]string, len(spanParents)+len(calls))
+	maps.Copy(parents, spanParents)
+	for _, c := range calls {
 		if s := c.spanSource; s != nil {
 			parents[s.TraceID+":"+s.SpanID] = s.ParentSpanID
 		}
 	}
-	for _, c := range i.calls {
+	for _, c := range calls {
 		s := c.spanSource
 		if s == nil {
 			continue
@@ -225,14 +229,18 @@ func skippedSpanCalls(calls []*recordedCall, endedAt float64) map[*recordedCall]
 	return skipped
 }
 
-// The existing interaction lock protects the entire pass; no callbacks or recording occur here.
-func (i *Interaction) filterSpanCallsLocked() {
-	i.completeSpanAncestryLocked()
+func (i *Interaction) skippedSpanCallsLocked(calls []*recordedCall) map[*recordedCall]bool {
 	now := time.Now()
 	if i.eventClock != nil {
 		now = i.eventClock()
 	}
-	skipped := skippedSpanCalls(i.calls, float64(now.UnixMilli()))
+	return skippedSpanCalls(calls, float64(now.UnixMilli()))
+}
+
+// The existing interaction lock protects the entire pass; no callbacks or recording occur here.
+func (i *Interaction) filterSpanCallsLocked() {
+	i.completeSpanAncestryLocked()
+	skipped := i.skippedSpanCallsLocked(i.calls)
 	before := slices.Clone(i.calls)
 	if len(skipped) == 0 {
 		return

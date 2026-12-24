@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -301,14 +302,18 @@ func TestEndDiscardsTwinCreditsWhileCapturingResponse(t *testing.T) {
 	recorded, ended := make(chan struct{}), make(chan struct{})
 	go func() { defer close(recorded); turn.RecordCall(wrapper) }()
 	<-pricing
+	usage := turn.Usage()
 	go func() { defer close(ended); turn.End(EndOptions{ResponseText: "final answer"}) }()
 	<-capturing
 	close(releasePricing)
 	<-recorded
 	close(releaseCapture)
 	<-ended
-	auditAssertSubset(t, r.response(t), map[string]any{"llm_call_count": 1, "total_cost_usd": 0.5, "total_credits": nil})
+	auditAssertSubset(t, r.response(t), map[string]any{"llm_call_count": 1, "total_input_tokens": 100, "total_cost_usd": 0.5, "total_credits": nil})
 	auditAssertSubset(t, r.props(t, "ai_llm_response_received"), map[string]any{"input_tokens": 100, "cost_usd": 0.5, "credits": nil})
+	if final := turn.Usage(); usage.InputTokens != 100 || usage.Credits != nil || !reflect.DeepEqual(usage, final) {
+		t.Fatalf("usage while pricing = %+v, after End = %+v", usage, final)
+	}
 }
 
 func TestCallbackCallerParsing(t *testing.T) {
