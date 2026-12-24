@@ -143,3 +143,68 @@ func TestRuleIntersectsContainersSharedByArgsAndResult(t *testing.T) {
 		})
 	})
 }
+
+func TestRuleIntersectsContainersInsideSharedTypedValues(t *testing.T) {
+	type wrapper struct{ Inner map[string]any }
+	type named map[string]any
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			for _, kind := range []string{"slice", "pointer", "map", "struct"} {
+				for _, payload := range []string{"args", "result"} {
+					t.Run(kind+"/"+payload, func(t *testing.T) {
+						inner := map[string]any{"label": "public", "keep": "k"}
+						shared := map[string]any{
+							"slice": []map[string]any{inner}, "pointer": &wrapper{inner},
+							"map": named{"in": inner}, "struct": wrapper{inner},
+						}[kind]
+						args := map[string]any{"shared": shared}
+						result := map[string]any{"shared": shared}
+						photo := map[string]any{"type": "image", "data": []byte("PRIVATE")}
+						if payload == "args" {
+							args["photo"] = photo
+						} else {
+							result["photo"] = photo
+						}
+						got := combinedSnapshotResultRule(t, capture, spans, args, result, ToolEventRule{Properties: func(map[string]any, any) map[string]any {
+							inner["label"] = "PRIVATE"
+							return map[string]any{"inner": inner}
+						}}).props(t, "looked_up")
+						if mustJSON(got["inner"]) != `{"keep":"k"}` {
+							t.Errorf("inner = %s; want the edited label omitted", mustJSON(got["inner"]))
+						}
+					})
+				}
+			}
+		})
+	})
+}
+
+func TestRuleOmitsContainersCutFromTheSnapshot(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			for _, cut := range []string{"depth", "past_budget"} {
+				t.Run(cut, func(t *testing.T) {
+					deepMap, deepList := map[string]any{"label": "public"}, []any{"public"}
+					root := map[string]any{"a_photo": map[string]any{"type": "image", "data": []byte("PRIVATE")}}
+					if cut == "depth" {
+						var nested any = map[string]any{"m": deepMap, "l": deepList}
+						for range maxWalkDepth {
+							nested = map[string]any{"in": nested}
+						}
+						root["b_deep"] = nested
+					} else {
+						items := make([]any, maxWalkNodes)
+						root["b_items"], root["c_map"], root["d_list"] = items, deepMap, deepList
+					}
+					got := combinedSnapshotRule(t, capture, spans, root, ToolEventRule{Properties: func(map[string]any, any) map[string]any {
+						deepMap["label"], deepList[0] = "PRIVATE", "PRIVATE"
+						return map[string]any{"m": deepMap, "l": deepList}
+					}}).props(t, "looked_up")
+					if strings.Contains(mustJSON([]any{got["m"], got["l"]}), "PRIVATE") {
+						t.Errorf("output = %s; want the unverified values omitted", mustJSON(got))
+					}
+				})
+			}
+		})
+	})
+}

@@ -286,6 +286,7 @@ type walk struct {
 	originSources     map[ruleObjectID]ruleObjectID
 	origins           map[ruleObjectID]ruleObjectID
 	restrictOnly      bool
+	depthCut          []reflect.Value // containers a rule's capture left out at the depth cap
 	boxField          *boxedField
 	fieldBoxes        map[string]*boxedField
 	boxedStructs      map[unsafe.Pointer]boxedStruct
@@ -1016,6 +1017,16 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 	if shared.rulePayloads != nil {
 		if len(shared.payloadCopies) != 0 {
 			shared.rulePayloads.recordOrigins(w.memo, shared.copies)
+		}
+		intersect := w.boxField != nil && w.boxField.intersect
+		for _, field := range w.fieldBoxes {
+			intersect = intersect || field.intersect
+		}
+		if intersect {
+			seen := make(map[visit]bool)
+			for _, value := range w.depthCut {
+				shared.rulePayloads.restrictCut(value, w.memo, seen)
+			}
 		}
 		shared.rulePayloads.finish()
 	}
@@ -2009,15 +2020,18 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 			key, stable = ruleIdentity(rv)
 		}
 		if stable {
-			mark := w.boxField != nil && w.boxField.containers != nil && ruleContainer(rv)
+			field := w.boxField
+			if field != nil && field.containers == nil {
+				field = nil
+			}
 			if value, seen := w.lookupMemoIn(memo, key); seen {
-				if mark {
-					w.boxField.reach(rv.Interface())
+				if field != nil && !field.containers[ruleID(key)] {
+					field.reused = true
 				}
 				return value, true
 			}
-			if mark {
-				w.boxField.containers[ruleID(key)] = true
+			if field != nil {
+				field.containers[ruleID(key)] = true
 			}
 		}
 	}
@@ -2085,6 +2099,9 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 	if !ok {
 		if w.rule != nil && w.rule.handler != nil {
 			w.rule.depthCuts++
+		}
+		if w.depth >= maxWalkDepth && w.resolve && w.boxField != nil {
+			w.depthCut = append(w.depthCut, rv)
 		}
 		w.omitted = true
 		w.incomplete = true

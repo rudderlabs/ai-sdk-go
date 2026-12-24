@@ -116,8 +116,10 @@ func (rule *ruleWalk) intersectCaptured(seed captureSeed) {
 		rule.roots[key] = prior
 	}
 	for key := range seed.memo {
-		// A combined report's memo holds both fields; containers says which this one reached.
-		if (key.typ == ruleMapType || key.typ == ruleListType) && (seed.boxes.containers == nil || seed.boxes.containers[ruleID(key)]) {
+		// A combined report's memo holds both fields. containers says which this one walked, unless
+		// it reused a value from the other, whose insides it then did not walk.
+		if (key.typ == ruleMapType || key.typ == ruleListType) &&
+			(seed.boxes.containers == nil || seed.boxes.reused || seed.boxes.containers[ruleID(key)]) {
 			add(key)
 		}
 	}
@@ -125,25 +127,6 @@ func (rule *ruleWalk) intersectCaptured(seed captureSeed) {
 	if key, stable := ruleIdentity(root); stable && liveRuleContainer(root) {
 		if _, present := seed.memo[key]; present {
 			add(key)
-		}
-	}
-}
-
-// reach records the plain containers under one that another field already resolved.
-func (field *boxedField) reach(value any) {
-	id := ruleContainerID(value)
-	if id.address == 0 || field.containers[id] {
-		return
-	}
-	field.containers[id] = true
-	switch value := value.(type) {
-	case map[string]any:
-		for _, child := range value {
-			field.reach(child)
-		}
-	case []any:
-		for _, child := range value {
-			field.reach(child)
 		}
 	}
 }
@@ -169,6 +152,7 @@ type boxedField struct {
 	outputs     map[boxedSerializer]boxedOutput
 	inputs      map[boxedSerializer][]boxedInputPart
 	containers  map[ruleObjectID]bool
+	reused      bool
 	structs     map[reflect.Type]ruleRedactions
 	serializers map[serializerDispatch]bool
 	payloads    *rulePayloadSnapshot
@@ -299,6 +283,38 @@ func (snapshot *rulePayloadSnapshot) recordContainer(key visit) {
 		snapshot.containers = make(map[uintptr]weak.Pointer[byte])
 	}
 	snapshot.containers[uintptr(key.ptr)] = weak.Make((*byte)(key.ptr))
+}
+
+// restrictCut omits the containers at and below a depth cut: they have no snapshot to verify.
+func (snapshot *rulePayloadSnapshot) restrictCut(value reflect.Value, memo map[visit]any, seen map[visit]bool) {
+	if snapshot.remaining == 0 {
+		return
+	}
+	switch value.Kind() {
+	case reflect.Map, reflect.Slice, reflect.Pointer:
+		key, stable := ruleIdentity(value)
+		if !stable || value.IsNil() || seen[key] {
+			return
+		}
+		seen[key] = true
+		if _, captured := memo[key]; !captured && value.Kind() != reflect.Pointer {
+			snapshot.recordContainer(key)
+		}
+	}
+	switch value.Kind() {
+	case reflect.Interface, reflect.Pointer:
+		snapshot.restrictCut(value.Elem(), memo, seen)
+	case reflect.Map:
+		for entries := value.MapRange(); entries.Next(); {
+			snapshot.restrictCut(entries.Value(), memo, seen)
+		}
+	case reflect.Slice, reflect.Array:
+		if kind := value.Type().Elem().Kind(); kind == reflect.Interface || kind == reflect.Map || kind == reflect.Slice || kind == reflect.Pointer {
+			for index := range value.Len() {
+				snapshot.restrictCut(value.Index(index), memo, seen)
+			}
+		}
+	}
 }
 
 func (snapshot *rulePayloadSnapshot) recordOrigins(memo map[visit]any, copies map[copyKey]copied) {
