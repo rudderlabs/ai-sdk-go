@@ -106,14 +106,18 @@ func (i *Interaction) recordSpanAncestry(traceID, spanID, parentID string) {
 }
 
 func (i *Interaction) completeSpanAncestryLocked() {
-	parents := make(map[string]string, len(i.spanParents)+len(i.calls))
-	maps.Copy(parents, i.spanParents)
-	for _, c := range i.calls {
+	completeSpanAncestry(i.calls, i.spanParents)
+}
+
+func completeSpanAncestry(calls []*recordedCall, spanParents map[string]string) {
+	parents := make(map[string]string, len(spanParents)+len(calls))
+	maps.Copy(parents, spanParents)
+	for _, c := range calls {
 		if s := c.spanSource; s != nil {
 			parents[s.TraceID+":"+s.SpanID] = s.ParentSpanID
 		}
 	}
-	for _, c := range i.calls {
+	for _, c := range calls {
 		s := c.spanSource
 		if s == nil {
 			continue

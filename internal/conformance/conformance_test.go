@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -83,10 +84,11 @@ func (r *recorder) all() []analytics.Track {
 
 // run is one scenario's state.
 type run struct {
-	t    *testing.T
-	llm  *testkit.LLM
-	last *rudderstackai.Interaction
-	cur  *rudderstackai.Interaction
+	t            *testing.T
+	llm          *testkit.LLM
+	last         *rudderstackai.Interaction
+	cur          *rudderstackai.Interaction
+	interactions sync.Map
 	// saved holds pause snapshots by save_as name, as JSON, as a store would.
 	saved map[string][]byte
 }
@@ -310,6 +312,15 @@ func runScenario(t *testing.T, sc scenario) {
 		}
 	}
 	r := &run{t: t, llm: llm}
+	forCall := hook.ForCall
+	hook.ForCall = func(ctx context.Context, integration string, client analytics.Client) (any, bool) {
+		owner, ephemeral := forCall(ctx, integration, client)
+		if i, ok := owner.(*rudderstackai.Interaction); ok && i != nil {
+			r.interactions.Store(i.ID(), i)
+		}
+		return owner, ephemeral
+	}
+	t.Cleanup(func() { hook.ForCall = forCall })
 	if err := r.steps(context.Background(), sc.Steps); err != nil {
 		t.Fatalf("steps: %v", err)
 	}
@@ -319,6 +330,26 @@ func runScenario(t *testing.T, sc scenario) {
 		props := map[string]any(m.Properties)
 		if err := testkit.ValidateEvent(m.Event, jsonRoundTrip(props).(obj)); err != nil {
 			t.Errorf("schema: %v", err)
+		}
+		// The app, not the SDK, supplies total_credits in v04_review_extra_fallback.
+		if m.Event == "ai_response_received" && props["response_status"] != "paused" && sc.Name != "v04_review_extra_fallback" {
+			owner, _ := r.interactions.Load(props["interaction_id"])
+			i, ok := owner.(*rudderstackai.Interaction)
+			if !ok || !i.Ended() {
+				t.Errorf("no ended interaction for response %v", props["interaction_id"])
+				continue
+			}
+			var want rudderstackai.InteractionUsage
+			encoded, err := json.Marshal(props)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(encoded, &want); err != nil {
+				t.Fatal(err)
+			}
+			if got := i.Usage(); !reflect.DeepEqual(got, want) {
+				t.Errorf("usage = %+v, want %+v", got, want)
+			}
 		}
 	}
 	if diffs := differences(jsonRoundTrip(sc.Expected), jsonRoundTrip(actual), sc.ExactNumbers, ""); len(diffs) > 0 {
@@ -556,6 +587,7 @@ func (r *run) snapshot(o obj) *rudderstackai.PausedInteraction {
 }
 
 func (r *run) inside(ctx context.Context, i *rudderstackai.Interaction, steps []obj) error {
+	r.interactions.Store(i.ID(), i)
 	outer := r.cur
 	r.cur, r.last = i, i
 	defer func() { r.cur = outer }()

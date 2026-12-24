@@ -4118,14 +4118,8 @@ func (i *Interaction) buildLocked(o EndOptions, responseText string, responseOK,
 	if firstToken >= 0 {
 		p["time_to_first_token_ms"] = roundMS(firstToken)
 	}
-	sum := func(f func(*recordedCall) int) int {
-		n := 0
-		for _, c := range calls {
-			n += f(c)
-		}
-		return n
-	}
-	p["llm_call_count"] = sum(func(c *recordedCall) int { return c.callCount })
+	// A cancelled turn with no recorded call has unknown usage: omitted, not a free turn.
+	aggregateUsage(calls).addProperties(p, status != StatusCancelled || len(calls) > 0)
 	allTools := append(slices.Clone(i.tools), i.toolOverflow...)
 	// Pending forced tools and tools the pause waits on stay in the snapshot; a later segment counts them.
 	if status == StatusPaused {
@@ -4136,28 +4130,6 @@ func (i *Interaction) buildLocked(o EndOptions, responseText string, responseOK,
 		tools += t.calls
 	}
 	p["tool_call_count"] = tools
-	// A cancelled turn with no recorded call has unknown usage: omitted, not a free turn.
-	if status != StatusCancelled || len(calls) > 0 {
-		in := sum(func(c *recordedCall) int { return c.inputTokens })
-		out := sum(func(c *recordedCall) int { return c.outputTokens })
-		p["total_input_tokens"] = in
-		p["total_output_tokens"] = out
-		if slices.ContainsFunc(calls, func(c *recordedCall) bool { return c.reasoningTokens != nil }) {
-			p["total_reasoning_tokens"] = sum(func(c *recordedCall) int {
-				if c.reasoningTokens == nil {
-					return 0
-				}
-				return *c.reasoningTokens
-			})
-		}
-		p["total_tokens"] = in + out
-		p["total_cached_input_tokens"] = sum(func(c *recordedCall) int { return c.cachedInputTokens })
-		p["total_cache_write_tokens"] = sum(func(c *recordedCall) int { return c.cacheWriteTokens })
-	}
-	if total, source := pricedTotal(calls); source != "" {
-		p["total_cost_usd"] = total
-		p["total_cost_source"] = source
-	}
 	if lastOK != nil {
 		put(p, "finish_reason", lastOK.finishReason)
 	}
@@ -4169,12 +4141,6 @@ func (i *Interaction) buildLocked(o EndOptions, responseText string, responseOK,
 	put(p, "confidence", string(i.confidence))
 	if i.compactions > 0 {
 		p["compaction_count"] = i.compactions
-	}
-	if credits, ok := creditedTotal(calls); ok {
-		p["total_credits"] = credits
-	}
-	if b := usageBreakdown(calls); len(b) > 0 {
-		p["usage_breakdown"] = b
 	}
 	if i.toolBreakdown && len(allTools) > 0 {
 		p["tool_breakdown"] = toolBreakdown(allTools)
@@ -4211,13 +4177,14 @@ func pricedTotal(calls []*recordedCall) (float64, string) {
 	return round8(total), source
 }
 
-func usageBreakdown(calls []*recordedCall) []map[string]any {
+func usageBreakdown(calls []*recordedCall) []InteractionUsageEntry {
+	if len(calls) == 0 {
+		return nil
+	}
 	type group struct {
-		first                                                    *recordedCall
-		calls                                                    []*recordedCall
-		callCount, input, output, cached, write, write1h, server int
-		errors                                                   int
-		reasoning                                                *int
+		entry           InteractionUsageEntry
+		calls           []*recordedCall
+		write1h, server int
 	}
 	var order []string
 	groups := map[string]*group{}
@@ -4225,47 +4192,36 @@ func usageBreakdown(calls []*recordedCall) []map[string]any {
 		key, _ := json.Marshal([]string{c.agentName, c.callPurpose, c.provider, c.model, c.requestedModel, c.serviceTier})
 		g := groups[string(key)]
 		if g == nil {
-			g = &group{first: c}
+			g = &group{entry: InteractionUsageEntry{
+				AgentName: c.agentName, CallPurpose: c.callPurpose, Provider: c.provider, Model: c.model,
+				RequestedModel: c.requestedModel, ServiceTier: c.serviceTier,
+			}}
 			groups[string(key)] = g
 			order = append(order, string(key))
 		}
 		g.calls = append(g.calls, c)
-		g.callCount += c.callCount
-		g.input += c.inputTokens
-		g.output += c.outputTokens
+		g.entry.CallCount += c.callCount
+		g.entry.InputTokens += c.inputTokens
+		g.entry.OutputTokens += c.outputTokens
 		if c.reasoningTokens != nil {
-			g.reasoning = Ptr(*c.reasoningTokens + derefInt(g.reasoning))
+			g.entry.ReasoningTokens = Ptr(*c.reasoningTokens + derefInt(g.entry.ReasoningTokens))
 		}
-		g.cached += c.cachedInputTokens
-		g.write += c.cacheWriteTokens
+		g.entry.CachedInputTokens += c.cachedInputTokens
+		g.entry.CacheWriteTokens += c.cacheWriteTokens
 		g.write1h += c.cacheWrite1
 		g.server += c.serverToolCallCount
-		g.errors += c.errorCount
+		g.entry.ErrorCount += c.errorCount
 	}
-	out := make([]map[string]any, 0, len(order))
+	out := make([]InteractionUsageEntry, 0, len(order))
 	for _, k := range order {
 		g := groups[k]
-		e := map[string]any{}
-		put(e, "agent_name", g.first.agentName)
-		put(e, "call_purpose", g.first.callPurpose)
-		e["provider"] = nullable(g.first.provider)
-		e["model"] = nullable(g.first.model)
-		put(e, "requested_model", g.first.requestedModel)
-		e["call_count"] = g.callCount
-		e["input_tokens"] = g.input
-		e["output_tokens"] = g.output
-		if g.reasoning != nil {
-			e["reasoning_tokens"] = *g.reasoning
-		}
-		e["total_tokens"] = g.input + g.output
-		e["cached_input_tokens"] = g.cached
-		e["cache_write_tokens"] = g.write
+		e := g.entry
+		e.TotalTokens = e.InputTokens + e.OutputTokens
 		if g.write1h > 0 {
-			e["cache_write_1h_tokens"] = g.write1h
+			e.CacheWrite1hTokens = Ptr(g.write1h)
 		}
-		put(e, "service_tier", g.first.serviceTier)
 		if g.server > 0 {
-			e["server_tool_call_count"] = g.server
+			e.ServerToolCallCount = Ptr(g.server)
 			fees, all := 0.0, true
 			for _, c := range g.calls {
 				if c.serverToolCallCount == 0 {
@@ -4278,16 +4234,14 @@ func usageBreakdown(calls []*recordedCall) []map[string]any {
 				fees += *c.serverToolCostUSD
 			}
 			if all {
-				e["server_tool_cost_usd"] = round8(fees)
+				e.ServerToolCostUSD = Ptr(round8(fees))
 			}
 		}
-		e["error_count"] = g.errors
 		if cost, source := pricedTotal(g.calls); source != "" {
-			e["cost_usd"] = cost
-			e["cost_source"] = source
+			e.CostUSD, e.CostSource = Ptr(cost), source
 		}
 		if credits, ok := creditedTotal(g.calls); ok {
-			e["credits"] = credits
+			e.Credits = Ptr(credits)
 		}
 		out = append(out, e)
 	}

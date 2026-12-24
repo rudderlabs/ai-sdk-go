@@ -104,6 +104,7 @@ Use one interaction per user turn. Set `ConversationID` to your chat or thread I
 | `Trigger()`, `Ended()`          | Who started it; whether `ai_response_received` was sent                                                   |
 | `SetIntent`, `SetOutcome`, `SetTraceID` | Set before the end; an intent set before the first model call also lands on the prompt event      |
 | `RecordCall(LLMCall) bool`      | Report a model call; false when ignored (a repeated provider response ID, or the interaction ended)      |
+| `Usage() InteractionUsage`     | Read model usage and cost for the current segment without sending an event                               |
 | `RecordToolCalls(...ToolCall)`  | Report tool calls; a call already recorded under the same `ID` is merged, not counted again              |
 | `RecordToolCallCount(n)`        | Count `n` tool calls without IDs or names                                                                 |
 | `RecordToolResult(id, ToolResult)` | Settle a recorded tool call: error, error type, duration, output                                       |
@@ -112,6 +113,22 @@ Use one interaction per user turn. Set `ConversationID` to your chat or thread I
 | `End(EndOptions)`               | Send the segment response; a paused end can resume, a final end is idempotent                                                  |
 
 Field reference for `LLMCall`, `ToolCall` and `ToolResult`: [integrations.md](integrations.md#manual).
+
+### Reading usage mid-turn
+
+```go
+if cost := in.Usage().CostUSD; cost != nil && *cost >= budgetUSD {
+    return errBudgetExceeded
+}
+```
+
+`Usage()` returns the tokens, cost and per-model `Breakdown` that `ai_response_received` would report now, without sending anything. After `End` it returns the final numbers.
+
+- `CostUSD` is nil when a successful call has no price ([Pricing](#pricing)).
+- Calls still running are not counted.
+- A pause starts the numbers again from zero, as it does for the event.
+- To tell the agent's own calls from calls made inside tools, label them with `AgentName` or `CallPurpose`: each label gets its own `Breakdown` entry.
+- The event may drop breakdown entries to fit the size limit; `Usage()` keeps them all.
 
 ## EndOptions
 
