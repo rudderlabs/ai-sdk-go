@@ -9,7 +9,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/bedrockruntime v1.64.4
 	github.com/openai/openai-go/v3 v3.111.0
 	github.com/openai/openai-go/v4 v4.7.0
-	github.com/rudderlabs/ai-sdk-go v0.21.0 // x-release-please-version
+	github.com/rudderlabs/ai-sdk-go v0.22.0 // x-release-please-version
 	github.com/rudderlabs/ai-sdk-go/rudderanthropic v0.1.0
 	github.com/rudderlabs/ai-sdk-go/rudderanthropicv2 v0.1.0
 	github.com/rudderlabs/ai-sdk-go/rudderbedrock v0.1.0
