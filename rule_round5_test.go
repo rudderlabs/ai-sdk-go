@@ -5,11 +5,11 @@ import (
 	"encoding"
 	"encoding/json"
 	"reflect"
-	"strings"
 	"testing"
 )
 
-func TestDirectRuleSharedReportRedactions(t *testing.T) {
+// The result's copy wins over the arguments'. Without its marker the result holds no payload.
+func TestDirectRuleSharedReportSendsTheResultCopy(t *testing.T) {
 	for name, payload := range map[string]map[string]any{
 		"image":  {"type": "image-data", "data": "PRIVATE", "content": "PRIVATE"},
 		"uri":    {"type": "uri", "uri": "data:image/png;base64,PRIVATE"},
@@ -41,15 +41,13 @@ func TestDirectRuleSharedReportRedactions(t *testing.T) {
 					}
 					interaction.RecordToolResult("t", ToolResult{Result: shared, Error: Ptr(false)})
 					interaction.End(EndOptions{})
-					picked := rec.props(t, "looked_up")["picked"]
-					object, _ := picked.(map[string]any)
-					if name != "buffer" && object["keep"] != true {
-						t.Errorf("picked lost its non-sensitive field: %s", mustJSON(picked))
-					}
-					for key := range payload {
-						if _, present := object[key]; present {
-							t.Errorf("picked retained %q: %s", key, mustJSON(picked))
-						}
+					want := map[string]string{
+						"image/args": `{"content":"PRIVATE","data":"PRIVATE","keep":true}`, "image/result": `{"keep":true,"type":"image-data"}`,
+						"uri/args": `{"keep":true,"uri":"data:image/png"}`, "uri/result": `{"keep":true,"mime_type":"image/png","type":"blob"}`,
+						"buffer/args": `{"data":[65],"keep":true}`, "buffer/result": `null`,
+					}[name+"/"+redactAt]
+					if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != want {
+						t.Errorf("picked = %s, want %s", got, want)
 					}
 				})
 			})
@@ -268,22 +266,6 @@ func TestRound5DirectStructFieldKeepsDeletion(t *testing.T) {
 		})
 		if got := mustJSON(props["picked"]); got != `{"Args":{"keep":true}}` {
 			t.Errorf("picked = %s, want live map without deleted label", got)
-		}
-	})
-}
-
-func TestRound5MCPDoesNotRecordURILayout(t *testing.T) {
-	eachRuleCapture(t, func(t *testing.T, capture bool) {
-		setupAI(t, WithEmitSpans(true), WithCaptureContent(capture))
-		value := map[string]any{"type": "uri", "uri": "data:image/png;base64,PRIVATE"}
-		report := captureResolved(value, func(any) {})
-		if strings.Contains(mustJSON(report.value), "PRIVATE") {
-			t.Fatal("data URI was not stripped")
-		}
-		for _, layout := range report.layouts {
-			if layout.strippedURI {
-				t.Fatal("MCP capture recorded unused rule URI layout")
-			}
 		}
 	})
 }

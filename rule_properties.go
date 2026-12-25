@@ -1,9 +1,7 @@
 package rudderstackai
 
 import (
-	"cmp"
 	"encoding/json"
-	"hash/maphash"
 	"maps"
 	"math"
 	"math/big"
@@ -27,19 +25,16 @@ type rulePrior struct {
 }
 
 type ruleValue struct {
-	prior          rulePrior
-	node           *handlerNode
-	live           any
-	cut            bool
-	parentSeeded   bool
-	restrictedData bool
-	project        bool
-	ruleRedactions
+	prior   rulePrior
+	node    *handlerNode
+	live    any
+	cut     bool
+	buffer  bool
+	payload rulePayload
 }
 
 type ruleRedactions struct {
 	payload rulePayload
-	buffer  bool
 	drop    bool
 }
 
@@ -53,19 +48,13 @@ type ruleWalk struct {
 	result                map[visit]any
 	resolved              map[visit]ruleValue
 	captured              map[visit]ruleValue
-	redactions            map[unsafe.Pointer]ruleRedactions
 	prior                 rulePrior
 	cutSeed               bool
 	shadow                bool
-	projecting            bool
 	keepArgs              bool
 	depthCuts             int
 	seedDepth             bool
 	blocked               map[string]bool
-	roots                 map[visit]any
-	liveContainers        map[visit]any
-	payloadPriors         map[visit]any
-	origins               map[ruleObjectID]ruleObjectID
 }
 
 func captureRuleProperties(properties map[string]any, handler *handlerRecord, seeds ...captureSeed) (map[string]any, map[string]bool) {
@@ -87,47 +76,9 @@ func captureRuleProperties(properties map[string]any, handler *handlerRecord, se
 				rule.result = seeds[1].memo
 				rule.resultBoxes = seeds[1].boxes
 			}
-			for _, seed := range seeds {
-				rule.intersectCaptured(seed)
-			}
 		}
 	}
 	return captureProperties(properties, rule, seeds)
-}
-
-// intersectCaptured marks every plain container of a snapshot that held a stripped payload, and
-// its root, for intersection wherever the rule returns it. The argument snapshot wins.
-func (rule *ruleWalk) intersectCaptured(seed captureSeed) {
-	if seed.boxes == nil || !seed.boxes.intersect {
-		return
-	}
-	add := func(key visit) {
-		if _, exists := rule.roots[key]; exists {
-			return
-		}
-		prior, present := rule.args[key]
-		if !present {
-			prior = seed.memo[key]
-		}
-		if rule.roots == nil {
-			rule.roots = make(map[visit]any)
-			rule.liveContainers = make(map[visit]any)
-		}
-		rule.roots[key] = prior
-	}
-	for key := range seed.memo {
-		// A combined report's memo holds both fields; containers says which ones this field reaches.
-		if (key.typ == ruleMapType || key.typ == ruleListType) &&
-			(seed.boxes.containers == nil || seed.boxes.containers[ruleID(key)]) {
-			add(key)
-		}
-	}
-	root := reflect.ValueOf(seed.ruleRoot)
-	if key, stable := ruleIdentity(root); stable && liveRuleContainer(root) {
-		if _, present := seed.memo[key]; present {
-			add(key)
-		}
-	}
 }
 
 // recordContainers records the captured containers each field of a report reaches. The fields share
@@ -189,268 +140,6 @@ type boxedField struct {
 	containers  map[ruleObjectID]bool
 	structs     map[reflect.Type]ruleRedactions
 	serializers map[serializerDispatch]bool
-	payloads    *rulePayloadSnapshot
-	intersect   bool
-}
-
-type rulePayloadSnapshot struct {
-	text       map[ruleTextID]bool
-	containers map[uintptr]weak.Pointer[byte]
-	ranges     []rulePayloadRange
-	origins    map[ruleObjectID]ruleObjectID
-	remaining  int
-	exceeded   bool
-	cut        bool // the capture left a container out at the depth cap
-}
-
-type ruleTextID struct {
-	address uintptr
-	size    int
-}
-
-func ruleText(text string) ruleTextID {
-	return ruleTextID{uintptr(unsafe.Pointer(unsafe.StringData(text))), len(text)}
-}
-
-type rulePayloadRange struct {
-	start, end uintptr
-	owner      weak.Pointer[byte]
-}
-
-func (snapshot *rulePayloadSnapshot) recordText(text string) {
-	if text != "" {
-		if snapshot.text == nil {
-			snapshot.text = make(map[ruleTextID]bool)
-		}
-		snapshot.text[ruleText(text)] = true
-	}
-}
-
-func (w *walk) recordPayloadObject(object map[string]any, original reflect.Value) {
-	record := func(key string) {
-		if value := original.MapIndex(reflect.ValueOf(key)); value.IsValid() {
-			w.recordPayload(value.Interface(), 0)
-		}
-	}
-	payload := markerPayload(object)
-	if isBytes(object) {
-		record("data")
-	}
-	if mediaMap(object) || !w.legacy && payload&ruleURI != 0 {
-		for key := range payloadKeys {
-			record(key)
-		}
-	}
-	if !w.legacy && payload&ruleBlob != 0 {
-		record("content")
-	}
-}
-
-func (w *walk) recordPayload(value any, depth int) {
-	snapshot := w.rulePayloads
-	w.payloadHits++
-	if snapshot.exceeded {
-		return
-	}
-	if raw, ok := value.(rawJSON); ok {
-		if key, stable := ruleIdentity(raw.original); stable {
-			w.rulePayloads.recordContainer(key)
-		}
-	}
-	value = resolvedPayload(value)
-	if key, stable := ruleIdentity(reflect.ValueOf(value)); stable {
-		if w.payloadNodes[key] {
-			return
-		}
-		if w.payloadNodes == nil {
-			w.payloadNodes = make(map[visit]bool)
-		}
-		w.payloadNodes[key] = true
-	}
-	if depth >= maxWalkDepth || snapshot.remaining == 0 {
-		snapshot.exceeded = true
-		return
-	}
-	snapshot.remaining--
-	switch child := value.(type) {
-	case string:
-		snapshot.recordText(child)
-	case map[string]any:
-		for _, entry := range child {
-			w.recordPayload(entry, depth+1)
-		}
-	case []any:
-		if isBufferData(child) {
-			return
-		}
-		if len(child) > snapshot.remaining {
-			snapshot.exceeded = true
-			return
-		}
-		for _, entry := range child {
-			w.recordPayload(entry, depth+1)
-		}
-	}
-}
-
-func resolvedPayload(value any) any {
-	switch encoded := value.(type) {
-	case serialized:
-		return encoded.value
-	case rawJSON:
-		return encoded.value
-	default:
-		return value
-	}
-}
-
-func (snapshot *rulePayloadSnapshot) recordContainer(key visit) {
-	if snapshot.remaining == 0 {
-		snapshot.exceeded = true
-		return
-	}
-	snapshot.remaining--
-	if start, end := ruleSliceRange(key); start < end {
-		snapshot.ranges = append(snapshot.ranges, rulePayloadRange{start, end, weak.Make((*byte)(key.ptr))})
-		return
-	}
-	if snapshot.containers == nil {
-		snapshot.containers = make(map[uintptr]weak.Pointer[byte])
-	}
-	snapshot.containers[uintptr(key.ptr)] = weak.Make((*byte)(key.ptr))
-}
-
-func (snapshot *rulePayloadSnapshot) recordOrigins(memo map[visit]any, copies map[copyKey]copied) {
-	sources := make(map[ruleObjectID]ruleObjectID)
-	for source, value := range memo {
-		if id := ruleContainerID(value); id.address != 0 && (source.typ.Kind() == reflect.Map || source.typ.Kind() == reflect.Slice) {
-			sources[id] = ruleID(source)
-		}
-	}
-	snapshot.origins = make(map[ruleObjectID]ruleObjectID)
-	for key, value := range copies {
-		id := ruleContainerID(value.out)
-		if source := sources[ruleID(key.visit)]; id.address != 0 && source.address != 0 {
-			snapshot.origins[id] = source
-		}
-	}
-}
-
-func ruleSliceRange(key visit) (start, end uintptr) {
-	start = uintptr(key.ptr)
-	end = start
-	if key.typ.Kind() == reflect.Slice {
-		end += uintptr(key.n) * key.typ.Elem().Size()
-	}
-	return start, end
-}
-
-func (snapshot *rulePayloadSnapshot) finish() {
-	slices.SortFunc(snapshot.ranges, func(left, right rulePayloadRange) int { return cmp.Compare(left.start, right.start) })
-	merged := snapshot.ranges[:0]
-	for _, current := range snapshot.ranges {
-		if len(merged) != 0 && current.start < merged[len(merged)-1].end {
-			last := &merged[len(merged)-1]
-			last.end = max(last.end, current.end)
-		} else {
-			merged = append(merged, current)
-		}
-	}
-	clear(snapshot.ranges[len(merged):])
-	snapshot.ranges = merged
-}
-
-func (rule *ruleWalk) payloadSnapshots() (snapshots [2]*rulePayloadSnapshot) {
-	if rule.argBoxes != nil {
-		snapshots[0] = rule.argBoxes.payloads
-	}
-	if rule.resultBoxes != nil && rule.resultBoxes.payloads != snapshots[0] {
-		snapshots[1] = rule.resultBoxes.payloads
-	}
-	return snapshots
-}
-
-func (rule *ruleWalk) keepPayloadRestrictions(value any) (any, bool) {
-	snapshots := rule.payloadSnapshots()
-	var cut, exceeded bool
-	for _, snapshot := range snapshots {
-		if snapshot != nil {
-			cut = cut || snapshot.cut || snapshot.exceeded
-			exceeded = exceeded || snapshot.exceeded
-		}
-	}
-	if !cut && len(rule.payloadPriors) == 0 && (snapshots[0] == nil || len(snapshots[0].text) == 0) &&
-		(snapshots[1] == nil || len(snapshots[1].text) == 0) {
-		return value, true
-	}
-	projection := ruleProjection{rule: rule, remaining: maxWalkNodes, seed: maphash.MakeSeed()}
-	out, keep, _ := transformRuleValues(value, func(value any) (any, bool, bool, bool) {
-		key, _ := ruleIdentity(reflect.ValueOf(value))
-		// Past the payload budget a snapshot may itself be a payload, so it verifies nothing.
-		if prior, present := rule.payloadPriors[key]; present && !exceeded {
-			out, keep := projection.intersect(value, prior)
-			return out, keep, true, false
-		}
-		if text, ok := value.(string); ok {
-			id := ruleText(text)
-			for _, snapshot := range snapshots {
-				if snapshot != nil && snapshot.text[id] {
-					return nil, false, false, false
-				}
-			}
-		}
-		// A container that cannot be verified keeps only the containers inside it.
-		if cut && ruleContainer(reflect.ValueOf(value)) {
-			return containersOnly(value), true, true, true
-		}
-		return value, true, false, true
-	})
-	return out, keep
-}
-
-func containersOnly(value any) any {
-	scalar := func(child any) bool { return !ruleContainer(reflect.ValueOf(child)) }
-	switch value := value.(type) {
-	case map[string]any:
-		out := maps.Clone(value)
-		maps.DeleteFunc(out, func(_ string, child any) bool { return scalar(child) })
-		return out
-	case []any:
-		return slices.DeleteFunc(slices.Clone(value), scalar)
-	}
-	return value
-}
-
-func (rule *ruleWalk) restrictedContainer(key visit) bool {
-	for _, snapshot := range rule.payloadSnapshots() {
-		if snapshot != nil && snapshot.restrictedContainer(key) {
-			return true
-		}
-	}
-	return false
-}
-
-func (snapshot *rulePayloadSnapshot) restrictedContainer(key visit) bool {
-	start, end := ruleSliceRange(key)
-	end = max(end, start+1)
-	if snapshot.containers[start].Value() != nil {
-		return true
-	}
-	index, _ := slices.BinarySearchFunc(snapshot.ranges, start, func(current rulePayloadRange, start uintptr) int {
-		if current.end <= start {
-			return -1
-		}
-		return 0
-	})
-	for _, current := range snapshot.ranges[index:] {
-		if current.start >= end {
-			break
-		}
-		if current.owner.Value() != nil {
-			return true
-		}
-	}
-	return false
 }
 
 type boxedStruct struct {
@@ -758,23 +447,6 @@ func ruleContainer(value reflect.Value) bool {
 	return value.IsValid() && (value.Type() == ruleMapType || value.Type() == ruleListType)
 }
 
-func liveRuleContainer(value reflect.Value) bool {
-	if value.Kind() != reflect.Map && value.Kind() != reflect.Slice || value.Type() == rawMessageType || ruleNativeBytes(value) {
-		return false
-	}
-	_, custom := customTarget(value)
-	return !custom
-}
-
-func (rule *ruleWalk) liveContainer(value reflect.Value, key visit) bool {
-	if !rule.projecting {
-		return false
-	}
-	_, root := rule.roots[key]
-	return root || ruleContainer(value) || value.Kind() == reflect.Slice && value.Type().Elem().Kind() != reflect.Uint8 &&
-		ruleScalar(reflect.Zero(value.Type().Elem())) && liveRuleContainer(value)
-}
-
 func ruleIdentity(value reflect.Value) (visit, bool) {
 	if value.Kind() == reflect.Slice && value.Cap() == 0 {
 		return visit{}, false
@@ -785,18 +457,14 @@ func ruleIdentity(value reflect.Value) (visit, bool) {
 func (rule *ruleWalk) splitSeeds(memo map[visit]any) {
 	rule.seeds = map[visit]any{}
 	for key, value := range memo {
-		root, projected := rule.roots[key]
-		if key.typ != ruleMapType && key.typ != ruleListType && !projected {
+		if key.typ != ruleMapType && key.typ != ruleListType {
 			continue
-		}
-		if projected {
-			value = root
 		}
 		if _, omit := value.(omitRuleSeed); omit {
 			continue
 		}
 		if rule.handler == nil {
-			if _, arg := rule.args[key]; arg && rule.keepArgs && !projected {
+			if _, arg := rule.args[key]; arg && rule.keepArgs {
 				continue
 			}
 		} else if rule.handler.nodes[ruleID(key)] == nil {
@@ -813,8 +481,7 @@ func (w *walk) ruleTyped(value reflect.Value, boxed bool) (any, bool) {
 		return w.captureTyped(value, boxed)
 	}
 	key, stable := ruleIdentity(value)
-	_, projected := rule.roots[key]
-	container := ruleContainer(value) || projected
+	container := ruleContainer(value)
 	if !w.resolve {
 		if value.Type() == reflect.TypeFor[opaqueRuleValue]() {
 			return w.intersectOpaque(value.Interface().(opaqueRuleValue))
@@ -827,10 +494,6 @@ func (w *walk) ruleTyped(value reflect.Value, boxed bool) (any, bool) {
 			return w.captureTyped(value, boxed)
 		}
 		return w.copyRuleValue(value, info)
-	}
-	if stable && rule.restrictedContainer(key) {
-		w.omitted, w.rejected, w.written = true, false, nil
-		return nil, false
 	}
 	var node *handlerNode
 	if stable && rule.handler != nil {
@@ -856,13 +519,7 @@ func (w *walk) ruleTyped(value reflect.Value, boxed bool) (any, bool) {
 			w.omitted, w.rejected, w.written = true, false, nil
 			return nil, false
 		}
-		if stable && rule.prior.seeded && rule.handler == nil && value.Kind() == reflect.Pointer {
-			if seed, seen := w.memo[key]; seen && seed == nil && rule.structRedactions(value.Type().Elem()).drop {
-				w.omitted, w.rejected, w.written = true, false, nil
-				return nil, false
-			}
-		}
-		if stable && rule.prior.fromArgs && !rule.liveContainer(value, key) {
+		if stable && rule.prior.fromArgs {
 			if old, reused := rule.args[key]; reused {
 				w.omitted, w.rejected, w.written = false, false, nil
 				if seed, omit := old.(omitRuleSeed); omit {
@@ -880,12 +537,11 @@ func (w *walk) ruleTyped(value reflect.Value, boxed bool) (any, bool) {
 	}
 	prior := rule.prior
 	defer func() { rule.prior = prior }()
-	info := ruleValue{node: node, parentSeeded: prior.seeded}
+	info := ruleValue{node: node}
 	if node != nil {
 		info.live = value.Interface()
 	}
 	if old, seeded := rule.seeds[key]; stable && seeded {
-		info.project = projected
 		_, fromArgs := rule.args[key]
 		_, fromResult := rule.result[key]
 		preferArgs := fromArgs && !fromResult
@@ -895,16 +551,11 @@ func (w *walk) ruleTyped(value reflect.Value, boxed bool) (any, bool) {
 		}
 		info.prior = rulePrior{value: old, seeded: true, fromArgs: preferArgs}
 		if rule.handler == nil {
-			info.rememberRedactions(w, old)
 			// The prior is one report's copy; the marker may be only in the other's.
-			for _, report := range [...]map[visit]any{rule.args, rule.result} {
-				if captured, present := report[key]; present {
-					info.rememberRedactions(w, captured)
-				}
-			}
-			if info.drop && old == nil && !info.parentSeeded && value.Kind() == reflect.Map {
-				if data, stable := ruleIdentity(reflect.ValueOf(value.Interface().(map[string]any)["data"])); stable {
-					info.restrictedData = rule.restrictedContainer(data)
+			for _, snapshot := range [...]any{old, rule.args[key], rule.result[key]} {
+				if object, ok := snapshot.(map[string]any); ok {
+					info.buffer = info.buffer || object["type"] == "Buffer"
+					info.payload |= markerPayload(object)
 				}
 			}
 		}
@@ -930,10 +581,7 @@ func (w *walk) ruleTyped(value reflect.Value, boxed bool) (any, bool) {
 			out = []any{}
 		}
 	} else {
-		projecting := rule.projecting
-		rule.projecting = projecting || info.project
 		out, keep = w.captureTyped(value, boxed)
-		rule.projecting = projecting
 	}
 	info.cut = cuts != w.cuts+rule.depthCuts
 	if info.node != nil {
@@ -948,38 +596,8 @@ func (w *walk) ruleTyped(value reflect.Value, boxed bool) (any, bool) {
 	return out, keep
 }
 
-func (info *ruleValue) rememberRedactions(w *walk, snapshot any) {
-	redactions := w.snapshotRedactions(snapshot)
-	info.drop = info.drop || redactions.drop
-	info.buffer = info.buffer || redactions.buffer
-	info.payload |= redactions.payload
-}
-
-func (w *walk) snapshotRedactions(snapshot any) ruleRedactions {
-	object, ok := snapshot.(map[string]any)
-	if !ok {
-		return ruleRedactions{drop: snapshot == nil}
-	}
-	key := reflect.ValueOf(object).UnsafePointer()
-	if redactions, seen := w.rule.redactions[key]; seen {
-		return redactions
-	}
-	redactions := w.objectRedactions(object, key)
-	if w.rule.redactions == nil {
-		w.rule.redactions = make(map[unsafe.Pointer]ruleRedactions)
-	}
-	w.rule.redactions[key] = redactions
-	return redactions
-}
-
-func (w *walk) objectRedactions(object map[string]any, key unsafe.Pointer) ruleRedactions {
-	redactions := ruleRedactions{
-		drop: (&walk{legacy: w.legacy}).isBytes(object), buffer: object["type"] == "Buffer", payload: markerPayload(object),
-	}
-	if lay := w.layouts[key]; lay != nil && lay.strippedURI {
-		redactions.payload |= ruleURI
-	}
-	return redactions
+func (w *walk) objectRedactions(object map[string]any) ruleRedactions {
+	return ruleRedactions{drop: (&walk{legacy: w.legacy}).isBytes(object), payload: markerPayload(object)}
 }
 
 func (w *walk) omitHandlerOpaque(value reflect.Value, key visit, node *handlerNode) bool {
@@ -1054,19 +672,13 @@ func (w *walk) copyRuleValue(value reflect.Value, info ruleValue) (any, bool) {
 	cuts := w.cuts + w.rule.depthCuts
 	shadow := info.prior.seeded && !w.rule.shadow
 	var previous *walk
-	prior := info.prior.value
 	if shadow {
 		w.rule.shadow = true
 		previous = w.contentWalk()
 		previous.nodes, previous.depth = w.nodes, w.depth
-		if visible, keep := previous.strip(prior); info.project && (!keep || previous.cuts != 0) {
-			prior = visible
-		}
+		previous.strip(info.prior.value)
 	}
-	projecting := w.rule.projecting
-	w.rule.projecting = projecting || info.project
 	out, keep := w.captureTyped(value, false)
-	w.rule.projecting = projecting
 	info.cut = info.cut || cuts != w.cuts+w.rule.depthCuts
 	if info.node != nil {
 		out = identifiableRuleOutput(out)
@@ -1080,14 +692,6 @@ func (w *walk) copyRuleValue(value reflect.Value, info ruleValue) (any, bool) {
 		}
 	}
 	if info.prior.seeded && w.rule.handler == nil {
-		if info.drop && !info.parentSeeded && info.prior.value == nil {
-			if info.restrictedData {
-				return nil, true
-			}
-			if current, ok := value.Interface().(map[string]any); ok && isBufferData(current["data"]) {
-				return nil, true
-			}
-		}
 		if object, ok := out.(map[string]any); ok {
 			previous, _ := info.prior.value.(map[string]any)
 			if lay := w.layouts[reflect.ValueOf(previous).UnsafePointer()]; lay != nil {
@@ -1097,17 +701,6 @@ func (w *walk) copyRuleValue(value reflect.Value, info ruleValue) (any, bool) {
 					}
 				}
 			}
-			if info.drop {
-				if !w.legacy || w.depth != 0 || !info.buffer {
-					w.omitted = true
-					return nil, false
-				}
-				maps.DeleteFunc(object, func(key string, current any) bool {
-					prior, present := previous[key]
-					return !present || !ruleJSONEqual(prior, current)
-				})
-				info.payload |= ruleMedia
-			}
 			if previous != nil && info.payload&ruleBlob != 0 {
 				oldType, _ := previous["type"].(string)
 				if oldType != "" && object["type"] != oldType {
@@ -1115,15 +708,6 @@ func (w *walk) copyRuleValue(value reflect.Value, info ruleValue) (any, bool) {
 				}
 			}
 			info.payload.strip(w, object)
-		}
-	}
-	if keep && info.project {
-		out = identifiableRuleOutput(out)
-		if key, stable := ruleIdentity(reflect.ValueOf(out)); stable {
-			if w.rule.payloadPriors == nil {
-				w.rule.payloadPriors = make(map[visit]any)
-			}
-			w.rule.payloadPriors[key] = prior
 		}
 	}
 	if key, ok := ruleIdentity(reflect.ValueOf(out)); keep && ok && info.node != nil {
@@ -1419,7 +1003,7 @@ func (rule *ruleWalk) intersectNode(live, delivered any, info ruleValue) (any, b
 					out[key] = child
 				}
 			} else if !existed && !present && !info.cut {
-				if guarded, keep, _ := guardRuleStrings(value, func(text string) bool { return rule.blocked[text] }); keep {
+				if guarded, keep, _ := guardRuleStrings(value, rule.blocked); keep {
 					out[key] = guarded
 				}
 			}
@@ -1462,13 +1046,13 @@ func (rule *ruleWalk) intersectEntry(live, delivered, raw, old any, parent *hand
 		if _, text := old.(string); text && old == delivered {
 			return delivered, true
 		}
-		guarded, keep, _ := guardRuleStrings(delivered, func(text string) bool { return rule.blocked[text] })
+		guarded, keep, _ := guardRuleStrings(delivered, rule.blocked)
 		return guarded, keep
 	}
 	if !ruleJSONEqual(live, delivered) {
 		return nil, false
 	}
-	guarded, keep, _ := guardRuleStrings(live, func(text string) bool { return rule.blocked[text] })
+	guarded, keep, _ := guardRuleStrings(live, rule.blocked)
 	return guarded, keep
 }
 
@@ -1575,23 +1159,15 @@ func addRuleString(set map[string]bool, value any) {
 	}
 }
 
-func guardRuleStrings(value any, blocked func(string) bool) (any, bool, bool) {
-	return transformRuleValues(value, func(value any) (any, bool, bool, bool) {
-		text, ok := value.(string)
-		return value, !ok || !blocked(text), false, !ok
-	})
-}
-
-func transformRuleValues(value any, transform func(any) (out any, keep, changed, descend bool)) (any, bool, bool) {
-	value, keep, changed, descend := transform(value)
-	if !keep || !descend {
-		return value, keep, changed
-	}
+// guardRuleStrings leaves out every blocked string; changed is whether value holds one below its root.
+func guardRuleStrings(value any, blocked map[string]bool) (out any, keep, changed bool) {
 	switch value := value.(type) {
+	case string:
+		return value, !blocked[value], false
 	case map[string]any:
 		var out map[string]any
 		for key, child := range value {
-			guarded, keep, changed := transformRuleValues(child, transform)
+			guarded, keep, changed := guardRuleStrings(child, blocked)
 			if !keep || changed {
 				if out == nil {
 					out = maps.Clone(value)
@@ -1609,7 +1185,7 @@ func transformRuleValues(value any, transform func(any) (out any, keep, changed,
 	case []any:
 		var out []any
 		for index, child := range value {
-			guarded, keep, changed := transformRuleValues(child, transform)
+			guarded, keep, changed := guardRuleStrings(child, blocked)
 			if out == nil && (!keep || changed) {
 				out = append(make([]any, 0, len(value)), value[:index]...)
 			}
@@ -1621,160 +1197,7 @@ func transformRuleValues(value any, transform func(any) (out any, keep, changed,
 			return out, true, true
 		}
 	}
-	return value, true, changed
-}
-
-type ruleProjection struct {
-	rule      *ruleWalk
-	remaining int
-	seed      maphash.Seed
-	hashes    map[ruleObjectID]uint64
-}
-
-func (projection *ruleProjection) intersect(live, prior any) (any, bool) {
-	if projection.remaining == 0 {
-		return nil, false
-	}
-	projection.remaining--
-	switch live := live.(type) {
-	case map[string]any:
-		previous, ok := prior.(map[string]any)
-		if !ok || (live == nil) != (previous == nil) {
-			return nil, false
-		}
-		out := make(map[string]any, min(len(live), len(previous)))
-		for key, child := range live {
-			if old, present := previous[key]; present {
-				if child, keep := projection.intersect(child, old); keep {
-					out[key] = child
-				}
-			}
-		}
-		return out, true
-	case []any:
-		previous, ok := prior.([]any)
-		if !ok || (live == nil) != (previous == nil) {
-			return nil, false
-		}
-		return projection.list(live, previous), true
-	default:
-		switch live.(type) {
-		case nil, bool, string:
-			return live, live == prior
-		default:
-			number := ruleJSONNumber(live)
-			return live, number != "" && number == ruleJSONNumber(prior)
-		}
-	}
-}
-
-func (projection *ruleProjection) list(live, prior []any) []any {
-	out := make([]any, 0, min(len(live), len(prior)))
-	if len(live) == 0 || len(prior) == 0 || len(prior) > maxWalkNodes {
-		return out
-	}
-	pairs, used := make([]int, len(live)), make([]bool, len(prior))
-	identities := make(map[ruleObjectID][]int)
-	for index, item := range prior {
-		id := ruleContainerID(item)
-		for _, snapshot := range projection.rule.payloadSnapshots() {
-			if snapshot != nil {
-				if source, ok := snapshot.origins[id]; ok {
-					identities[source] = append(identities[source], index)
-					break
-				}
-			}
-		}
-	}
-	for index, item := range live {
-		id := projection.rule.origins[ruleContainerID(item)]
-		if slots, known := identities[id]; known {
-			if len(slots) == 0 {
-				pairs[index] = -1
-			} else {
-				pairs[index], used[slots[0]], identities[id] = slots[0]+1, true, slots[1:]
-			}
-		}
-	}
-	var equal map[uint64][]int
-	budget := 2 * maxWalkNodes
-	for index, item := range live {
-		if pairs[index] != 0 {
-			continue
-		}
-		if equal == nil {
-			equal = make(map[uint64][]int)
-			for slot, old := range prior {
-				if !used[slot] {
-					if hash, ok := projection.fingerprint(old, &budget); ok {
-						equal[hash] = append(equal[hash], slot)
-					}
-				}
-			}
-		}
-		if hash, ok := projection.fingerprint(item, &budget); ok {
-			if slots := equal[hash]; len(slots) != 0 && ruleJSONEqual(item, prior[slots[0]]) {
-				pairs[index], used[slots[0]], equal[hash] = slots[0]+1, true, slots[1:]
-			}
-		}
-	}
-	for index, item := range live {
-		slot := pairs[index] - 1
-		if pairs[index] == 0 && len(live) == len(prior) && !used[index] && ruleContainer(reflect.ValueOf(item)) {
-			slot = index
-		}
-		if slot >= 0 {
-			if child, keep := projection.intersect(item, prior[slot]); keep {
-				out = append(out, child)
-			}
-		}
-	}
-	return out
-}
-
-func (projection *ruleProjection) fingerprint(value any, budget *int) (uint64, bool) {
-	if *budget == 0 {
-		return 0, false
-	}
-	*budget--
-	id := ruleContainerID(value)
-	if hash, ok := projection.hashes[id]; ok {
-		return hash, true
-	}
-	var hash uint64
-	switch value := value.(type) {
-	case map[string]any:
-		hash = 1
-		for key, item := range value {
-			child, ok := projection.fingerprint(item, budget)
-			if !ok {
-				return 0, false
-			}
-			hash ^= maphash.Comparable(projection.seed, [2]uint64{maphash.String(projection.seed, key), child})
-		}
-	case []any:
-		hash = 2
-		for _, item := range value {
-			child, ok := projection.fingerprint(item, budget)
-			if !ok {
-				return 0, false
-			}
-			hash = maphash.Comparable(projection.seed, [2]uint64{hash, child})
-		}
-	case string:
-		return maphash.String(projection.seed, value), true
-	case nil, bool:
-		return maphash.Comparable(projection.seed, value), true
-	default:
-		return maphash.Comparable(projection.seed, [2]string{"number", ruleJSONNumber(value)}), true
-	}
-	if id.address != 0 {
-		if projection.hashes == nil {
-			projection.hashes = make(map[ruleObjectID]uint64)
-		}
-		projection.hashes[id] = hash
-	}
-	return hash, true
+	return value, true, false
 }
 
 func ruleJSONEqual(live, delivered any) bool {

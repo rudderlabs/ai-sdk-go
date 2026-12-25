@@ -29,8 +29,8 @@ func TestDirectRuleResultBeforeNameURI(t *testing.T) {
 			}
 			interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup"})
 			interaction.End(EndOptions{})
-			if picked := rec.props(t, "looked_up")["picked"]; mustJSON(picked) != `{"keep":true}` {
-				t.Errorf("picked = %s, want only the non-sensitive field", mustJSON(picked))
+			if picked := rec.props(t, "looked_up")["picked"]; mustJSON(picked) != `{"keep":true,"mime_type":"image/png","type":"blob"}` {
+				t.Errorf("picked = %s, want the saved copy", mustJSON(picked))
 			}
 		})
 	}
@@ -146,29 +146,6 @@ func TestObservedRuleSliceViews(t *testing.T) {
 			t.Errorf("picked = %s, want %s", got, mustJSON(delivered))
 		}
 	})
-}
-
-func TestDirectRuleRepeatedSnapshotClassification(t *testing.T) {
-	w := &walk{rule: &ruleWalk{}}
-	shared := map[string]any{"type": "image"}
-	var first ruleValue
-	first.rememberRedactions(w, shared)
-	if first.payload&ruleMedia == 0 {
-		t.Fatal("initial classification did not identify an image")
-	}
-	delete(shared, "type")
-	for index := range 6000 {
-		var alias ruleValue
-		alias.rememberRedactions(w, shared)
-		if alias.ruleRedactions != first.ruleRedactions {
-			t.Fatalf("alias %d recomputed the classification: %+v", index, alias.ruleRedactions)
-		}
-	}
-	var distinct ruleValue
-	distinct.rememberRedactions(w, map[string]any{})
-	if distinct.payload != 0 || len(w.rule.redactions) != 2 {
-		t.Errorf("wanted a separate classification for the distinct object, got %+v with %d cache entries", distinct.ruleRedactions, len(w.rule.redactions))
-	}
 }
 
 func TestObservedRuleSubsliceViewIsOmitted(t *testing.T) {

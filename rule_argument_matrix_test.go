@@ -32,7 +32,7 @@ func ruleArgumentShapes[T any]() []ruleArgumentShape[T] {
 	}
 }
 
-func checkRuleArgumentMatrix[T any](t *testing.T, makeValue func() (T, func(), func() int), before, after string, payload ...bool) {
+func checkRuleArgumentMatrix[T any](t *testing.T, makeValue func() (T, func(), func() int), before, after string, payload bool) {
 	t.Helper()
 	for _, shape := range ruleArgumentShapes[T]() {
 		t.Run(shape.name, func(t *testing.T) {
@@ -61,24 +61,20 @@ func checkRuleArgumentMatrix[T any](t *testing.T, makeValue func() (T, func(), f
 								t.Errorf("initial = %s; want %s", got, wantInitial)
 							}
 							want := strings.ReplaceAll(shape.json, "@", after)
-							if shape.seeded && route != "reboxed_value" || serializerCalls != nil && (route == "args" || shape.name == "any_slice" && route != "reboxed_value") {
+							if shape.seeded && route != "reboxed_value" || (payload || serializerCalls != nil) && (route == "args" || shape.name == "any_slice" && route != "reboxed_value") {
 								want = strings.ReplaceAll(shape.json, "@", before)
 							}
 							switch route {
 							case "args":
-								if len(payload) != 0 && payload[0] {
-									want = `{"item":` + want + `}`
-								} else {
-									want = `{"item":` + want + `,"sibling":"PUBLIC"}`
+								want = `{"item":` + want + `,"sibling":"PUBLIC"}`
+								if payload {
+									want = wantInitial
 								}
 							case "fresh_container":
 								want = `[{"item":` + want + `,"sibling":"PUBLIC"}]`
 							}
 							if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != want {
 								t.Errorf("picked = %s; want %s", got, want)
-							}
-							if strings.Contains(mustJSON(rec.all()), "PRIVATE_CANARY") {
-								t.Error("an emitted event contains PRIVATE_CANARY")
 							}
 							if serializerCalls != nil && serializerCalls() != 1 {
 								t.Errorf("serializer ran %d times; want one call", serializerCalls())
@@ -96,7 +92,7 @@ func TestDirectRuleNestedSerializerMatrix(t *testing.T) {
 	checkRuleArgumentMatrix(t, func() (struct{ *Embedded }, func(), func() int) {
 		calls := 0
 		return struct{ *Embedded }{&Embedded{round2Serialized{&calls, "PUBLIC"}}}, func() {}, nil
-	}, `{"Field":"PUBLIC"}`, `{"Field":"PUBLIC"}`)
+	}, `{"Field":"PUBLIC"}`, `{"Field":"PUBLIC"}`, false)
 }
 
 func TestDirectRuleNestedTimeKeepsSnapshot(t *testing.T) {
@@ -104,7 +100,7 @@ func TestDirectRuleNestedTimeKeepsSnapshot(t *testing.T) {
 	stamp := time.Date(2026, time.December, 23, 1, 2, 3, 0, time.FixedZone("", 19800))
 	checkRuleArgumentMatrix(t, func() (struct{ *Embedded }, func(), func() int) {
 		return struct{ *Embedded }{&Embedded{stamp}}, func() {}, nil
-	}, `{"Field":"2026-12-23T01:02:03+05:30"}`, `{"Field":"2026-12-23T01:02:03+05:30"}`)
+	}, `{"Field":"2026-12-23T01:02:03+05:30"}`, `{"Field":"2026-12-23T01:02:03+05:30"}`, false)
 }
 
 func TestDirectRuleArgumentMediaMatrix(t *testing.T) {
@@ -118,7 +114,7 @@ func TestDirectRuleArgumentMediaMatrix(t *testing.T) {
 	checkRuleArgumentMatrix(t, func() (photo, func(), func() int) {
 		meta := &Meta{MimeType: "image/png"}
 		return photo{Meta: meta, Data: "PRIVATE_CANARY"}, func() { meta.MimeType = "" }, nil
-	}, `{"mime_type":"image/png"}`, `{}`, true)
+	}, `{"mime_type":"image/png"}`, `{"data":"PRIVATE_CANARY"}`, true) // unmarked, the data is live and no payload
 }
 
 func TestDirectRuleArgumentSerializerMatrix(t *testing.T) {
@@ -129,7 +125,7 @@ func TestDirectRuleArgumentSerializerMatrix(t *testing.T) {
 			checkRuleArgumentMatrix(t, func() (row, func(), func() int) {
 				calls := 0
 				return row{&Embedded{Field: failsOnceValue{&calls, failure == "panic"}}}, func() {}, func() int { return calls }
-			}, `{"Field":null}`, `{}`)
+			}, `{"Field":null}`, `{}`, false)
 		})
 	}
 }

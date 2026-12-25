@@ -27,8 +27,8 @@ func TestRound1DirectURI(t *testing.T) {
 			delete(part, "type")
 			return map[string]any{"picked": part}
 		})
-		if got := mustJSON(props["picked"]); got != `{"mime_type":"image/png"}` {
-			t.Errorf("picked = %s", got)
+		if got := mustJSON(props["picked"]); got != `{"mime_type":"image/png","type":"blob"}` {
+			t.Errorf("picked = %s, want the saved copy", got)
 		}
 	})
 }
@@ -156,8 +156,8 @@ func TestRound1WholeBufferDrop(t *testing.T) {
 			part["data"] = "replacement"
 			return map[string]any{"picked": part}
 		})
-		if _, sent := props["picked"]; sent {
-			t.Errorf("the dropped Buffer was sent: %v", props["picked"])
+		if picked, sent := props["picked"]; !sent || picked != nil {
+			t.Errorf("picked = %v (sent: %t), want the dropped Buffer's null", picked, sent)
 		}
 	})
 }

@@ -731,6 +731,7 @@ type recordedTool struct {
 	duration                                            *time.Duration
 	args, result                                        any
 	argsBeforeName                                      bool
+	savedCopies                                         bool // a payload was reported, or may have been
 	argsContent, resultContent                          captureReport
 	hasResult, settled, fired                           bool
 	ruleOutcome                                         *toolRuleOutcome
@@ -2186,6 +2187,11 @@ func (i *Interaction) recordToolCalls(fromSpan, outputFailure bool, calls ...Too
 				captured[n] = captureResolvedWith(map[string]any{"args": call.Args, "result": call.Result}, true, recordRule, nil, nil)
 			}
 		}
+		// Calls of one batch can share objects, so a payload in one covers them all.
+		savedCopies := false
+		for n, call := range calls {
+			savedCopies = savedCopies || !captured[n].noPayload && (call.Args != nil || call.Result != nil)
+		}
 		var fire []*recordedTool
 		i.mu.Lock()
 		if i.ended {
@@ -2259,6 +2265,7 @@ func (i *Interaction) recordToolCalls(fromSpan, outputFailure bool, calls ...Too
 				}
 			}
 			tool.structuredCandidate = tool.structuredCandidate || call.StructuredCandidate
+			tool.savedCopies = tool.savedCopies || savedCopies
 			if fromSpan || call.Result != nil {
 				tool.resultSeen = true
 			}
@@ -2357,6 +2364,7 @@ func (i *Interaction) recordToolResult(id string, result ToolResult, hasResult, 
 			tool.resultSeen = true
 			if hasResult && !tool.hasResult {
 				tool.resultContent = content
+				tool.savedCopies = tool.savedCopies || !content.noPayload && result.Result != nil
 			}
 			mergeToolResult(tool, result, hasResult, outputFailure)
 			if tool.fired || tool.ruleOutcome != nil {
@@ -2557,9 +2565,17 @@ func evaluateToolRule(rule ToolEventRule, t recordedTool, capture capture.Resolv
 			}
 		}
 	}
-	properties, omitted := captureRuleProperties(custom, nil,
-		captureSeed{memo: t.argsContent.memo, boxes: t.argsContent.boxes, layouts: t.argsContent.layouts, keepContainers: t.argsBeforeName, ruleRoot: args},
-		captureSeed{memo: t.resultContent.memo, boxes: t.resultContent.boxes, layouts: t.resultContent.layouts, ruleRoot: t.result})
+	seeds := []captureSeed{
+		{memo: t.argsContent.memo, boxes: t.argsContent.boxes, layouts: t.argsContent.layouts, keepContainers: t.argsBeforeName},
+		{memo: t.resultContent.memo, boxes: t.resultContent.boxes, layouts: t.resultContent.layouts},
+	}
+	var properties map[string]any
+	var omitted map[string]bool
+	if t.savedCopies { // the rule's changes could expose the payload
+		properties, omitted = capturePropertiesWithOmissions(custom, seeds...)
+	} else {
+		properties, omitted = captureRuleProperties(custom, nil, seeds...)
+	}
 	resultSize := -1
 	if t.hasResult {
 		resultSize = t.resultContent.size
@@ -3681,7 +3697,7 @@ func (i *Interaction) restorePending(snapshot *PausedInteraction) {
 		}
 	}
 	for _, p := range snapshot.PendingTools {
-		c := &recordedTool{}
+		c := &recordedTool{savedCopies: true} // the snapshot doesn't say what the call held
 		c.name = pendingText(p, "tool_name")
 		c.rawName = pendingText(p, "raw_name")
 		c.id = pendingText(p, "tool_call_id")

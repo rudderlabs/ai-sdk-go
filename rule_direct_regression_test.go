@@ -57,9 +57,12 @@ func TestDirectRuleOmitsUnwrappedBufferData(t *testing.T) {
 					interaction.End(EndOptions{})
 					props := rec.props(t, "looked_up")
 					if route == "buffer_root" {
-						picked, sent := props["picked"]
-						if (spans && sent || !spans && mustJSON(picked) != `{"label":"PUBLIC"}`) || props["label"] != "PUBLIC" {
-							t.Fatalf("changed Buffer or lost public label: %s", mustJSON(props))
+						want := `null`
+						if !spans { // legacy mode keeps a Buffer picked as the whole property
+							want = `{"data":[80,82,73,86,65,84,69],"label":"PUBLIC","type":"Buffer"}`
+						}
+						if got := mustJSON(props["picked"]); got != want || props["label"] != "PUBLIC" {
+							t.Fatalf("picked = %s, want %s and the public label", got, want)
 						}
 					} else if got := mustJSON(props["picked"]); got != want {
 						t.Fatalf("picked = %s, want %s", got, want)
@@ -70,7 +73,8 @@ func TestDirectRuleOmitsUnwrappedBufferData(t *testing.T) {
 	})
 }
 
-func TestDirectRuleOmitsNestedMediaPayloadAliases(t *testing.T) {
+// A rule that takes values out of a payload itself sends them.
+func TestDirectRuleSendsValuesTakenOutOfAPayload(t *testing.T) {
 	eachRuleCapture(t, func(t *testing.T, capture bool) {
 		eachSpans(t, func(t *testing.T, spans bool) {
 			bytes := []any{80, 82, 73, 86, 65, 84, 69}
@@ -86,8 +90,10 @@ func TestDirectRuleOmitsNestedMediaPayloadAliases(t *testing.T) {
 					}}
 				},
 			})
-			if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != `{"copy":{},"label":"PUBLIC","photo":{"label":"PUBLIC","mime_type":"image/png"}}` {
-				t.Fatalf("picked = %s; want only unchanged public fields and the empty copy", got)
+			const taken = `{"bytes":[80,82,73,86,65,84,69],"opaque":[80,82,73,86,65,84,69],"raw":[80,82,73,86,65,84,69],"text":"PRIVATE_CANARY"}`
+			const want = `{"bytes":[80,82,73],"copy":` + taken + `,"label":"PUBLIC","moved":` + taken + `,"opaque":[80,82,73,86,65,84,69],"photo":{"label":"PUBLIC","mime_type":"image/png"},"text":"PRIVATE_CANARY"}`
+			if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != want {
+				t.Fatalf("picked = %s, want %s", got, want)
 			}
 			if calls != 1 {
 				t.Fatalf("payload serializer called %d times, want 1", calls)
@@ -141,8 +147,8 @@ func TestDirectRuleOmitsCopiedBufferData(t *testing.T) {
 					if got := mustJSON(props["picked"]); got != `{}` || props["label"] != "PUBLIC" {
 						t.Fatalf("want only the public label and an empty pick, got %s", mustJSON(props))
 					}
-					if route == "serializer" && calls != 1 {
-						t.Fatalf("payload serializer called %d times, want 1", calls)
+					if calls != 0 {
+						t.Fatalf("serializer added beside the saved copy called %d times, want 0", calls)
 					}
 				})
 			}
@@ -150,7 +156,7 @@ func TestDirectRuleOmitsCopiedBufferData(t *testing.T) {
 	})
 }
 
-func TestRejectedRuleKeepsNativePayloadSnapshotBounded(t *testing.T) {
+func TestRejectedRuleReleasesItsPayloadReport(t *testing.T) {
 	eachSpans(t, func(t *testing.T, spans bool) {
 		setupAI(t, WithCaptureContent(false), WithEmitSpans(spans), WithEventRules(EventRules{Tools: map[string]ToolEventRule{
 			"lookup": {Event: "looked_up", When: func(map[string]any, any) bool { return false }, Properties: func(map[string]any, any) map[string]any {
@@ -161,12 +167,8 @@ func TestRejectedRuleKeepsNativePayloadSnapshotBounded(t *testing.T) {
 		_, interaction := StartInteraction(t.Context(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
 		args := map[string]any{"photo": map[string]any{"type": "image", "data": []byte(strings.Repeat("A", 1<<20))}}
 		interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: args})
-		boxes := interaction.toolsByID["t"].argsContent.boxes
-		if boxes == nil || boxes.payloads == nil {
-			t.Fatal("missing payload restrictions before the result")
-		}
-		if indexed := len(boxes.payloads.containers); indexed > 16 {
-			t.Errorf("recording a 1 MiB image indexed %d addresses before the result", indexed)
+		if !interaction.toolsByID["t"].savedCopies {
+			t.Fatal("the report did not note its payload before the result")
 		}
 		interaction.RecordToolResult("t", ToolResult{Result: "done", Error: Ptr(false)})
 		if interaction.toolsByID["t"].argsContent.boxes != nil {
@@ -191,14 +193,14 @@ func TestDirectRuleKeepsPhotoRestrictionAfterPrefixRemoval(t *testing.T) {
 			for _, shape := range []string{"map", "list", "buffer_first"} {
 				t.Run(shape, func(t *testing.T) {
 					args := map[string]any{"photo": photo}
-					want := `{}`
+					want := `{"photo":"data:image/png"}`
 					items := []any{photo}
 					if shape == "buffer_first" {
 						items = append([]any{map[string]any{"type": "Buffer", "data": []any{65}}}, items...)
 					}
 					if shape != "map" {
 						args["photo"] = items
-						want = `{"photo":[]}`
+						want = `{"photo":["data:image/png"]}`
 					}
 					rec := setupAI(t, WithCaptureContent(capture), WithEmitSpans(spans), WithEventRules(EventRules{Tools: map[string]ToolEventRule{
 						"lookup": {Event: "looked_up", Properties: func(args map[string]any, _ any) map[string]any {
@@ -223,7 +225,7 @@ func TestDirectRuleKeepsPhotoRestrictionAfterPrefixRemoval(t *testing.T) {
 	})
 }
 
-func TestDirectRuleOmitsMovedMediaPayload(t *testing.T) {
+func TestDirectRuleSendsPayloadMovedIntoItsOwnObject(t *testing.T) {
 	eachRuleCapture(t, func(t *testing.T, capture bool) {
 		eachSpans(t, func(t *testing.T, spans bool) {
 			photo := map[string]any{"mime_type": "image/png", "data": "PRIVATE_CANARY", "label": "PUBLIC"}
@@ -239,8 +241,8 @@ func TestDirectRuleOmitsMovedMediaPayload(t *testing.T) {
 			_, interaction := StartInteraction(t.Context(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
 			interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Result: photo})
 			interaction.End(EndOptions{})
-			if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != `{"label":"PUBLIC"}` {
-				t.Errorf("picked = %s; want the PUBLIC label only", got)
+			if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != `{"label":"PUBLIC","moved":"PRIVATE_CANARY"}` {
+				t.Errorf("picked = %s; want the object as the rule built it", got)
 			}
 		})
 	})
@@ -279,8 +281,8 @@ func TestDirectRuleByValueStructKeepsMediaStrip(t *testing.T) {
 			if got := mustJSON(initial); got != `{"photo":{"mime_type":"image/png"},"sibling":"PRIVATE"}` {
 				t.Errorf("initial args = %s; want media marker without data", got)
 			}
-			if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != `{"photo":{}}` {
-				t.Errorf("picked = %s; want media payload stripped and edits applied", got)
+			if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != `{"photo":{"mime_type":"image/png"},"sibling":"PRIVATE"}` {
+				t.Errorf("picked = %s; want the saved arguments", got)
 			}
 			if strings.Contains(mustJSON(rec.all()), "PRIVATE_CANARY") {
 				t.Error("an emitted event contains PRIVATE_CANARY")

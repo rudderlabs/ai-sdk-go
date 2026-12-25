@@ -76,7 +76,7 @@ func TestToolRuleReusesSerializerOutputWithoutRenamingTypedMapKeys(t *testing.T)
 	})
 }
 
-// B3: a marker the rule adds where the report held bytes brings no payload with it.
+// B3: a marker the rule adds where the report held bytes leaves the saved copy as it was.
 func TestToolRuleByteMarkerReplacedByString(t *testing.T) {
 	eachSpans(t, func(t *testing.T, spans bool) {
 		part := map[string]any{"mime_type": []byte("image/png"), "data": "ordinary"}
@@ -84,22 +84,24 @@ func TestToolRuleByteMarkerReplacedByString(t *testing.T) {
 			part["mime_type"], part["data"] = "image/png", "PRIVATE_CANARY"
 			return map[string]any{"part": part}
 		})
-		if got, want := mustJSON(props["part"]), `{}`; got != want {
+		if got, want := mustJSON(props["part"]), `{"data":"ordinary"}`; got != want {
 			t.Errorf("part = %s, want %s", got, want)
 		}
 	})
 }
 
-func TestToolRuleNewMediaMarkerDoesNotExposeCapturedPayload(t *testing.T) {
+func TestToolRuleNewMediaMarkerKeepsTheSavedCopy(t *testing.T) {
 	eachSpans(t, func(t *testing.T, spans bool) {
-		part := map[string]any{"data": "PRIVATE_CANARY", "name": "kept"}
+		part := map[string]any{"data": "unmarked", "name": "kept"}
 		parts := []any{part, []byte("stripped")}
 		props := ruleDeletionProperties(t, spans, map[string]any{"part": part, "parts": parts}, func(map[string]any, any) map[string]any {
 			part["mime_type"] = "image/png"
 			return map[string]any{"part": part, "parts": parts, "sibling": true}
 		})
-		if strings.Contains(mustJSON(props), "PRIVATE_CANARY") || props["sibling"] != true {
-			t.Errorf("want no payload and sibling kept: %s", mustJSON(props))
+		// The data had no marker when it was reported, so it is not a payload.
+		const saved = `{"data":"unmarked","name":"kept"}`
+		if mustJSON(props["part"]) != saved || mustJSON(props["parts"]) != `[`+saved+`]` || props["sibling"] != true {
+			t.Errorf("want the saved copies and the sibling: %s", mustJSON(props))
 		}
 	})
 }

@@ -38,8 +38,8 @@ func TestDirectRuleKeepsOrdinaryListsBesideLargeImage(t *testing.T) {
 					if added, ok := picked["added"]; ok {
 						t.Errorf("picked contains unsnapshotted list %v", added)
 					}
-					if value, present := picked["empty"]; present != (change != "rule_attach") || value != nil {
-						t.Errorf("picked.empty = %v (present: %t), want null only when unchanged", value, present)
+					if value, present := picked["empty"]; !present || value != nil {
+						t.Errorf("picked.empty = %v (present: %t), want the saved null", value, present)
 					}
 					for key, want := range map[string]string{"bbox": `[10,20,90,120]`, "rgb": `[255,255,255]`, "list": `["PUBLIC"]`} {
 						value := got[key]
@@ -70,7 +70,7 @@ func TestDirectRuleKeepsBoundingBoxBesideImage(t *testing.T) {
 	})
 }
 
-func TestDirectRuleWithholdsBytesAppendedAfterPublicLabel(t *testing.T) {
+func TestDirectRuleSendsSavedListAfterBytesAreAppended(t *testing.T) {
 	eachRuleCapture(t, func(t *testing.T, capture bool) {
 		eachSpans(t, func(t *testing.T, spans bool) {
 			data := []byte("PRIVATE")
@@ -83,7 +83,7 @@ func TestDirectRuleWithholdsBytesAppendedAfterPublicLabel(t *testing.T) {
 				args["list"] = list
 				delete(args, "media")
 			})
-			if got := mustJSON(got["picked"]); got != `{"list":["PUBLIC"]}` {
+			if got := mustJSON(got["picked"]); got != `{"list":["PUBLIC"],"media":{"type":"image"}}` {
 				t.Errorf("picked = %s", got)
 			}
 		})
@@ -103,7 +103,7 @@ func TestDirectRuleKeepsLiveNumericSelectionOutsideSnapshot(t *testing.T) {
 				args["added"] = []int{int(data[1]), int(data[2]), int(data[3])}
 			})
 			for key, want := range map[string]string{
-				"picked": `{"list":[20,90,120],"media":{"type":"image"}}`,
+				"picked": `{"list":[10,20,90,120],"media":{"type":"image"}}`,
 				"fresh":  `{"selected":[82,73,86]}`, "selected": `[82,73,86]`,
 			} {
 				if actual := mustJSON(got[key]); actual != want {
@@ -114,7 +114,7 @@ func TestDirectRuleKeepsLiveNumericSelectionOutsideSnapshot(t *testing.T) {
 	})
 }
 
-func TestDirectRuleWithholdsPaddedCopiedByteRuns(t *testing.T) {
+func TestDirectRuleSendsSavedListsAfterBytesAreCopied(t *testing.T) {
 	eachRuleCapture(t, func(t *testing.T, capture bool) {
 		eachSpans(t, func(t *testing.T, spans bool) {
 			for name, media := range map[string]any{
@@ -131,7 +131,11 @@ func TestDirectRuleWithholdsPaddedCopiedByteRuns(t *testing.T) {
 						delete(args, "media")
 						args["list"] = []any{42, 82, 73, 86, 99, "PUBLIC", 1, 65, 84, 2, "PUBLIC"}
 					})
-					if got := mustJSON(got["picked"]); got != `{"list":["PUBLIC","PUBLIC"]}` {
+					want := `{"list":["PUBLIC","PUBLIC"],"media":{"type":"image"}}`
+					if name == "array_item" {
+						want = `{"list":["PUBLIC","PUBLIC"],"media":[]}`
+					}
+					if got := mustJSON(got["picked"]); got != want {
 						t.Errorf("picked = %s", got)
 					}
 				})

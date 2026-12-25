@@ -95,9 +95,9 @@ func TestDirectRuleResultKeepsMediaStrip(t *testing.T) {
 		for _, copyResult := range []bool{false, true} {
 			meta := &Meta{MimeType: "image/png"}
 			result := map[string]any{"item": []any{photo{meta, "PRIVATE_CANARY"}}, "sibling": "PRIVATE"}
-			want := `{"item":[{}],"sibling":"PRIVATE"}`
+			want := `{"item":[{"mime_type":"image/png"}],"sibling":"PRIVATE"}`
 			if copyResult {
-				want = `{"item":[{}],"sibling":"PUBLIC"}`
+				want = `{"item":[{"mime_type":"image/png"}],"sibling":"PUBLIC"}`
 			}
 			initial, rec := report(result, ToolEventRule{Properties: func(_ map[string]any, result any) map[string]any {
 				object := result.(map[string]any)
