@@ -994,10 +994,8 @@ func captureResolvedWith(v any, fields, ruleURI bool, consume func(any), seeds [
 		for _, field := range w.fieldBoxes {
 			intersect = intersect || field.intersect
 		}
-		if !hasBoxes && !intersect {
-			for _, field := range w.fieldBoxes {
-				field.containers = nil
-			}
+		if hasBoxes || intersect {
+			w.recordContainers(resolved.(map[string]any))
 		}
 	} else if w.boxField != nil {
 		shared.copyBoxedSnapshot(resolved, w.boxField)
@@ -2015,18 +2013,8 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 			key, stable = ruleIdentity(rv)
 		}
 		if stable {
-			field := w.boxField
-			if field != nil && field.containers == nil {
-				field = nil
-			}
 			if value, seen := w.lookupMemoIn(memo, key); seen {
-				if field != nil && !field.containers[ruleID(key)] {
-					field.reused = true
-				}
 				return value, true
-			}
-			if field != nil {
-				field.containers[ruleID(key)] = true
 			}
 		}
 	}
@@ -2397,7 +2385,7 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 				w.propertySeedHits = 0
 			}
 			if w.fieldBoxes != nil && w.depth == 1 {
-				w.boxField = &boxedField{containers: make(map[ruleObjectID]bool)}
+				w.boxField = &boxedField{}
 				w.fieldBoxes[entry.name] = w.boxField
 			}
 			if e, keep := w.typed(entry.value, false); keep && !w.isBytes(e) {

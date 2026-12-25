@@ -116,10 +116,9 @@ func (rule *ruleWalk) intersectCaptured(seed captureSeed) {
 		rule.roots[key] = prior
 	}
 	for key := range seed.memo {
-		// A combined report's memo holds both fields. containers says which this one walked, unless
-		// it reused a value from the other, whose insides it then did not walk.
+		// A combined report's memo holds both fields; containers says which ones this field reaches.
 		if (key.typ == ruleMapType || key.typ == ruleListType) &&
-			(seed.boxes.containers == nil || seed.boxes.reused || seed.boxes.containers[ruleID(key)]) {
+			(seed.boxes.containers == nil || seed.boxes.containers[ruleID(key)]) {
 			add(key)
 		}
 	}
@@ -127,6 +126,42 @@ func (rule *ruleWalk) intersectCaptured(seed captureSeed) {
 	if key, stable := ruleIdentity(root); stable && liveRuleContainer(root) {
 		if _, present := seed.memo[key]; present {
 			add(key)
+		}
+	}
+}
+
+// recordContainers records the captured containers each field of a report reaches. The fields share
+// one memo, so a container both reach was walked under only one of them.
+func (w *walk) recordContainers(fields map[string]any) {
+	for name, root := range fields {
+		reached := make(map[ruleObjectID]bool)
+		var collect func(any)
+		collect = func(value any) {
+			id := ruleContainerID(value)
+			if reached[id] {
+				return
+			}
+			if id.address != 0 {
+				reached[id] = true
+			}
+			switch value := value.(type) {
+			case map[string]any:
+				for _, child := range value {
+					collect(child)
+				}
+			case []any:
+				for _, child := range value {
+					collect(child)
+				}
+			}
+		}
+		collect(root)
+		field := w.fieldBoxes[name]
+		field.containers = make(map[ruleObjectID]bool, len(reached))
+		for key, value := range w.memo {
+			if reached[ruleContainerID(value)] {
+				field.containers[ruleID(key)] = true
+			}
 		}
 	}
 }
@@ -152,7 +187,6 @@ type boxedField struct {
 	outputs     map[boxedSerializer]boxedOutput
 	inputs      map[boxedSerializer][]boxedInputPart
 	containers  map[ruleObjectID]bool
-	reused      bool
 	structs     map[reflect.Type]ruleRedactions
 	serializers map[serializerDispatch]bool
 	payloads    *rulePayloadSnapshot
@@ -862,8 +896,11 @@ func (w *walk) ruleTyped(value reflect.Value, boxed bool) (any, bool) {
 		info.prior = rulePrior{value: old, seeded: true, fromArgs: preferArgs}
 		if rule.handler == nil {
 			info.rememberRedactions(w, old)
-			if atStart, present := rule.args[key]; present && fromResult {
-				info.rememberRedactions(w, atStart)
+			// The prior is one report's copy; the marker may be only in the other's.
+			for _, report := range [...]map[visit]any{rule.args, rule.result} {
+				if captured, present := report[key]; present {
+					info.rememberRedactions(w, captured)
+				}
 			}
 			if info.drop && old == nil && !info.parentSeeded && value.Kind() == reflect.Map {
 				if data, stable := ruleIdentity(reflect.ValueOf(value.Interface().(map[string]any)["data"])); stable {

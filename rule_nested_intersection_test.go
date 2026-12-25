@@ -291,3 +291,98 @@ func TestRuleReturnsEditedTypedValuesAsBefore(t *testing.T) {
 		})
 	})
 }
+
+func recordSnapshotRule(t *testing.T, capture, spans bool, order string, args map[string]any, between func(), result any, properties func(map[string]any, any) map[string]any) map[string]any {
+	t.Helper()
+	rec := setupAI(t, WithCaptureContent(capture), WithEmitSpans(spans), WithEventRules(EventRules{Tools: map[string]ToolEventRule{"lookup": {Event: "looked_up", Properties: properties}}}))
+	_, interaction := StartInteraction(t.Context(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+	if order == "combined" {
+		interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: args, Result: result, Error: Ptr(false)})
+	} else {
+		interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: args})
+		between()
+		interaction.RecordToolResult("t", ToolResult{Result: result, Error: Ptr(false)})
+	}
+	interaction.End(EndOptions{})
+	return rec.props(t, "looked_up")
+}
+
+// A field stripped from the result stays out although the argument snapshot, taken before the
+// marker was added, still holds it.
+func TestRuleKeepsResultRestrictionsBesideTheArgumentSnapshot(t *testing.T) {
+	const secret = "PRIVATE_CANARY"
+	markers := map[string]struct {
+		key, payload string
+		marker, held any
+	}{
+		"media":  {"mime_type", "data", "image/png", secret},
+		"type":   {"type", "base64", "image", secret},
+		"blob":   {"type", "content", "blob", secret},
+		"buffer": {"type", "data", "Buffer", []any{80, 81}},
+	}
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			for name, marker := range markers {
+				if name == "blob" && !spans {
+					continue // legacy mode does not strip a blob's content
+				}
+				for _, photo := range []bool{false, true} {
+					for _, picked := range []string{"result", "args"} {
+						t.Run(strings.Join([]string{name, picked, mustJSON(photo)}, "/"), func(t *testing.T) {
+							item := map[string]any{marker.payload: marker.held, "label": "public"}
+							args := map[string]any{"item": item}
+							if photo {
+								args["photo"] = map[string]any{"type": "image", "data": []byte("OTHER")}
+							}
+							got := recordSnapshotRule(t, capture, spans, "separate", args, func() { item[marker.key] = marker.marker }, item, func(live map[string]any, result any) map[string]any {
+								delete(item, marker.key)
+								if picked == "args" {
+									return map[string]any{"picked": live["item"], "whole": live}
+								}
+								return map[string]any{"picked": result}
+							})
+							if text := mustJSON([]any{got["picked"], got["whole"]}); strings.Contains(text, secret) || strings.Contains(text, "80") {
+								t.Errorf("output = %s; want the payload omitted", text)
+							}
+							if name != "buffer" && mustJSON(got["picked"]) != `{"label":"public"}` {
+								t.Errorf("picked = %s; want the label kept", mustJSON(got["picked"]))
+							}
+						})
+					}
+				}
+			}
+		})
+	})
+}
+
+func TestRuleChecksOnlyContainersReachableFromThePayloadField(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			for _, order := range []string{"combined", "separate"} {
+				for _, payload := range []string{"args", "result"} {
+					t.Run(order+"/"+payload, func(t *testing.T) {
+						inner := map[string]any{"label": "public"}
+						shared := map[string]any{"inner": inner}
+						args := map[string]any{"label": "public", "own": map[string]any{"label": "public"}, "shared": shared}
+						result := map[string]any{"label": "public", "own": map[string]any{"label": "public"}, "shared": shared}
+						held, plain := args, result
+						if payload == "result" {
+							held, plain = result, args
+						}
+						held["photo"] = map[string]any{"type": "image", "data": []byte("PRIVATE")}
+						got := recordSnapshotRule(t, capture, spans, order, args, func() {}, result, func(map[string]any, any) map[string]any {
+							for _, edited := range []map[string]any{args, result, args["own"].(map[string]any), result["own"].(map[string]any), inner} {
+								edited["label"] = "new"
+							}
+							return map[string]any{"plain": plain, "held": held, "inner": inner}
+						})
+						want := `[{"label":"new","own":{"label":"new"},"shared":{"inner":{}}},{"own":{},"photo":{"type":"image"},"shared":{"inner":{}}},{}]`
+						if actual := mustJSON([]any{got["plain"], got["held"], got["inner"]}); actual != want {
+							t.Errorf("output = %s, want %s", actual, want)
+						}
+					})
+				}
+			}
+		})
+	})
+}
