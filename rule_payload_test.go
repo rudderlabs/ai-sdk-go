@@ -542,7 +542,7 @@ func TestRuleSeesAPayloadAddedAfterTheReport(t *testing.T) {
 						rec := setupAI(t, WithCaptureContent(capture), WithEmitSpans(spans), WithEventRules(EventRules{Tools: map[string]ToolEventRule{
 							"lookup":   {Event: "looked_up", Properties: unmark},
 							"unmarked": {Event: "looked_up", When: func(map[string]any, any) bool { delete(photo, marker); return true }, Properties: unmark},
-							"dropped":  {Event: "dropped_up", When: func(map[string]any, any) bool { delete(photo, marker); return false }},
+							"dropped":  {Event: "dropped_up", When: func(map[string]any, any) bool { delete(photo, marker); return false }, Properties: unmark},
 							"rejected": {Event: "rejected_up", When: func(map[string]any, any) bool { return false }, Properties: unmark},
 						}}))
 						_, interaction := StartInteraction(t.Context(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
@@ -599,6 +599,58 @@ func TestRuleSeesAPayloadAddedAfterTheReport(t *testing.T) {
 						}
 					})
 				}
+			}
+		})
+	})
+}
+
+// The app may write its maps while a rule that doesn't read them fires; Go ends the process when a
+// map is read during a write.
+func TestRuleWithoutPropertiesLeavesLiveArgumentsAlone(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			for _, name := range []string{"event", "when", "when_rejects", "rejected_properties"} {
+				t.Run(name, func(t *testing.T) {
+					args := map[string]any{"count": 0}
+					for n := range 1000 {
+						args[fmt.Sprint(n)] = n
+					}
+					stop, writing, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+					write := func() {
+						go func() {
+							defer close(done)
+							for n := 0; ; n++ {
+								args["count"] = n
+								if n == 0 {
+									close(writing)
+								}
+								select {
+								case <-stop:
+									return
+								default:
+								}
+							}
+						}()
+						<-writing
+					}
+					rule := ToolEventRule{Event: "looked_up"}
+					if name != "event" { // the app starts writing once its When has run
+						rule.When = func(map[string]any, any) bool { write(); return name == "when" }
+					}
+					if name == "rejected_properties" {
+						rule.Properties = func(live map[string]any, _ any) map[string]any { return live }
+					}
+					setupAI(t, WithCaptureContent(capture), WithEmitSpans(spans), WithEventRules(EventRules{Tools: map[string]ToolEventRule{"lookup": rule}}))
+					_, interaction := StartInteraction(t.Context(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+					interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: args})
+					if name == "event" {
+						write()
+					}
+					interaction.RecordToolResult("t", ToolResult{Result: "done", Error: Ptr(false)})
+					interaction.End(EndOptions{})
+					close(stop)
+					<-done
+				})
 			}
 		})
 	})

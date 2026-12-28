@@ -2546,6 +2546,8 @@ func eventErrorType(frozen string, t *recordedTool) string {
 }
 
 // noteLivePayload sets heldPayload when a call's live values hold a payload, or are too large to tell.
+// Only right before a rule reads them: the app may write them at any other time, and Go ends the
+// process when a map is read during a write.
 func (i *Interaction) noteLivePayload(values ...any) {
 	if i.heldPayload.Load() {
 		return
@@ -2559,17 +2561,19 @@ func (i *Interaction) noteLivePayload(values ...any) {
 func (i *Interaction) evaluateToolRule(rule ToolEventRule, t recordedTool) *toolRuleOutcome {
 	errorType := eventErrorType("", &t)
 	args, _ := t.args.(map[string]any)
-	send := rule.When == nil
-	i.noteLivePayload(t.args, t.result) // When can delete a marker
-	if !send {
+	if rule.When != nil {
+		if rule.Properties != nil {
+			i.noteLivePayload(t.args, t.result) // When can delete a marker
+		}
+		send := false
 		callback("ToolEventRule.When", func() error { send = rule.When(args, t.result); return nil })
-		i.noteLivePayload(t.args, t.result) // or add a payload, even when it rejects the call
-	}
-	if !send {
-		return &toolRuleOutcome{suppressed: true, properties: map[string]any{}, resultSize: -1, errorType: errorType}
+		if !send {
+			return &toolRuleOutcome{suppressed: true, properties: map[string]any{}, resultSize: -1, errorType: errorType}
+		}
 	}
 	custom := map[string]any{}
 	if rule.Properties != nil {
+		i.noteLivePayload(t.args, t.result)
 		var out map[string]any
 		if callback("ToolEventRule.Properties", func() error { out = rule.Properties(args, t.result); return nil }) {
 			for k, v := range out {
