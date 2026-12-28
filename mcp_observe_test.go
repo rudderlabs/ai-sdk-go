@@ -35,6 +35,11 @@ func connectOver(t *testing.T, server *mcp.Server, st, ct mcp.Transport, observe
 	if observe {
 		ctx, st = ObserveMCPTransport(ctx, st)
 	}
+	return connectOverContext(ctx, t, server, st, ct)
+}
+
+func connectOverContext(ctx context.Context, t *testing.T, server *mcp.Server, st, ct mcp.Transport) *mcp.ClientSession {
+	t.Helper()
 	ss, err := server.Connect(ctx, st, nil)
 	if err != nil {
 		t.Fatal(err)

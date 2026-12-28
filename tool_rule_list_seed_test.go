@@ -188,12 +188,11 @@ func TestObservedMCPRuleListSeedSizeParity(t *testing.T) {
 		t.Run(fmt.Sprintf("spans=%t", spans), func(t *testing.T) {
 			for _, tc := range []struct {
 				name, middlePadding, lastKey, lastPadding string
-				wantLast                                  bool
 			}{
 				{name: "properties", middlePadding: strings.Repeat("x", 31_000), lastKey: "last"},
 				{name: "escaped", middlePadding: strings.Repeat("<", 6_000), lastKey: "last"},
 				{name: "message", middlePadding: strings.Repeat("<", 5_000), lastKey: "output_text", lastPadding: strings.Repeat("x", 1_500)},
-				{name: "fits", lastKey: "last", wantLast: true},
+				{name: "fits", lastKey: "last"},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					setupAI(t, WithEmitSpans(spans))
@@ -215,10 +214,8 @@ func TestObservedMCPRuleListSeedSizeParity(t *testing.T) {
 					if _, kept := props["first"]; kept {
 						t.Error("marked first property was sent")
 					}
-					if got, kept := props[tc.lastKey]; kept != tc.wantLast {
-						t.Errorf("%s present = %t, want %t", tc.lastKey, kept, tc.wantLast)
-					} else if kept && mustJSON(got) != mustJSON(last) {
-						t.Errorf("last = %s, want the handler's value %s", mustJSON(got), mustJSON(last))
+					if got, kept := props[tc.lastKey]; kept {
+						t.Errorf("%s = %s, want detached list item omitted", tc.lastKey, mustJSON(got))
 					}
 				})
 			}
@@ -292,8 +289,8 @@ func TestObservedMCPRuleListSeedPositions(t *testing.T) {
 				{"later_real_seed", aliases{[]any{buffer, public, private}, []any{public}}, nil, public, ""},
 				{"earlier_real_seed", aliases{[]any{public}, []any{buffer, public, private}}, nil, public, `{"label":"PUBLIC"}`},
 				{"native_bytes", []any{buffer, native}, nil, native, ""},
-				{"reordered", []any{buffer, one, two}, []any{buffer, two, one}, two, `{"label":"two"}`},
-				{"shortened", []any{map[string]any{"label": "PUBLIC", "internal": private}, one}, []any{public}, nil, `{"label":"PUBLIC"}`},
+				{"reordered", []any{buffer, one, two}, []any{buffer, two, one}, two, ""},
+				{"shortened", []any{map[string]any{"label": "PUBLIC", "internal": private}, one}, []any{public}, nil, ""},
 				{"wire_buffer", []any{public, private}, []any{buffer, private}, selectedContainer, ""},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
@@ -361,8 +358,8 @@ func TestObservedMCPRuleKeepsTextAndTimeSeeds(t *testing.T) {
 			if got := mustJSON(props["block"]); got != `{"text":"delivered","type":"text"}` {
 				t.Errorf("block = %s, want the delivered text block", got)
 			}
-			if got := mustJSON(props["timed"]); got != `{"time":"2026-01-02T10:00:00+01:00"}` {
-				t.Errorf("timed = %s, want the delivered time", got)
+			if value, sent := props["timed"]; sent {
+				t.Errorf("timed = %v, want the detached list item omitted", value)
 			}
 		})
 	}
