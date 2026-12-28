@@ -274,6 +274,7 @@ type walk struct {
 	rule              *ruleWalk
 	payload           bool // the walk stripped a payload, or may have left one unseen
 	restrictOnly      bool
+	live              bool // reads the app's values as they are now, running none of its code
 	boxField          *boxedField
 	fieldBoxes        map[string]*boxedField
 	boxedStructs      map[unsafe.Pointer]boxedStruct
@@ -537,7 +538,8 @@ func stripMap(x map[string]any) map[string]any {
 
 // heldPayload is whether stripping m, the copy of original, leaves out a payload original holds.
 func (w *walk) heldPayload(m map[string]any, original reflect.Value) bool {
-	held := func(key string) bool { return original.MapIndex(reflect.ValueOf(key)).IsValid() }
+	keyType := original.Type().Key()
+	held := func(key string) bool { return original.MapIndex(reflect.ValueOf(key).Convert(keyType)).IsValid() }
 	if mediaMap(m) {
 		for key := range payloadKeys {
 			if held(key) {
@@ -1936,6 +1938,11 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 	if t == rawJSONType {
 		return w.strip(rv.Interface().(rawJSON).value)
 	}
+	if w.live {
+		if _, custom := customTarget(rv); custom {
+			return nil, false
+		}
+	}
 	if w.serializers {
 		if t == reflect.TypeFor[time.Time]() || t == reflect.TypeFor[*time.Time]() {
 			if out, custom, keep := w.custom(rv, boxed); custom {
@@ -2125,7 +2132,7 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 			if item.Kind() == reflect.Interface && !item.IsNil() {
 				item = item.Elem()
 			}
-			if !w.resolve && binaryItem(item) {
+			if !w.resolve && !w.live && binaryItem(item) {
 				w.payload = true
 				if w.layoutsOn {
 					skips = append(skips, len(list))
@@ -2396,6 +2403,7 @@ func (w *walk) captureTyped(rv reflect.Value, boxed bool) (out any, keep bool) {
 			media, blob := structMarkers(rv)
 			w.cutPayload(m, media, blob)
 		}
+		w.payload = w.payload || w.live && (w.isBytes(m) || w.heldPayload(m, reflect.ValueOf(m)))
 		if w.resolve && w.layoutsOn && omitted {
 			w.setLayout(m, &layout{names: names, rejected: rejected, written: written})
 		} else if w.resolve && w.layoutsOn && len(m) > 1 {
@@ -2509,6 +2517,9 @@ func (w *walk) structFields(rv reflect.Value, m map[string]any) (names []string,
 		}
 	}()
 	for i, f := range fields {
+		if w.live {
+			f.isZero = nil // omitzero compares with the zero value instead of calling IsZero
+		}
 		fv, ok := jsonFieldValue(rv, f)
 		if !ok {
 			continue

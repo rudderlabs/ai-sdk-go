@@ -3,6 +3,7 @@ package rudderstackai
 import (
 	"context"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 	"weak"
@@ -254,7 +255,8 @@ func TestRound1LateNameKeepsArgumentsSnapshot(t *testing.T) {
 	})
 }
 
-func TestRound1DeletionsFreeArgumentBudget(t *testing.T) {
+// Arguments past the live check's cap may hold a payload, so the saved copy is sent, cut where main cuts it.
+func TestRound1ArgumentsPastTheCapSendTheSavedCopy(t *testing.T) {
 	eachRuleCapture(t, func(t *testing.T, capture bool) {
 		smallBudget(t)
 		args := map[string]any{"a_padding": make([]any, maxWalkNodes+1), "z_visible": "PUBLIC"}
@@ -262,8 +264,8 @@ func TestRound1DeletionsFreeArgumentBudget(t *testing.T) {
 			delete(args, "a_padding")
 			return map[string]any{"picked": args}
 		})
-		if got := mustJSON(props["picked"]); got != `{"z_visible":"PUBLIC"}` {
-			t.Errorf("picked = %s", got)
+		if got := mustJSON(props["picked"]); !strings.HasPrefix(got, `{"a_padding":[null,`) || strings.Contains(got, "z_visible") {
+			t.Errorf("picked = %.100s, want the saved copy", got)
 		}
 	})
 }

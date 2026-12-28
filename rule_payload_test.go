@@ -1,6 +1,7 @@
 package rudderstackai
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -405,11 +406,9 @@ func TestRuleAfterAPayloadSendsSavedCopies(t *testing.T) {
 								func() { interaction.RecordToolResult("a", ToolResult{Result: shared, Error: Ptr(false)}) },
 								func() { interaction.RecordToolResult("b", ToolResult{Result: "done", Error: Ptr(false)}) },
 							}
-							want := `[{"note":"public"},{"q":"public","shared":{"note":"public"}}]`
-							if secondFirst { // its rule runs before any payload is captured, so it sends live values
+							const want = `[{"note":"public"},{"q":"public","shared":{"note":"public"}}]`
+							if secondFirst {
 								results[0], results[1] = results[1], results[0]
-								const live = `{"note":"public","photo":{"mime_type":"image/png"}}`
-								want = `[` + live + `,{"q":"***","shared":` + live + `}]`
 							}
 							results[0]()
 							results[1]()
@@ -522,4 +521,175 @@ func TestRulePayloadSurvivesConcurrentReports(t *testing.T) {
 			})
 		}
 	})
+}
+
+// An object gains an image after it was reported, and the rule deletes only the marker.
+func TestRuleSeesAPayloadAddedAfterTheReport(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			for _, held := range []string{"args", "result", "second_call", "rejected_call", "when", "when_rejects", "struct"} {
+				for _, marker := range []string{"type", "mime_type"} {
+					t.Run(held+"/"+marker, func(t *testing.T) {
+						photo := map[string]any{"type": "image", "data": rulePayloadText}
+						if marker == "mime_type" {
+							photo = map[string]any{"mime_type": "image/png", "data": rulePayloadText}
+						}
+						shared := map[string]any{"note": "public"}
+						unmark := func(map[string]any, any) map[string]any {
+							delete(photo, marker)
+							return map[string]any{"picked": shared}
+						}
+						rec := setupAI(t, WithCaptureContent(capture), WithEmitSpans(spans), WithEventRules(EventRules{Tools: map[string]ToolEventRule{
+							"lookup":   {Event: "looked_up", Properties: unmark},
+							"unmarked": {Event: "looked_up", When: func(map[string]any, any) bool { delete(photo, marker); return true }, Properties: unmark},
+							"dropped":  {Event: "dropped_up", When: func(map[string]any, any) bool { delete(photo, marker); return false }},
+							"rejected": {Event: "rejected_up", When: func(map[string]any, any) bool { return false }, Properties: unmark},
+						}}))
+						_, interaction := StartInteraction(t.Context(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+						call := ToolCall{ID: "t", Name: "lookup", Args: map[string]any{"shared": shared}}
+						result := ToolResult{Result: "done", Error: Ptr(false)}
+						switch held {
+						case "args":
+							interaction.RecordToolCalls(call)
+							shared["photo"] = photo
+							interaction.RecordToolResult("t", result)
+						case "result": // the rule waits for the name, so the result can change after its report
+							interaction.RecordToolCalls(ToolCall{ID: "t"})
+							interaction.RecordToolResult("t", ToolResult{Result: map[string]any{"shared": shared}, Error: Ptr(false)})
+							shared["photo"] = photo
+							interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup"})
+						case "second_call":
+							interaction.RecordToolCalls(call)
+							shared["photo"] = photo
+							interaction.RecordToolCalls(ToolCall{ID: "s", Name: "undeclared", Args: map[string]any{"shared": shared}})
+							interaction.RecordToolResult("t", result)
+						case "when":
+							call.Name = "unmarked"
+							interaction.RecordToolCalls(call)
+							shared["photo"] = photo
+							interaction.RecordToolResult("t", result)
+						case "when_rejects":
+							interaction.RecordToolCalls(ToolCall{ID: "d", Name: "dropped", Args: map[string]any{"shared": shared}})
+							interaction.RecordToolCalls(call)
+							shared["photo"] = photo
+							interaction.RecordToolResult("d", result)
+							interaction.RecordToolResult("t", result)
+						case "struct":
+							holder := &struct{ Shared map[string]any }{}
+							call.Args = map[string]any{"shared": shared, "holder": holder}
+							interaction.RecordToolCalls(call)
+							holder.Shared = photo
+							shared["photo"] = map[string]any{"data": rulePayloadText}
+							interaction.RecordToolResult("t", result)
+						case "rejected_call":
+							interaction.RecordToolCalls(ToolCall{ID: "r", Name: "rejected", Args: map[string]any{"shared": shared}})
+							interaction.RecordToolCalls(call)
+							shared["photo"] = photo
+							interaction.RecordToolResult("r", result)
+							delete(photo, marker) // the app's own change, after the rejected call was checked
+							interaction.RecordToolResult("t", result)
+						}
+						interaction.End(EndOptions{})
+						want := `{"note":"public"}`
+						if held == "result" && !capture { // never captured, so main copies it now
+							want = `{"note":"public","photo":{"data":"` + rulePayloadText + `"}}`
+						}
+						if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != want {
+							t.Errorf("picked = %s, want %s", got, want)
+						}
+					})
+				}
+			}
+		})
+	})
+}
+
+type liveMethods struct {
+	calls *int
+	Photo []byte
+}
+
+func (v liveMethods) MarshalJSON() ([]byte, error) { *v.calls++; return []byte(`"x"`), nil }
+func (v liveMethods) MarshalText() ([]byte, error) { *v.calls++; return []byte("x"), nil }
+func (v liveMethods) String() string               { *v.calls++; return "x" }
+
+type liveID [4]byte
+
+var liveIDCalls int
+
+func (liveID) MarshalText() ([]byte, error) { liveIDCalls++; return []byte("id"), nil }
+
+type liveZero struct{ calls *int }
+
+func (v liveZero) IsZero() bool { *v.calls++; return true }
+
+// The live check runs no app code, and what it can't read without it doesn't count as a payload.
+func TestRuleLiveCheckRunsNoAppCode(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			calls := 0
+			liveIDCalls = 0
+			args := map[string]any{"label": "public"}
+			got := recordRuleCall(t, capture, spans, false, args, func() {
+				args["opaque"] = []any{
+					liveMethods{&calls, []byte("PRIVATE")}, &liveMethods{&calls, nil}, liveID{1}, map[liveID]int{{1}: 1}, json.RawMessage(`{"a":1}`),
+					struct {
+						Zero liveZero `json:"zero,omitzero"`
+					}{liveZero{&calls}},
+				}
+			}, "done", func(live map[string]any, _ any) map[string]any {
+				if calls+liveIDCalls != 0 {
+					t.Errorf("the live check ran %d app methods", calls+liveIDCalls)
+				}
+				delete(live, "opaque")
+				live["label"] = "***"
+				return map[string]any{"picked": live}
+			})
+			if actual := mustJSON(got["picked"]); actual != `{"label":"***"}` {
+				t.Errorf("picked = %s, want the live values", actual)
+			}
+		})
+	})
+}
+
+func TestNoteLivePayload(t *testing.T) {
+	type kind string
+	type key string
+	type part struct {
+		Type string `json:"type"`
+		Data string `json:"data,omitempty"`
+	}
+	cycle := map[string]any{"label": "public"}
+	cycle["self"] = cycle
+	for name, test := range map[string]struct {
+		value any
+		want  bool
+	}{
+		"bytes":        {[]any{[]byte("x")}, true},
+		"byte_array":   {map[string]any{"b": [2]byte{1, 2}}, true},
+		"data_uri":     {[]string{"data:image/png;base64,eA=="}, true},
+		"buffer":       {map[string]any{"type": "Buffer", "data": []any{1, 2}}, true},
+		"image":        {map[string]any{"type": "image", "data": "x"}, true},
+		"named_type":   {map[string]any{"type": kind("image"), "data": "x"}, true},
+		"named_key":    {map[key]string{"mime_type": "image/png", "data": "x"}, true},
+		"string_map":   {map[string]string{"mime_type": "image/png", "data": "x"}, true},
+		"pointer":      {&map[string]any{"mime_type": "image/png", "data": "x"}, true},
+		"past_the_cap": {make([]any, maxWalkNodes+1), true},
+		"struct":       {&part{"image", "x"}, true},
+		"struct_bytes": {struct{ Raw []byte }{[]byte("x")}, true},
+		"struct_empty": {part{Type: "image"}, false},
+		"marker_only":  {map[string]any{"type": "image", "label": "x"}, false},
+		"data_only":    {map[string]any{"data": "x", "text": "data: none"}, false},
+		"cycle":        {cycle, false},
+		"nil":          {nil, false},
+	} {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			setupAI(t, WithEmitSpans(spans))
+			_, interaction := StartInteraction(t.Context(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+			interaction.noteLivePayload(test.value)
+			if got := interaction.heldPayload.Load(); got != test.want {
+				t.Errorf("%s: holds a payload = %t, want %t", name, got, test.want)
+			}
+		})
+	}
 }

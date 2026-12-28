@@ -2545,15 +2545,28 @@ func eventErrorType(frozen string, t *recordedTool) string {
 	return frozen
 }
 
+// noteLivePayload sets heldPayload when a call's live values hold a payload, or are too large to tell.
+func (i *Interaction) noteLivePayload(values ...any) {
+	if i.heldPayload.Load() {
+		return
+	}
+	w := &walk{path: map[visit]bool{}, legacy: !cfg().emitSpans, budget: true, layoutsOn: true, live: true}
+	if w.strip(values); w.payload || w.cuts != 0 {
+		i.heldPayload.Store(true)
+	}
+}
+
 func (i *Interaction) evaluateToolRule(rule ToolEventRule, t recordedTool) *toolRuleOutcome {
 	errorType := eventErrorType("", &t)
 	args, _ := t.args.(map[string]any)
-	if rule.When != nil {
-		send := false
+	send := rule.When == nil
+	i.noteLivePayload(t.args, t.result) // When can delete a marker
+	if !send {
 		callback("ToolEventRule.When", func() error { send = rule.When(args, t.result); return nil })
-		if !send {
-			return &toolRuleOutcome{suppressed: true, properties: map[string]any{}, resultSize: -1, errorType: errorType}
-		}
+		i.noteLivePayload(t.args, t.result) // or add a payload, even when it rejects the call
+	}
+	if !send {
+		return &toolRuleOutcome{suppressed: true, properties: map[string]any{}, resultSize: -1, errorType: errorType}
 	}
 	custom := map[string]any{}
 	if rule.Properties != nil {
