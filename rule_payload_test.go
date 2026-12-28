@@ -1,7 +1,9 @@
 package rudderstackai
 
 import (
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -124,7 +126,7 @@ func TestRulePayloadCallSendsSavedCopies(t *testing.T) {
 	})
 }
 
-// Calls of one batch can share objects: a payload in one call covers them all.
+// A payload anywhere in a batch is captured before the batch's rules run, so it covers all its calls.
 func TestRulePayloadCoversItsBatch(t *testing.T) {
 	eachRuleCapture(t, func(t *testing.T, capture bool) {
 		eachSpans(t, func(t *testing.T, spans bool) {
@@ -162,9 +164,8 @@ func TestRulePayloadCoversItsBatch(t *testing.T) {
 							interaction.RecordToolResult("t", ToolResult{Result: map[string]any{"label": "public"}, Error: Ptr(false)})
 							interaction.End(EndOptions{})
 
-							// Without a rule or content capture, the other call's arguments are never read.
 							lookup, taken := `[{"gone":"x","label":"public"},{"label":"public"}]`, `{"label":"public"}`
-							if other == "no_payload" || other == "no_rule" && capture {
+							if other != "payload" {
 								lookup, taken = `[{"label":"***"},{"label":"***"}]`, `{"label":"***","photo":"raw"}`
 							}
 							got := rec.props(t, "looked_up")
@@ -362,5 +363,163 @@ func TestRuleSendsSavedCopiesWithALaterResult(t *testing.T) {
 				}
 			}
 		})
+	})
+}
+
+// Two calls share an object. The app adds an image to it and reports it as the first call's result,
+// and the first call's rule exposes the text.
+func TestRuleAfterAPayloadSendsSavedCopies(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			for _, batch := range []bool{false, true} {
+				for _, expose := range []string{"marker", "copy"} {
+					for _, secondFirst := range []bool{false, true} {
+						t.Run(strings.Join([]string{mustJSON(batch), expose, mustJSON(secondFirst)}, "/"), func(t *testing.T) {
+							photo := map[string]any{"mime_type": "image/png", "data": rulePayloadText}
+							shared := map[string]any{"note": "public"}
+							rec := setupAI(t, WithCaptureContent(capture), WithEmitSpans(spans), WithEventRules(EventRules{Tools: map[string]ToolEventRule{
+								"first": {Event: "first_up", Properties: func(map[string]any, any) map[string]any {
+									if expose == "marker" {
+										delete(photo, "mime_type")
+									} else {
+										shared["note"] = photo["data"]
+									}
+									return map[string]any{}
+								}},
+								"second": {Event: "second_up", Properties: func(live map[string]any, _ any) map[string]any {
+									live["q"] = "***"
+									return map[string]any{"shared": shared, "whole": live}
+								}},
+							}}))
+							_, interaction := StartInteraction(t.Context(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+							first := ToolCall{ID: "a", Name: "first", Args: map[string]any{"shared": shared}}
+							second := ToolCall{ID: "b", Name: "second", Args: map[string]any{"shared": shared, "q": "public"}}
+							if batch {
+								interaction.RecordToolCalls(first, second)
+							} else {
+								interaction.RecordToolCalls(first)
+								interaction.RecordToolCalls(second)
+							}
+							shared["photo"] = photo
+							results := []func(){
+								func() { interaction.RecordToolResult("a", ToolResult{Result: shared, Error: Ptr(false)}) },
+								func() { interaction.RecordToolResult("b", ToolResult{Result: "done", Error: Ptr(false)}) },
+							}
+							want := `[{"note":"public"},{"q":"public","shared":{"note":"public"}}]`
+							if secondFirst { // its rule runs before any payload is captured, so it sends live values
+								results[0], results[1] = results[1], results[0]
+								const live = `{"note":"public","photo":{"mime_type":"image/png"}}`
+								want = `[` + live + `,{"q":"***","shared":` + live + `}]`
+							}
+							results[0]()
+							results[1]()
+							interaction.End(EndOptions{})
+							props := rec.props(t, "second_up")
+							if got := mustJSON([]any{props["shared"], props["whole"]}); got != want {
+								t.Errorf("second call = %s, want %s", got, want)
+							}
+						})
+					}
+				}
+			}
+		})
+	})
+}
+
+// How far the flag reaches: later calls of one interaction, resumed or restored, and no other.
+func TestRulePayloadCoversOneInteraction(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		eachSpans(t, func(t *testing.T, spans bool) {
+			for _, life := range []string{"open", "resume", "restore", "child", "no_rule"} {
+				t.Run(life, func(t *testing.T) {
+					rec := setupAI(t, WithCaptureContent(capture), WithEmitSpans(spans), WithEventRules(EventRules{Tools: map[string]ToolEventRule{
+						"photo": {Event: "photo_taken"},
+						"lookup": {Event: "looked_up", Properties: func(live map[string]any, _ any) map[string]any {
+							live["label"] = "***"
+							return map[string]any{"picked": live}
+						}},
+					}}))
+					ctx, interaction := StartInteraction(t.Context(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+					name := "photo"
+					if life == "no_rule" {
+						name = "undeclared"
+					}
+					interaction.RecordToolCalls(ToolCall{ID: "p", Name: name, Args: map[string]any{"photo": []byte("PRIVATE")}, Error: Ptr(false)})
+					call := interaction
+					switch life {
+					case "resume", "restore":
+						snapshot, ok := interaction.Pause(PauseOptions{})
+						if !ok {
+							t.Fatal("pause refused")
+						}
+						interaction = round3Resume(t, interaction, snapshot, life == "restore")
+						call = interaction
+					case "child":
+						_, call = StartInteraction(ctx, InteractionOptions{Classify: Ptr(false)})
+					}
+					call.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: map[string]any{"label": "public"}, Error: Ptr(false)})
+					call.End(EndOptions{})
+					interaction.End(EndOptions{})
+					want := `{"label":"public"}`
+					if life == "child" || life == "no_rule" && !capture { // without either, the payload is never read
+						want = `{"label":"***"}`
+					}
+					if got := mustJSON(rec.props(t, "looked_up")["picked"]); got != want {
+						t.Errorf("picked = %s, want %s", got, want)
+					}
+				})
+			}
+		})
+	})
+}
+
+// Reports that run at once must not lose the payload one of them held. Run with -race.
+func TestRulePayloadSurvivesConcurrentReports(t *testing.T) {
+	eachRuleCapture(t, func(t *testing.T, capture bool) {
+		for _, source := range []string{"args", "result"} {
+			t.Run(source, func(t *testing.T) {
+				rec := setupAI(t, WithCaptureContent(capture), WithEventRules(EventRules{Tools: map[string]ToolEventRule{
+					"other": {Event: "other_up", Properties: func(live map[string]any, _ any) map[string]any { return live }},
+					"lookup": {Event: "looked_up", Properties: func(live map[string]any, _ any) map[string]any {
+						live["label"] = "***"
+						return map[string]any{"picked": live}
+					}},
+				}}))
+				for round := range 50 {
+					_, interaction := StartInteraction(t.Context(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
+					start := make(chan struct{})
+					var reports sync.WaitGroup
+					for n := range 8 {
+						reports.Go(func() {
+							id, args, result := fmt.Sprint(n), map[string]any{"n": n}, map[string]any{"ok": true}
+							if n == round%8 && source == "args" {
+								args["photo"] = []byte("PRIVATE")
+							} else if n == round%8 {
+								result["photo"] = []byte("PRIVATE")
+							}
+							<-start
+							interaction.RecordToolCalls(ToolCall{ID: id, Name: "other", Args: args})
+							interaction.RecordToolResult(id, ToolResult{Result: result, Error: Ptr(false)})
+							if n == round%8 && !interaction.heldPayload.Load() {
+								t.Error("the payload was not noted when its report returned")
+							}
+						})
+					}
+					close(start)
+					reports.Wait()
+					interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: map[string]any{"label": "public"}, Error: Ptr(false)})
+					interaction.End(EndOptions{})
+				}
+				events := rec.named("looked_up")
+				if len(events) != 50 {
+					t.Fatalf("looked_up events = %d, want 50", len(events))
+				}
+				for _, event := range events {
+					if got := mustJSON(event.Properties["picked"]); got != `{"label":"public"}` {
+						t.Fatalf("a call after the payload sent %s", got)
+					}
+				}
+			})
+		}
 	})
 }

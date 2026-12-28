@@ -731,7 +731,6 @@ type recordedTool struct {
 	duration                                            *time.Duration
 	args, result                                        any
 	argsBeforeName                                      bool
-	savedCopies                                         bool // a payload was reported, or may have been
 	argsContent, resultContent                          captureReport
 	hasResult, settled, fired                           bool
 	ruleOutcome                                         *toolRuleOutcome
@@ -802,6 +801,9 @@ type Interaction struct {
 	trigger                                                                Trigger
 	accountID, onBehalfOf, triggerSource, taskName, triggerEventID, parent string
 	toolBreakdown, classify                                                bool
+	// heldPayload: a direct tool call's captured values held a payload the SDK strips, or may have.
+	// Calls can share objects, so every rule that runs later sends the saved copies. Never reset.
+	heldPayload atomic.Bool
 	// capture is the content capture policy, resolved when the interaction started.
 	capture           capture.Resolved
 	explicitAnalytics analytics.Client
@@ -2185,12 +2187,10 @@ func (i *Interaction) recordToolCalls(fromSpan, outputFailure bool, calls ...Too
 			if captureOn || declared {
 				recordRule := rule.Properties != nil || names[n] == "" && len(rules) != 0
 				captured[n] = captureResolvedWith(map[string]any{"args": call.Args, "result": call.Result}, true, recordRule, nil, nil)
+				if !captured[n].noPayload {
+					i.heldPayload.Store(true)
+				}
 			}
-		}
-		// Calls of one batch can share objects, so a payload in one covers them all.
-		savedCopies := false
-		for n, call := range calls {
-			savedCopies = savedCopies || !captured[n].noPayload && (call.Args != nil || call.Result != nil)
 		}
 		var fire []*recordedTool
 		i.mu.Lock()
@@ -2265,7 +2265,6 @@ func (i *Interaction) recordToolCalls(fromSpan, outputFailure bool, calls ...Too
 				}
 			}
 			tool.structuredCandidate = tool.structuredCandidate || call.StructuredCandidate
-			tool.savedCopies = tool.savedCopies || savedCopies
 			if fromSpan || call.Result != nil {
 				tool.resultSeen = true
 			}
@@ -2354,6 +2353,9 @@ func (i *Interaction) recordToolResult(id string, result ToolResult, hasResult, 
 		var content captureReport
 		if needed && hasResult {
 			content = captureResolvedWith(result.Result, false, recordRule, nil, nil)
+			if !content.noPayload {
+				i.heldPayload.Store(true)
+			}
 		}
 		i.mu.Lock()
 		if tool != nil && tool.capped {
@@ -2364,7 +2366,6 @@ func (i *Interaction) recordToolResult(id string, result ToolResult, hasResult, 
 			tool.resultSeen = true
 			if hasResult && !tool.hasResult {
 				tool.resultContent = content
-				tool.savedCopies = tool.savedCopies || !content.noPayload && result.Result != nil
 			}
 			mergeToolResult(tool, result, hasResult, outputFailure)
 			if tool.fired || tool.ruleOutcome != nil {
@@ -2544,7 +2545,7 @@ func eventErrorType(frozen string, t *recordedTool) string {
 	return frozen
 }
 
-func evaluateToolRule(rule ToolEventRule, t recordedTool, capture capture.Resolved) *toolRuleOutcome {
+func (i *Interaction) evaluateToolRule(rule ToolEventRule, t recordedTool) *toolRuleOutcome {
 	errorType := eventErrorType("", &t)
 	args, _ := t.args.(map[string]any)
 	if rule.When != nil {
@@ -2559,7 +2560,7 @@ func evaluateToolRule(rule ToolEventRule, t recordedTool, capture capture.Resolv
 		var out map[string]any
 		if callback("ToolEventRule.Properties", func() error { out = rule.Properties(args, t.result); return nil }) {
 			for k, v := range out {
-				if allowToolEventProperty(k, capture) {
+				if allowToolEventProperty(k, i.capture) {
 					custom[k] = v
 				}
 			}
@@ -2569,9 +2570,13 @@ func evaluateToolRule(rule ToolEventRule, t recordedTool, capture capture.Resolv
 		{memo: t.argsContent.memo, boxes: t.argsContent.boxes, layouts: t.argsContent.layouts, keepContainers: t.argsBeforeName},
 		{memo: t.resultContent.memo, boxes: t.resultContent.boxes, layouts: t.resultContent.layouts},
 	}
+	// Values that weren't captured, as in a call named later, may hold one.
+	if t.args != nil && !t.argsContent.noPayload || t.result != nil && !t.resultContent.noPayload {
+		i.heldPayload.Store(true)
+	}
 	var properties map[string]any
 	var omitted map[string]bool
-	if t.savedCopies { // the rule's changes could expose the payload
+	if i.heldPayload.Load() { // the rule's changes could expose the payload
 		properties, omitted = capturePropertiesWithOmissions(custom, seeds...)
 	} else {
 		properties, omitted = captureRuleProperties(custom, nil, seeds...)
@@ -2614,7 +2619,7 @@ func (i *Interaction) preparePendingRules(settledOnly bool, done func()) {
 		outcome := func() *toolRuleOutcome {
 			leave := i.enterCallback(false)
 			defer leave()
-			return evaluateToolRule(rule, tool, i.capture)
+			return i.evaluateToolRule(rule, tool)
 		}()
 		i.mu.Lock()
 		selected.ruleOutcome = outcome
@@ -2630,7 +2635,7 @@ func (i *Interaction) toolEvent(rule ToolEventRule, t recordedTool, original *re
 	defer leave()
 	outcome := t.ruleOutcome
 	if outcome == nil {
-		outcome = evaluateToolRule(rule, t, i.capture)
+		outcome = i.evaluateToolRule(rule, t)
 	}
 	if outcome.suppressed {
 		return
@@ -3696,8 +3701,11 @@ func (i *Interaction) restorePending(snapshot *PausedInteraction) {
 			i.hint = &outcomeHint{status: status, errorType: pendingText(h, errorKey), calls: calls, pauseReason: PauseReason(pendingText(h, reasonKey))}
 		}
 	}
+	if len(snapshot.PendingTools)+len(snapshot.CountedToolIDs) != 0 {
+		i.heldPayload.Store(true) // the snapshot doesn't say what its calls held
+	}
 	for _, p := range snapshot.PendingTools {
-		c := &recordedTool{savedCopies: true} // the snapshot doesn't say what the call held
+		c := &recordedTool{}
 		c.name = pendingText(p, "tool_name")
 		c.rawName = pendingText(p, "raw_name")
 		c.id = pendingText(p, "tool_call_id")

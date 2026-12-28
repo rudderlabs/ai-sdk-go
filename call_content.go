@@ -616,7 +616,7 @@ type captureReport struct {
 
 func (report captureReport) field(name string) captureReport {
 	values, _ := report.value.(map[string]any)
-	field := captureReport{value: values[name], size: report.sizes[name], memo: report.memo, layouts: report.layouts}
+	field := captureReport{value: values[name], size: report.sizes[name], memo: report.memo, layouts: report.layouts, noPayload: report.noPayload}
 	field.boxes = report.fieldBoxes[name]
 	return field
 }

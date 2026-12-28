@@ -167,7 +167,7 @@ func TestRejectedRuleReleasesItsPayloadReport(t *testing.T) {
 		_, interaction := StartInteraction(t.Context(), InteractionOptions{UserID: "u", Classify: Ptr(false)})
 		args := map[string]any{"photo": map[string]any{"type": "image", "data": []byte(strings.Repeat("A", 1<<20))}}
 		interaction.RecordToolCalls(ToolCall{ID: "t", Name: "lookup", Args: args})
-		if !interaction.toolsByID["t"].savedCopies {
+		if !interaction.heldPayload.Load() {
 			t.Fatal("the report did not note its payload before the result")
 		}
 		interaction.RecordToolResult("t", ToolResult{Result: "done", Error: Ptr(false)})
