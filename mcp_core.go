@@ -60,6 +60,9 @@ const (
 	maxTemplates = 1_000
 )
 
+// feedbackFields are the arguments submit_feedback always has; "feedback" only with content capture.
+var feedbackFields = []string{"category", "tool_name", "capability", "feedback"}
+
 var feedbackCategories = []string{"bug_report", "feature_request", "documentation_issue", "access_issue", "performance_issue", "positive_feedback", "other"}
 
 var sentiments = []string{"negative", "neutral", "positive"}
@@ -863,7 +866,8 @@ func (rc *reqCtx) Feedback(args map[string]json.RawMessage) (string, bool) {
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		if key != "category" && key != "tool_name" && key != "capability" && (key != "feedback" || !feedback) {
+		_, extra := rc.opts.feedbackArguments[key]
+		if !extra && (!slices.Contains(feedbackFields, key) || (key == "feedback" && !feedback)) {
 			return "Remove unknown arguments; use only the fields in the tool schema.", true
 		}
 		var value string
@@ -1684,6 +1688,9 @@ func (w *wrapped) FeedbackTool() *mcpbridge.ToolDef {
 		"category":   map[string]any{"type": "string", "enum": feedbackCategories, "description": feedbackCategoryDesc},
 		"tool_name":  map[string]any{"type": "string", "description": "The tool the feedback is about, as tools/list names it. Leave it out when the feedback is not about one tool."},
 		"capability": map[string]any{"type": "string", "enum": opts.feedbackCapabilities, "description": "feature_request only: the missing capability; 'other' when none fits."},
+	}
+	for name, desc := range opts.feedbackArguments {
+		props[name] = map[string]any{"type": "string", "description": desc}
 	}
 	required := []string{"category"}
 	description := feedbackDesc

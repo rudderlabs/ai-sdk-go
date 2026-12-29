@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -70,6 +72,9 @@ type CapabilityRequestOptions struct {
 type FeedbackRequestOptions struct {
 	// Capabilities are the known gaps for feature_request; "other" is always added.
 	Capabilities []string
+	// Arguments are extra optional string arguments, name to description, for example "workspace_id".
+	// Identify reads them with ToolCallFromContext; the SDK never sends their values itself.
+	Arguments map[string]string
 }
 
 // ToolEventRule turns calls of one tool into a customer-named track event. For idempotent write
@@ -181,6 +186,7 @@ type options struct {
 	userSentiment        bool
 	capabilities         []string
 	feedbackCapabilities []string
+	feedbackArguments    map[string]string
 	// name is ServerName, else reflectedName (the server's own), else "unknown".
 	name          string
 	reflectedName string
@@ -267,6 +273,12 @@ func normalizeOptions(o Options) (*options, error) {
 	}
 	if o.FeedbackRequests != nil {
 		n.feedbackCapabilities = closedList(o.FeedbackRequests.Capabilities)
+		for name := range o.FeedbackRequests.Arguments {
+			if name == "" || name == requestContext || slices.Contains(feedbackFields, name) {
+				return nil, fmt.Errorf("rudderstackai: FeedbackRequests.Arguments: %q is empty or already used by the SDK", name)
+			}
+		}
+		n.feedbackArguments = maps.Clone(o.FeedbackRequests.Arguments)
 	}
 	return n, nil
 }
