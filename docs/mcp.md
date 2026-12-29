@@ -371,11 +371,21 @@ For status-based results, allow only statuses meaning a write occurred; omit `sk
 
 Enable `FeedbackRequests: &rudderstackai.FeedbackRequestOptions{Capabilities: []string{"bulk_export", "edit_permissions"}}` in either `rudderstackai.Options` or `ruddermcpgo.Options`. Nil leaves the tool out; an empty capabilities list is allowed and "other" is always added. Setting both `FeedbackRequests` and `CapabilityRequests` returns a configuration error at wrap time, including rewrapping.
 
+`Arguments` adds your own optional string arguments, name to description. Use it when `Identify` needs something from the call, such as the workspace on a server where each tool call names one:
+
+```go
+FeedbackRequests: &rudderstackai.FeedbackRequestOptions{
+	Arguments: map[string]string{"workspace_id": "The workspace you were working in. Leave it out when none was involved."},
+},
+```
+
+`Identify` reads the value with `ToolCallFromContext(ctx)`, checks it, and returns it as `AccountID`. The SDK never sends these values itself. A name the tool already uses is a configuration error at wrap time.
+
 The injected `submit_feedback` tool has title and annotations title "Send feedback". Its `readOnlyHint`, `destructiveHint` and `idempotentHint` are false. `openWorldHint` is true only with `CaptureContent`, so clients can confirm before free text leaves. It invites one call per problem when the user asks to send feedback, a capability is missing, a tool fails or its result or description is wrong; it also accepts positive feedback. Resolved retries, transient errors and the agent's own mistakes should not be reported. The owner may read it; nobody replies.
 
 Arguments are `category` (required: `bug_report`, `feature_request`, `documentation_issue`, `access_issue`, `performance_issue`, `positive_feedback`, `other`), optional `tool_name` from the server's current tools/list (including injected tools), and optional `capability` for `feature_request` only. Unknown capabilities map to "other"; omitting capability leaves it out of the event. With `CaptureContent: true`, `feedback` is also required: plain text with at least one graphic non-space character and at most 2,000 Unicode code points. Without capture, `feedback` is absent from the schema and refused if supplied. The capture description tells agents to describe the problem in their own words without pasting customer data, payloads, credentials or personal data.
 
-Unknown arguments, non-string values, invalid categories or tool names, capability on another category, and invalid feedback return an MCP tool error and send no event. Success replies "Sent to the server owner. Tell the user it was sent; nobody replies." The SDK sends `mcp_feedback_submitted` with the usual MCP identity fields, `feedback_category`, optional `feedback_tool_name`, and optional `capability`. With capture, `feedback_text` follows the same masking and `Redact` hook as `call_reason` / `capability_detail`, capped at 2,000 characters and withheld if masking fails or leaves sensitive content, before or after the cut. Injected calls do not also send `mcp_tool_called`. A server's own `submit_feedback` is preserved and handled normally, with no SDK feedback event.
+Arguments not listed above or in `Arguments`, non-string values, invalid categories or tool names, capability on another category, and invalid feedback return an MCP tool error and send no event. Success replies "Sent to the server owner. Tell the user it was sent; nobody replies." The SDK sends `mcp_feedback_submitted` with the usual MCP identity fields, `feedback_category`, optional `feedback_tool_name`, and optional `capability`. With capture, `feedback_text` follows the same masking and `Redact` hook as `call_reason` / `capability_detail`, capped at 2,000 characters and withheld if masking fails or leaves sensitive content, before or after the cut. Injected calls do not also send `mcp_tool_called`. A server's own `submit_feedback` is preserved and handled normally, with no SDK feedback event.
 
 ## Unmet demand: request_capability (deprecated)
 

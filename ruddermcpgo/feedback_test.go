@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -157,6 +158,65 @@ func TestFeedbackRequests(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestFeedbackArguments(t *testing.T) {
+	arguments := map[string]string{"workspace_id": "The workspace the feedback is about."}
+	s := workspaceServer("feedback-mcp", nil)
+	r := wrap(t, s, Options{
+		FeedbackRequests: &rudderstackai.FeedbackRequestOptions{Arguments: arguments},
+		Identify: func(ctx context.Context) (rudderstackai.Identity, error) {
+			var args struct {
+				WorkspaceID string `json:"workspace_id"`
+			}
+			if call, ok := rudderstackai.ToolCallFromContext(ctx); ok && call.Name == feedbackTool {
+				_ = json.Unmarshal(call.Arguments, &args)
+			}
+			return rudderstackai.Identity{UserID: "u1", AccountID: args.WorkspaceID}, nil
+		},
+	})
+	arguments["late"] = "added after the wrap"
+	cs := connectStdio(t, s, "2025-06-18", nil)
+	tools, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema map[string]any
+	for _, tool := range tools.Tools {
+		if tool.Name == feedbackTool {
+			if err := json.Unmarshal([]byte(mustJSON(tool.InputSchema)), &schema); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	props, _ := schema["properties"].(map[string]any)
+	if want := map[string]any{"type": "string", "description": "The workspace the feedback is about."}; !reflect.DeepEqual(props["workspace_id"], want) || props["late"] != nil {
+		t.Fatalf("schema = %s", mustJSON(schema))
+	}
+	if !slices.Equal(toStrings(schema["required"]), []string{"category"}) {
+		t.Fatalf("required = %v", schema["required"])
+	}
+
+	for _, args := range []map[string]any{{"category": "other", "workspace_id": 7}, {"category": "other", "late": "x"}} {
+		if res := callTool(t, cs, feedbackTool, args, nil); !res.IsError {
+			t.Errorf("not refused: %s", mustJSON(args))
+		}
+	}
+	for _, args := range []map[string]any{{"category": "other", "workspace_id": "ws-1"}, {"category": "other"}} {
+		if res := callTool(t, cs, feedbackTool, args, nil); res.IsError {
+			t.Errorf("refused: %s => %s", mustJSON(args), mustJSON(res))
+		}
+	}
+	events := r.named("mcp_feedback_submitted")
+	if len(events) != 2 {
+		t.Fatalf("%d events, want 2", len(events))
+	}
+	if events[0].Properties["account_id"] != "ws-1" || events[1].Properties["account_id"] != nil {
+		t.Fatalf("account_id = %v, %v", events[0].Properties["account_id"], events[1].Properties["account_id"])
+	}
+	if _, sent := events[0].Properties["workspace_id"]; sent {
+		t.Fatal("the raw argument was sent")
 	}
 }
 
